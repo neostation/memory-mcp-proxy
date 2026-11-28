@@ -170,12 +170,46 @@ class TestFallback(_Isolated):
         os.replace(tmp, self.journal)
         self.engine.replay_journal(self.journal)
         cp = self._cp()
-        # 退回以行號重讀：從第 4 行（水位 3 + 1）起，讀到 z3..z7 共 5 筆，水位為最後一行 8
+        # offset 不可信代表檔案已被替換：須從第 0 行重讀，新檔中的每一筆事件都不可漏（Codex 反例）
         self.assertEqual(cp["last_processed_line"], 8)
         self.assertEqual(cp["last_byte_offset"], self.journal.stat().st_size)
         with closing(sqlite3.connect(str(self.engine.db_path))) as conn:
             z = sorted(r[0] for r in conn.execute("SELECT event_id FROM memory_events WHERE event_id LIKE 'z%';"))
-        self.assertEqual(z, ["z3", "z4", "z5", "z6", "z7"])
+        self.assertEqual(z, [f"z{i}" for i in range(8)])
+
+    def test_replaced_by_longer_and_same_length_files_lose_nothing(self) -> None:
+        """Codex 反例：替換成較長的新檔、或行數恰與舊水位相同的新檔，所有新事件都要重播。"""
+        for n_new in (8, 4):
+            with self.subTest(n_new=n_new):
+                self.engine = ReplayEngine(memory_root=self.root)
+                self.engine.save_checkpoints({})
+                self.journal.unlink(missing_ok=True)
+                self._append(4, start=1000 * n_new)
+                self.engine.replay_journal(self.journal)
+                lines = b"".join(
+                    (json.dumps({"event_id": f"n{n_new}_{i}", "action": "memory_retain", "payload": {"content": "x"}}) + "\n").encode()
+                    for i in range(n_new)
+                )
+                tmp = self.journal.with_name(".rep.tmp")
+                tmp.write_bytes(lines)
+                os.replace(tmp, self.journal)
+                self.engine.replay_journal(self.journal)
+                with closing(sqlite3.connect(str(self.engine.db_path))) as conn:
+                    got = conn.execute("SELECT COUNT(*) FROM memory_events WHERE event_id LIKE ?;", (f"n{n_new}_%",)).fetchone()[0]
+                self.assertEqual(got, n_new)
+
+    def test_stale_reset_does_not_overwrite_newer_watermark(self) -> None:
+        """Codex 反例：從頭重讀而允許回退時，若期間已有其他行程推進水位，不可蓋回較舊的值。"""
+        self._append(10)
+        self.engine.replay_journal(self.journal)
+        stale = dict(self._cp())
+        newer = dict(stale, last_processed_line=stale["last_processed_line"] + 5)
+        self.engine.save_checkpoints({self.journal.name: newer})
+        self.engine._advance_checkpoint(self.journal.name, {"last_processed_line": 2}, regress_from=stale)
+        self.assertEqual(self._cp()["last_processed_line"], newer["last_processed_line"])
+        # 磁碟上仍是當初讀到的項目時，才允許回退
+        self.engine._advance_checkpoint(self.journal.name, {"last_processed_line": 2}, regress_from=newer)
+        self.assertEqual(self._cp()["last_processed_line"], 2)
 
     def test_old_format_checkpoint_is_upgraded(self) -> None:
         self._append(6)

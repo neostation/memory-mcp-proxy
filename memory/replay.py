@@ -285,17 +285,25 @@ class ReplayEngine:
                     pass
             os.close(fd)
 
-    def _advance_checkpoint(self, filename: str, entry: Mapping[str, Any], allow_regress: bool = False) -> None:
+    def _advance_checkpoint(
+        self,
+        filename: str,
+        entry: Mapping[str, Any],
+        regress_from: Optional[Mapping[str, Any]] = None,
+    ) -> None:
         """在鎖內以磁碟上最新的 checkpoints 為基礎，只更新指定 journal 的水位。
 
         - 其他 journal 的項目一律沿用磁碟上的最新值，不會被本行程的舊快照覆蓋。
         - 水位只前進：若磁碟上已有更大的 last_processed_line，保留較大者。
+        - regress_from（OPT-04）：已確認 journal 被替換或截短而從頭重讀時，允許水位回退，
+          但僅在磁碟上的項目仍等於本次重播開始時讀到的項目（比較後寫入）；
+          若期間已被其他行程更新，改依「只前進」規則，避免舊工作者把較新的水位蓋回去。
         """
         with self._checkpoints_lock():
             checkpoints = self.load_checkpoints()
             current = checkpoints.get(filename) or {}
-            # allow_regress 僅用於已確認 journal 被截短的情況（OPT-04）
-            if not allow_regress and entry.get("last_processed_line", -1) < current.get("last_processed_line", -1):
+            can_regress = regress_from is not None and dict(current) == dict(regress_from)
+            if not can_regress and entry.get("last_processed_line", -1) < current.get("last_processed_line", -1):
                 return
             checkpoints[filename] = dict(entry)
             self.save_checkpoints(checkpoints)
@@ -310,22 +318,27 @@ class ReplayEngine:
         file_checkpoint = checkpoints.get(filename, {})
         start_line = file_checkpoint.get("last_processed_line", -1) + 1
         
-        # OPT-04：優先從上次的 byte offset 增量讀取；offset 不可信（截短、替換、壓實、舊格式）時退回以行號重讀
+        # OPT-04：優先從上次的 byte offset 增量讀取。
+        # - offset 可信：從該位置讀取。
+        # - 有 offset 但驗證失敗：檔案已不是原本那份的延續（替換、壓實、截短），新檔前段的事件也可能是新的，
+        #   必須從第 0 行重讀（事件寫入冪等），並允許水位回退；不可沿用舊行號而漏讀。
+        # - 舊格式（沒有 offset）：沿用行號讀取並補上 offset；若檔案行數已少於水位（截短）同樣從頭重讀。
         new_events = None
+        reset = False
         saved_offset = file_checkpoint.get("last_byte_offset")
         if isinstance(saved_offset, int):
             new_events = self.journal_manager.read_events_from_offset(
                 journal_path, start_line, saved_offset, file_checkpoint.get("last_event_id")
             )
-        truncated = False
+            if new_events is None:
+                reset = True
+        elif start_line > 0 and self.journal_manager.count_complete_lines(journal_path) < start_line:
+            reset = True
+        if reset:
+            start_line = 0
+            saved_offset = None
         if new_events is None:
             new_events = self.journal_manager.read_events_with_offsets(journal_path, start_line=start_line)
-            if not new_events and start_line > 0 and self.journal_manager.count_complete_lines(journal_path) < start_line:
-                # 檔案已被截短到比水位還短：從頭重讀（事件寫入冪等），並允許水位回退，否則截短後追加的事件永遠讀不到
-                truncated = True
-                start_line = 0
-                saved_offset = None
-                new_events = self.journal_manager.read_events_with_offsets(journal_path, start_line=0)
         if not new_events:
             return 0
 
@@ -429,7 +442,7 @@ class ReplayEngine:
             conn.commit()
 
         # 更新該日誌的水位線：在跨行程鎖內重新讀取最新內容、只更新本檔、且只允許前進（BUG-03）
-        self._advance_checkpoint(filename, allow_regress=truncated, entry={
+        self._advance_checkpoint(filename, regress_from=file_checkpoint if reset else None, entry={
             # mesh 協定以行號交換，last_processed_line 必須保留並持續更新（OPT-04）
             "last_processed_line": last_line,
             "last_event_id": last_event_id,
