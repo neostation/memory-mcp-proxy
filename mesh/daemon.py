@@ -309,7 +309,8 @@ class MeshDaemon:
         # OPT-05: 記憶體內清單雜湊與 journal 行數快取（不寫入同步目錄）
         self._cache_lock = threading.Lock()
         self._manifest_hash_cache: dict[str, tuple[int, int, str, bool]] = {}
-        self._journal_line_cache: dict[str, tuple[int, int, int, bool]] = {}
+        # (size, mtime_ns, (st_dev, st_ino), 行數)；任何一項不同即整份重新計數
+        self._journal_line_cache: dict[str, tuple[int, int, tuple[int, int], int]] = {}
 
     @staticmethod
     def _empty_stats() -> Dict[str, Any]:
@@ -959,47 +960,73 @@ class MeshDaemon:
         except Exception:
             return added
 
+    # BUG-04：讀取期間檔案持續變動時，最多重新計數的次數
+    _JOURNAL_COUNT_ATTEMPTS = 3
+
+    @staticmethod
+    def _journal_meta(p: Path) -> tuple[int, int, tuple[int, int]]:
+        """(size, mtime_ns, (st_dev, st_ino))：以 inode 辨識是否仍是同一個檔案。"""
+        st = p.stat()
+        return (st.st_size, st.st_mtime_ns, (st.st_dev, st.st_ino))
+
+    @staticmethod
+    def _count_journal_lines(p: Path) -> int:
+        count = 0
+        ends_nl = False
+        nonempty = False
+        with open(p, "rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                nonempty = True
+                count += chunk.count(b"\n")
+                ends_nl = chunk.endswith(b"\n")
+        if nonempty and not ends_nl:
+            count += 1
+        return count
+
     def _get_local_journal_checkpoints(self) -> dict[str, int]:
+        """回報本機各 journal 的行數，供對端決定要從哪一行開始傳送（mesh 協定 checkpoints）。
+
+        保證（BUG-04）：回傳值等於「本次呼叫期間某一時刻」該 journal 的實際行數（快照一致性），
+        或在取不到一致快照時保守回報 0。回傳之後檔案若再被截短或改寫，回傳值自然會過時——
+        這是任何實作（包括未加快取、每次整份計數的原始版本 518da01）都存在的時間窗口，
+        journal 依設計只追加，截短與改寫不屬正常操作。
+        - 對端只會傳送「我回報行數之後」的事件：多報會讓對端少送，少報只會重送；
+          接收端以 event_id 去重（journal 每行皆由 append_event 寫入、必有 event_id）。
+        - 檔案有任何變動（大小、mtime、inode 不同）就整份重新計數，不採可被原地改寫繞過的增量計數；
+          實測整份計數 5 萬行（約 24 MB）約 10 ms，且只在 journal 變動時發生。
+        - 讀取前後 metadata 不一致代表讀到的不是一致快照：重試；重試仍不穩定則保守回報 0。
+        - 已知限制：同 inode 原地改寫後刻意還原大小與 mtime 時無法偵測（快取命中時不重讀內容）。
+        """
         result = {}
         for p in self.journal_mgr.list_all_journals():
             try:
-                st = p.stat()
-                size = st.st_size
-                mtime_ns = st.st_mtime_ns
                 key = str(p)
+                meta = self._journal_meta(p)
                 with self._cache_lock:
                     cached = self._journal_line_cache.get(key)
-                if cached is not None and cached[0] == size and cached[1] == mtime_ns:
-                    result[p.name] = cached[2]
+                if cached is not None and cached[:3] == meta:
+                    result[p.name] = cached[3]
                     continue
 
-                if size == 0:
-                    count = 0
-                    ends_nl = False
-                elif cached is not None and size > cached[0] and cached[3]:
-                    # 檔案僅向後追加且前次以換行結尾：從上次 byte 位置增量計數
-                    with open(p, "rb") as f:
-                        f.seek(cached[0])
-                        delta = f.read(size - cached[0])
-                    added = delta.count(b"\n") + (0 if delta.endswith(b"\n") else 1) if delta else 0
-                    count = cached[2] + added
-                    ends_nl = delta.endswith(b"\n") if delta else cached[3]
-                else:
-                    count = 0
-                    ends_nl = False
-                    with open(p, "rb") as f:
-                        while True:
-                            chunk = f.read(65536)
-                            if not chunk:
-                                break
-                            count += chunk.count(b"\n")
-                            ends_nl = chunk.endswith(b"\n")
-                    if size > 0 and not ends_nl:
-                        count += 1
+                stable_count: Optional[int] = None
+                for _ in range(self._JOURNAL_COUNT_ATTEMPTS):
+                    count = self._count_journal_lines(p)
+                    after = self._journal_meta(p)
+                    if after == meta:
+                        stable_count = count
+                        break
+                    meta = after  # 讀取期間有變動：以最新狀態重試
 
+                if stable_count is None:
+                    # 持續變動、取不到一致快照：保守回報 0（對端重送，接收端去重），且不寫入快取
+                    result[p.name] = 0
+                    continue
                 with self._cache_lock:
-                    self._journal_line_cache[key] = (size, mtime_ns, count, ends_nl)
-                result[p.name] = count
+                    self._journal_line_cache[key] = (*meta, stable_count)
+                result[p.name] = stable_count
             except Exception:
                 result[p.name] = 0
         return result
