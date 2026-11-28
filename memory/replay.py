@@ -36,6 +36,21 @@ from memory.journal import JournalManager
 # SQLite 鎖等待秒數（busy_timeout），沿用 sqlite3.connect 的既有預設值
 SQLITE_TIMEOUT_S = 5.0
 
+# Windows 上檔案正被開啟時，取代或讀取會暫時拋出 PermissionError；退避重試的次數與起始間隔（BUG-06）
+PERMISSION_RETRY_ATTEMPTS = 20
+PERMISSION_RETRY_BASE_S = 0.01
+
+
+def _retry_on_permission_error(fn):
+    """執行 fn；遇到 PermissionError 時以遞增間隔重試（總等待上限約 2 秒），最後一次仍失敗則拋出。"""
+    for attempt in range(PERMISSION_RETRY_ATTEMPTS):
+        try:
+            return fn()
+        except PermissionError:
+            if attempt == PERMISSION_RETRY_ATTEMPTS - 1:
+                raise
+            time.sleep(min(PERMISSION_RETRY_BASE_S * (attempt + 1), 0.2))
+
 
 def event_search_text(payload: Mapping[str, Any]) -> str:
     """取出事件可供檢索的主要文字（與 recall 顯示內容的取值順序一致）。"""
@@ -191,13 +206,27 @@ class ReplayEngine:
             )
 
     def load_checkpoints(self) -> dict[str, dict[str, Any]]:
-        """讀取水位線配置"""
-        if not self.checkpoints_path.exists():
+        """讀取水位線配置。
+
+        檔案不存在或內容損毀時回傳 {}（原有行為）。
+        Windows 上檔案正被其他行程取代時，讀取可能暫時拋出 PermissionError：退避重試，
+        仍失敗就拋出，不可靜默回傳 {}——否則 _advance_checkpoint 會以空內容寫回，
+        抹除其他 journal 的水位（BUG-06）。
+        """
+        text = _retry_on_permission_error(self._read_checkpoints_text)
+        if text is None:
             return {}
         try:
-            return json.loads(self.checkpoints_path.read_text(encoding="utf-8"))
-        except Exception:
+            data = json.loads(text)
+        except ValueError:
             return {}
+        return data if isinstance(data, dict) else {}
+
+    def _read_checkpoints_text(self) -> Optional[str]:
+        try:
+            return self.checkpoints_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
 
     def save_checkpoints(self, checkpoints: Mapping[str, Any]):
         """安全寫入水位線配置。
@@ -214,7 +243,8 @@ class ReplayEngine:
         try:
             with os.fdopen(fd, "wb") as handle:
                 handle.write(data)
-            os.replace(temp_path, self.checkpoints_path)
+            # Windows 上目標檔正被開啟時取代會暫時失敗（PermissionError）：退避重試（BUG-06）
+            _retry_on_permission_error(lambda: os.replace(temp_path, self.checkpoints_path))
         except BaseException:
             # 寫入或取代失敗時清掉自己的暫存檔，不留垃圾
             try:
@@ -272,7 +302,9 @@ class ReplayEngine:
     def replay_journal(self, journal_path: Path) -> int:
         """重播單一 journal 檔案尚未消費的增量事件，返回成功寫入筆數"""
         filename = journal_path.name
-        checkpoints = self.load_checkpoints()
+        # 開頭讀取水位也在鎖內，避免與其他行程的取代交錯（Windows 上會讀取失敗，BUG-06）
+        with self._checkpoints_lock():
+            checkpoints = self.load_checkpoints()
         
         file_checkpoint = checkpoints.get(filename, {})
         start_line = file_checkpoint.get("last_processed_line", -1) + 1
