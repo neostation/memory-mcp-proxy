@@ -177,6 +177,117 @@ class JournalManager:
                     pass
         return results
 
+    # OPT-04：驗證 offset 時往回讀取的上限（單行事件超過此長度時退回以行號重讀）
+    OFFSET_VERIFY_WINDOW = 65536
+
+    @staticmethod
+    def _parse_line(raw: bytes) -> Optional[dict[str, Any]]:
+        line = raw.strip()
+        if not line:
+            return None
+        try:
+            data = json.loads(line.decode("utf-8"))
+        except Exception:
+            return None
+        return data if isinstance(data, dict) else None
+
+    def read_events_with_offsets(
+        self, journal_path: Path, start_line: int = 0
+    ) -> list[tuple[int, dict[str, Any], int]]:
+        """以行號讀取（OPT-04 的退回路徑），回傳 [(行號, 事件, 該行結尾的 byte offset), ...]。
+
+        以二進位讀取並以 b"\n" 切行；JSON 會跳脫 \r，故行號與 read_events 的文字模式逐行讀取一致（含 CRLF）。
+        只消費以換行結尾的完整行；寫到一半的最後一行留待下次。
+        """
+        if not journal_path.exists():
+            return []
+        results: list[tuple[int, dict[str, Any], int]] = []
+        pos = 0
+        with open(journal_path, "rb") as f:
+            for idx, raw in enumerate(f):
+                pos += len(raw)
+                if not raw.endswith(b"\n"):
+                    break
+                if idx < start_line:
+                    continue
+                data = self._parse_line(raw)
+                if data is not None:
+                    results.append((idx, data, pos))
+        return results
+
+    def count_complete_lines(self, journal_path: Path) -> int:
+        """以換行結尾的完整行數（OPT-04：判斷檔案是否被截短）。"""
+        if not journal_path.exists():
+            return 0
+        count = 0
+        with open(journal_path, "rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                count += chunk.count(b"\n")
+        return count
+
+    def read_events_from_offset(
+        self,
+        journal_path: Path,
+        start_line: int,
+        byte_offset: int,
+        expected_event_id: Optional[str],
+    ) -> Optional[list[tuple[int, dict[str, Any], int]]]:
+        """從 byte offset 增量讀取（OPT-04）；offset 不可信時回傳 None，呼叫端應退回以行號重讀。
+
+        可信條件：offset 不超過檔案大小；offset 前一個字元為換行；
+        且 offset 前那一行的 event_id 等於 checkpoint 記錄的 last_event_id
+        （檔案被截短、替換或壓實時，即使該位置剛好是換行也會被發現）。
+        """
+        if not journal_path.exists() or not isinstance(byte_offset, int) or byte_offset < 0:
+            return None
+        with open(journal_path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            if byte_offset > size:
+                return None
+            if byte_offset == 0:
+                if start_line != 0:
+                    return None
+            else:
+                # 由 offset 往回以 4 KB 為單位讀到前一行開頭為止（上限 OFFSET_VERIFY_WINDOW）
+                f.seek(byte_offset - 1)
+                if f.read(1) != b"\n":
+                    return None
+                body = b""
+                start = byte_offset - 1
+                found = False
+                while start > 0 and len(body) < self.OFFSET_VERIFY_WINDOW:
+                    step = min(4096, start)
+                    f.seek(start - step)
+                    body = f.read(step) + body
+                    start -= step
+                    if b"\n" in body[:step]:
+                        found = True
+                        break
+                if not found and start > 0:
+                    return None  # 前一行超過驗證視窗，無法確認
+                cut = body.rfind(b"\n")
+                prev = self._parse_line(body[cut + 1:])
+                if expected_event_id is not None:
+                    if prev is None or str(prev.get("event_id") or "") != str(expected_event_id):
+                        return None
+            f.seek(byte_offset)
+            results: list[tuple[int, dict[str, Any], int]] = []
+            pos = byte_offset
+            idx = start_line
+            for raw in f:
+                pos += len(raw)
+                if not raw.endswith(b"\n"):
+                    break
+                data = self._parse_line(raw)
+                if data is not None:
+                    results.append((idx, data, pos))
+                idx += 1
+        return results
+
     def list_all_journals(self) -> list[Path]:
         """列出 journals 目錄下所有的 .jsonl 檔案 (包含其他設備的)"""
         if not self.journals_dir.exists():
