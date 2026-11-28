@@ -989,12 +989,16 @@ class MeshDaemon:
     def _get_local_journal_checkpoints(self) -> dict[str, int]:
         """回報本機各 journal 的行數，供對端決定要從哪一行開始傳送（mesh 協定 checkpoints）。
 
-        正確性原則（BUG-04）：對端只會傳送「我回報行數之後」的事件，
-        多報會讓對端少送而遺失資料；少報只會重送，接收端以 event_id 去重，因此安全。
+        保證（BUG-04）：回傳值等於「本次呼叫期間某一時刻」該 journal 的實際行數（快照一致性），
+        或在取不到一致快照時保守回報 0。回傳之後檔案若再被截短或改寫，回傳值自然會過時——
+        這是任何實作（包括未加快取、每次整份計數的原始版本 518da01）都存在的時間窗口，
+        journal 依設計只追加，截短與改寫不屬正常操作。
+        - 對端只會傳送「我回報行數之後」的事件：多報會讓對端少送，少報只會重送；
+          接收端以 event_id 去重（journal 每行皆由 append_event 寫入、必有 event_id）。
         - 檔案有任何變動（大小、mtime、inode 不同）就整份重新計數，不採可被原地改寫繞過的增量計數；
           實測整份計數 5 萬行（約 24 MB）約 10 ms，且只在 journal 變動時發生。
         - 讀取前後 metadata 不一致代表讀到的不是一致快照：重試；重試仍不穩定則保守回報 0。
-        - 已知限制：原地改寫後刻意還原大小與 mtime 時無法偵測（不重新讀取內容就無從得知）。
+        - 已知限制：同 inode 原地改寫後刻意還原大小與 mtime 時無法偵測（快取命中時不重讀內容）。
         """
         result = {}
         for p in self.journal_mgr.list_all_journals():

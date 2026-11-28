@@ -177,5 +177,25 @@ class TestBug04JournalCache(unittest.TestCase):
         self.assertEqual(self.daemon._journal_line_cache, {})
         self.assertEqual(self._count(), 50 + attempts)
 
+    def test_cache_hit_returns_snapshot_at_stat_time(self) -> None:
+        """快照一致性邊界：快取命中時回傳的是 stat 當下的正確行數；之後的變動於下一次呼叫反映。
+        （Codex 的「stat 後立即截短」案例：回傳 2 符合「呼叫期間某一時刻的實際行數」，下一次呼叫須為 1。）"""
+        self.j_file.write_bytes(b"a\nb\n")
+        self.assertEqual(self._count(), 2)
+        real_meta = self.daemon._journal_meta
+        snapshots: list[int] = []
+
+        def meta_then_truncate(path):
+            meta = real_meta(path)
+            snapshots.append(path.read_bytes().count(b"\n"))  # stat 當下的實際行數
+            path.write_bytes(b"one\n")
+            self._bump_mtime()
+            return meta
+
+        with mock.patch.object(self.daemon, "_journal_meta", side_effect=meta_then_truncate):
+            got = self._count()
+        self.assertEqual(got, snapshots[0])
+        self.assertEqual(self._count(), 1)
+
 if __name__ == "__main__":
     unittest.main()
