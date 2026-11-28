@@ -257,8 +257,6 @@ class MeshDaemon:
     EXCLUDED_SKILLS = {"open-design", "_backups", ".git", "__pycache__"}
     IGNORE_FILE_PATTERNS = {".DS_Store", "Thumbs.db"}
     MAX_SKILL_PACKAGE_BYTES = 15 * 1024 * 1024
-    # BUG-04：增量計數前比對的 journal 結尾 bytes 數（偵測原地改寫）
-    _JOURNAL_TAIL_BYTES = 64
 
     def __init__(
         self,
@@ -311,8 +309,8 @@ class MeshDaemon:
         # OPT-05: 記憶體內清單雜湊與 journal 行數快取（不寫入同步目錄）
         self._cache_lock = threading.Lock()
         self._manifest_hash_cache: dict[str, tuple[int, int, str, bool]] = {}
-        # (size, mtime_ns, 行數, 是否以換行結尾, (st_dev, st_ino), 結尾 bytes)
-        self._journal_line_cache: dict[str, tuple[int, int, int, bool, tuple[int, int], bytes]] = {}
+        # (size, mtime_ns, (st_dev, st_ino), 行數)；任何一項不同即整份重新計數
+        self._journal_line_cache: dict[str, tuple[int, int, tuple[int, int], int]] = {}
 
     @staticmethod
     def _empty_stats() -> Dict[str, Any]:
@@ -974,43 +972,31 @@ class MeshDaemon:
                 key = str(p)
                 with self._cache_lock:
                     cached = self._journal_line_cache.get(key)
-                same_file = cached is not None and cached[4] == identity
-                if same_file and cached[0] == size and cached[1] == mtime_ns:
-                    result[p.name] = cached[2]
+                if cached is not None and cached[:3] == (size, mtime_ns, identity):
+                    result[p.name] = cached[3]
                     continue
 
-                count: Optional[int] = None
+                # 檔案有任何變動（大小、mtime 或 inode 不同）就整份重新計數。
+                # 不採「只數新增部分」的增量計數：同一檔案若被原地改寫（即使結尾不變），
+                # 增量計數會沿用錯誤的舊行數，而行數會經 mesh 協定交換、影響同步水位（BUG-04）。
+                # 實測整份計數 5 萬行（約 24 MB）約 10 ms，且只在 journal 變動時發生。
+                count = 0
                 ends_nl = False
-                tail = b""
-                if size == 0:
-                    count = 0
-                elif same_file and size > cached[0] and cached[3]:
-                    # 檔案僅向後追加且前次以換行結尾：先確認上次結尾的內容沒變（排除原地改寫），
-                    # 再從上次 byte 位置增量計數；不符就退回整份重算
-                    old_size, old_tail = cached[0], cached[5]
-                    with open(p, "rb") as f:
-                        f.seek(old_size - len(old_tail))
-                        if f.read(len(old_tail)) == old_tail:
-                            delta = f.read(size - old_size)
-                            added = delta.count(b"\n") + (0 if delta.endswith(b"\n") else 1) if delta else 0
-                            count = cached[2] + added
-                            ends_nl = delta.endswith(b"\n") if delta else cached[3]
-                            tail = (old_tail + delta)[-self._JOURNAL_TAIL_BYTES:]
-                if count is None:
-                    count = 0
-                    with open(p, "rb") as f:
-                        while True:
-                            chunk = f.read(65536)
-                            if not chunk:
-                                break
-                            count += chunk.count(b"\n")
-                            ends_nl = chunk.endswith(b"\n")
-                            tail = (tail + chunk)[-self._JOURNAL_TAIL_BYTES:]
-                    if size > 0 and not ends_nl:
-                        count += 1
+                with open(p, "rb") as f:
+                    while True:
+                        chunk = f.read(65536)
+                        if not chunk:
+                            break
+                        count += chunk.count(b"\n")
+                        ends_nl = chunk.endswith(b"\n")
+                if size > 0 and not ends_nl:
+                    count += 1
 
-                with self._cache_lock:
-                    self._journal_line_cache[key] = (size, mtime_ns, count, ends_nl, identity, tail)
+                # 讀取期間檔案若又變動，本次結果不寫入快取，下次重新計數
+                st_after = p.stat()
+                if (st_after.st_size, st_after.st_mtime_ns, (st_after.st_dev, st_after.st_ino)) == (size, mtime_ns, identity):
+                    with self._cache_lock:
+                        self._journal_line_cache[key] = (size, mtime_ns, identity, count)
                 result[p.name] = count
             except Exception:
                 result[p.name] = 0

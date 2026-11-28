@@ -70,47 +70,48 @@ class TestBug04JournalCache(unittest.TestCase):
         self._bump_mtime()
         self.assertEqual(self._count(), 2)
 
-    def test_plain_append_still_counted_incrementally(self) -> None:
-        """一般追加仍走增量計數：讀取量只有「結尾比對窗口 + 新增部分」，不從檔頭重讀整個 journal。"""
-        initial = "".join(f'{{"id":{i}}}\n' for i in range(200))
-        self.j_file.write_text(initial, encoding="utf-8")
-        self.assertEqual(self._count(), 200)
-        appended = '{"id":"new1"}\n{"id":"new2"}\n'
-        with open(self.j_file, "a", encoding="utf-8") as f:
-            f.write(appended)
+    def test_in_place_rewrite_keeping_old_tail_is_recounted(self) -> None:
+        """Codex 反例：同一 inode 原地改寫舊結尾以外的內容（保留結尾 64 bytes），再追加一行。"""
+        old = b"a\n" * 40 + b"z" * 63 + b"\n"
+        self.j_file.write_bytes(old)
+        self.assertEqual(self._count(), 41)
+        self.j_file.write_bytes(b"a" * 80 + old[80:] + b"new\n")
         self._bump_mtime()
+        self.assertEqual(self._count(), 2)
 
+    def test_append_and_partial_line_counts(self) -> None:
+        """一般追加、殘行（無結尾換行）後追加、截短後追加：行數皆須正確。"""
+        self.j_file.write_text('{"id":1}\n{"id":2}\n', encoding="utf-8")
+        self.assertEqual(self._count(), 2)
+        with open(self.j_file, "a", encoding="utf-8") as f:
+            f.write('{"id":3}\npartial')
+        self._bump_mtime()
+        self.assertEqual(self._count(), 4)
+        with open(self.j_file, "a", encoding="utf-8") as f:
+            f.write(' rest\n{"id":5}\n')
+        self._bump_mtime()
+        self.assertEqual(self._count(), 5)
+        self.j_file.write_text("x\n", encoding="utf-8")
+        with open(self.j_file, "a", encoding="utf-8") as f:
+            f.write("y\nz\n")
+        self._bump_mtime()
+        self.assertEqual(self._count(), 3)
+
+    def test_unchanged_journal_is_not_reread(self) -> None:
+        """檔案未變動（大小、mtime、inode 皆同）時直接使用快取，不開檔。"""
+        self.j_file.write_text("a\nb\n", encoding="utf-8")
+        self.assertEqual(self._count(), 2)
         real_open = open
-        bytes_read: list[int] = []
-
-        class _Spy:
-            def __init__(self, fh):
-                self._fh = fh
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *exc):
-                self._fh.close()
-
-            def seek(self, *a):
-                return self._fh.seek(*a)
-
-            def read(self, *a):
-                data = self._fh.read(*a)
-                bytes_read.append(len(data))
-                return data
+        opened: list[str] = []
 
         def spy_open(file, *args, **kwargs):
-            fh = real_open(file, *args, **kwargs)
-            return _Spy(fh) if str(file) == str(self.j_file) else fh
+            if str(file) == str(self.j_file):
+                opened.append(str(file))
+            return real_open(file, *args, **kwargs)
 
         with mock.patch("builtins.open", side_effect=spy_open):
-            self.assertEqual(self._count(), 202)
-        limit = MeshDaemon._JOURNAL_TAIL_BYTES + len(appended.encode("utf-8"))
-        self.assertLessEqual(sum(bytes_read), limit, "一般追加不應從檔頭重新讀取整個 journal")
-        self.assertLess(sum(bytes_read), len(initial.encode("utf-8")))
-
+            self.assertEqual(self._count(), 2)
+        self.assertEqual(opened, [])
 
 if __name__ == "__main__":
     unittest.main()
