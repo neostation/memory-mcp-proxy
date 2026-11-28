@@ -257,6 +257,8 @@ class MeshDaemon:
     EXCLUDED_SKILLS = {"open-design", "_backups", ".git", "__pycache__"}
     IGNORE_FILE_PATTERNS = {".DS_Store", "Thumbs.db"}
     MAX_SKILL_PACKAGE_BYTES = 15 * 1024 * 1024
+    # BUG-04：增量計數前比對的 journal 結尾 bytes 數（偵測原地改寫）
+    _JOURNAL_TAIL_BYTES = 64
 
     def __init__(
         self,
@@ -309,7 +311,8 @@ class MeshDaemon:
         # OPT-05: 記憶體內清單雜湊與 journal 行數快取（不寫入同步目錄）
         self._cache_lock = threading.Lock()
         self._manifest_hash_cache: dict[str, tuple[int, int, str, bool]] = {}
-        self._journal_line_cache: dict[str, tuple[int, int, int, bool]] = {}
+        # (size, mtime_ns, 行數, 是否以換行結尾, (st_dev, st_ino), 結尾 bytes)
+        self._journal_line_cache: dict[str, tuple[int, int, int, bool, tuple[int, int], bytes]] = {}
 
     @staticmethod
     def _empty_stats() -> Dict[str, Any]:
@@ -966,27 +969,35 @@ class MeshDaemon:
                 st = p.stat()
                 size = st.st_size
                 mtime_ns = st.st_mtime_ns
+                # BUG-04：以 (st_dev, st_ino) 辨識是否仍是同一個檔案，避免被替換的新檔沿用舊行數
+                identity = (st.st_dev, st.st_ino)
                 key = str(p)
                 with self._cache_lock:
                     cached = self._journal_line_cache.get(key)
-                if cached is not None and cached[0] == size and cached[1] == mtime_ns:
+                same_file = cached is not None and cached[4] == identity
+                if same_file and cached[0] == size and cached[1] == mtime_ns:
                     result[p.name] = cached[2]
                     continue
 
+                count: Optional[int] = None
+                ends_nl = False
+                tail = b""
                 if size == 0:
                     count = 0
-                    ends_nl = False
-                elif cached is not None and size > cached[0] and cached[3]:
-                    # 檔案僅向後追加且前次以換行結尾：從上次 byte 位置增量計數
+                elif same_file and size > cached[0] and cached[3]:
+                    # 檔案僅向後追加且前次以換行結尾：先確認上次結尾的內容沒變（排除原地改寫），
+                    # 再從上次 byte 位置增量計數；不符就退回整份重算
+                    old_size, old_tail = cached[0], cached[5]
                     with open(p, "rb") as f:
-                        f.seek(cached[0])
-                        delta = f.read(size - cached[0])
-                    added = delta.count(b"\n") + (0 if delta.endswith(b"\n") else 1) if delta else 0
-                    count = cached[2] + added
-                    ends_nl = delta.endswith(b"\n") if delta else cached[3]
-                else:
+                        f.seek(old_size - len(old_tail))
+                        if f.read(len(old_tail)) == old_tail:
+                            delta = f.read(size - old_size)
+                            added = delta.count(b"\n") + (0 if delta.endswith(b"\n") else 1) if delta else 0
+                            count = cached[2] + added
+                            ends_nl = delta.endswith(b"\n") if delta else cached[3]
+                            tail = (old_tail + delta)[-self._JOURNAL_TAIL_BYTES:]
+                if count is None:
                     count = 0
-                    ends_nl = False
                     with open(p, "rb") as f:
                         while True:
                             chunk = f.read(65536)
@@ -994,11 +1005,12 @@ class MeshDaemon:
                                 break
                             count += chunk.count(b"\n")
                             ends_nl = chunk.endswith(b"\n")
+                            tail = (tail + chunk)[-self._JOURNAL_TAIL_BYTES:]
                     if size > 0 and not ends_nl:
                         count += 1
 
                 with self._cache_lock:
-                    self._journal_line_cache[key] = (size, mtime_ns, count, ends_nl)
+                    self._journal_line_cache[key] = (size, mtime_ns, count, ends_nl, identity, tail)
                 result[p.name] = count
             except Exception:
                 result[p.name] = 0
