@@ -1,7 +1,13 @@
 import os
+from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 from mesh.three_way_merge import three_way_merge_text
 
@@ -36,3 +42,7 @@ class MergeTests(unittest.TestCase):
     def test_invalid_input_rejected(self):
         with self.assertRaises((TypeError, AttributeError)):
             three_way_merge_text('base', None, 'different')
+
+
+if __name__ == "__main__":
+    unittest.main()

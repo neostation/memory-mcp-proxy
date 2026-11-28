@@ -1,10 +1,16 @@
+from contextlib import closing
 import json
 import os
 from pathlib import Path
 import sqlite3
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 from memory.journal import JournalManager
 from memory.replay import ReplayEngine, event_search_tags, event_search_text
@@ -70,7 +76,7 @@ class ReplayTests(IsolatedTest):
         self.assertEqual(engine.query_project_memories('missing'), [])
         journal.append_event('demo', 'retain', {'content': 'next'})
         self.assertEqual(engine.replay_journal(path), 1)
-        with sqlite3.connect(engine.db_path) as conn:
+        with closing(sqlite3.connect(engine.db_path)) as conn:
             self.assertEqual(conn.execute('SELECT count(*) FROM memory_events').fetchone()[0], 2)
 
     def test_invalid_checkpoint_and_search_values(self):
@@ -81,3 +87,7 @@ class ReplayTests(IsolatedTest):
         self.assertEqual(event_search_text({'content': '', 'title': '標題'}), '標題')
         self.assertEqual(event_search_tags({'tags': ['a', 2]}), 'a 2')
         self.assertEqual(event_search_tags({}), '')
+
+
+if __name__ == "__main__":
+    unittest.main()
