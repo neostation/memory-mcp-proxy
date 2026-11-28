@@ -16,6 +16,7 @@ import sys
 import json
 import sqlite3
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -171,10 +172,28 @@ class ReplayEngine:
             return {}
 
     def save_checkpoints(self, checkpoints: Mapping[str, Any]):
-        """安全寫入水位線配置"""
-        temp_path = self.checkpoints_path.with_suffix(".tmp")
-        temp_path.write_text(json.dumps(checkpoints, indent=2, ensure_ascii=False), encoding="utf-8")
-        temp_path.replace(self.checkpoints_path)
+        """安全寫入水位線配置。
+
+        每次寫入使用唯一的暫存檔名（O_EXCL 建立），避免多個 ReplayEngine 並行時
+        互相覆寫或搬走同一個暫存檔（BUG-02）。檔名以「.」開頭，mesh 同步會略過。
+        權限沿用 umask（與原本 write_text 相同），不使用 mkstemp 以免收緊為 0600。
+        """
+        data = json.dumps(checkpoints, indent=2, ensure_ascii=False).encode("utf-8")
+        temp_path = self.checkpoints_path.with_name(
+            f".{self.checkpoints_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        )
+        fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            os.replace(temp_path, self.checkpoints_path)
+        except BaseException:
+            # 寫入或取代失敗時清掉自己的暫存檔，不留垃圾
+            try:
+                temp_path.unlink()
+            except FileNotFoundError:
+                pass
+            raise
 
     def replay_journal(self, journal_path: Path) -> int:
         """重播單一 journal 檔案尚未消費的增量事件，返回成功寫入筆數"""
