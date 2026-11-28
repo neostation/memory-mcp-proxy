@@ -20,8 +20,57 @@ import hmac
 import hashlib
 import platform
 import shutil
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Iterator, Mapping, Optional
+
+try:  # 跨行程檔案鎖：Unix 用 fcntl，Windows 用 msvcrt（皆為標準函式庫）
+    import fcntl
+    msvcrt = None
+except ImportError:  # pragma: no cover - Windows 專用
+    fcntl = None
+    try:
+        import msvcrt
+    except ImportError:
+        msvcrt = None
+
+
+@contextmanager
+def journal_append_lock(journal_path: Path) -> Iterator[None]:
+    """序列化同一個 journal 的追加寫入（BUG-05）。
+
+    - Windows 的 C 執行階段以「先移到檔尾再寫入」模擬 append，非原子；
+      多個寫入者同時追加會互相覆蓋而遺失整行（實測 4 執行緒 × 50 次只剩 184 行）。
+    - 「先讀已有 event_id 再追加」的去重流程，兩個寫入者同時執行會重複寫入（任何平台）。
+    鎖檔為同目錄的 `.<journal 檔名>.lock`，以「.」開頭，mesh 同步與 list_all_journals 都會略過。
+    Unix 用 fcntl.flock；Windows 用 msvcrt.locking（約 10 秒取不到鎖即拋出 OSError）。
+    """
+    journal_path = Path(journal_path)
+    journal_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = journal_path.with_name(f".{journal_path.name}.lock")
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o666)
+    locked = False
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        elif msvcrt is not None:  # pragma: no cover - Windows 專用
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        locked = True
+        yield
+    finally:
+        # 只在確實取得鎖時解鎖；解鎖失敗不得遮蔽原本的例外（關閉描述符時系統也會釋放鎖）
+        if locked:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                elif msvcrt is not None:  # pragma: no cover - Windows 專用
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+        os.close(fd)
+
 
 class JournalManager:
     def __init__(self, memory_root: Optional[Path] = None, device_id: Optional[str] = None):
@@ -94,9 +143,10 @@ class JournalManager:
         journal_file = self.get_current_journal_path()
         line = json.dumps(event, ensure_ascii=False) + "\n"
         
-        with open(journal_file, "a", encoding="utf-8") as f:
-            f.write(line)
-            f.flush()
+        with journal_append_lock(journal_file):
+            with open(journal_file, "a", encoding="utf-8") as f:
+                f.write(line)
+                f.flush()
 
         return event
 
@@ -155,6 +205,12 @@ class JournalManager:
             return 0
 
         target_file = self.journals_dir / "observations_master.jsonl"
+        # 「讀已有 ID → 比對 → 追加」須在同一把鎖內，否則並行匯出會重複寫入（BUG-05）
+        with journal_append_lock(target_file):
+            return self._export_observations_locked(db, target_file)
+
+    def _export_observations_locked(self, db: Path, target_file: Path) -> int:
+        """export_observations_to_journal 的本體；呼叫端須持有 target_file 的 journal_append_lock。"""
         existing_ids = set()
         if target_file.exists():
             try:
