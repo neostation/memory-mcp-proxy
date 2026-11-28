@@ -357,6 +357,23 @@ def _select_target_bank(cfg: Mapping[str, Any], project_id: Optional[str] = None
     return str(banks.get("controller") or banks.get("shared") or "shared")
 
 
+DEFAULT_RETAIN_WAIT_S = 2.5
+
+
+def _retain_wait_seconds() -> float:
+    """retain 等待 Layer 2 的上限秒數（OPT-03）：MEMORY_MCP_PROXY_RETAIN_WAIT_S，預設 2.5，0 表示不等待。"""
+    raw = os.environ.get("MEMORY_MCP_PROXY_RETAIN_WAIT_S", "").strip()
+    if not raw:
+        return DEFAULT_RETAIN_WAIT_S
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_RETAIN_WAIT_S
+    if value != value or value < 0:  # NaN 或負數
+        return 0.0
+    return min(value, 30.0)
+
+
 class OutboxStore:
     """Durable SQLite outbox for Layer 2 Hindsight sync retries."""
 
@@ -1496,6 +1513,11 @@ class MemoryProxyService:
         self._layer1_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._worker_wakeup = threading.Event()
+        # OPT-03：outbox worker 處理完事件時通知等待中的 retain（取代輪詢），並記錄遠端連續失敗數
+        self._outbox_cond = threading.Condition()
+        self._remote_consecutive_failures = 0
+        self._replay_engine: Optional[Any] = None
+        self._replay_engine_cls: Optional[Any] = None
 
         self._privacy_guard, self._journal_cls, self._replay_cls = _load_memory_modules(agents_home)
         self._load_hindsight_config, self._hindsight_client_cls = _load_hindsight_support(agents_home)
@@ -1506,9 +1528,10 @@ class MemoryProxyService:
         # Initialize Layer 1 DB schema up front so /health and recall work on empty homes.
         with self._layer1_lock:
             try:
-                self._replay_cls(memory_root=self.memory_root)
+                self._replay_engine = self._replay_cls(memory_root=self.memory_root)
+                self._replay_engine_cls = self._replay_cls
             except Exception:
-                pass
+                self._replay_engine = None
 
         self.p2p = BackgroundP2PSyncManager(
             agents_home,
@@ -1532,6 +1555,8 @@ class MemoryProxyService:
     def close(self) -> None:
         self._stop_event.set()
         self._worker_wakeup.set()
+        with self._outbox_cond:  # 喚醒等待 Layer 2 的 retain（OPT-03）
+            self._outbox_cond.notify_all()
         self.p2p.stop()
         if self._worker_thread is not None and self._worker_thread.is_alive():
             self._worker_thread.join(timeout=2.0)
@@ -1603,6 +1628,7 @@ class MemoryProxyService:
                     error=cfg_status,
                     permanent_fail=False,
                 )
+                self._notify_outbox_result(success=False)
                 continue
 
             # Defense-in-depth: never emit unredacted credentials from outbox.
@@ -1657,6 +1683,7 @@ class MemoryProxyService:
                         pass
                 self.outbox.mark_synced(event_id, operation_id=op_id)
                 synced += 1
+                self._notify_outbox_result(success=True)
             except Exception as exc:
                 delay = min(300.0, 2.0 * (2 ** min(attempts - 1, 7)))
                 self.outbox.mark_retry(
@@ -1666,7 +1693,37 @@ class MemoryProxyService:
                     error=_safe_error_summary(exc),
                     permanent_fail=False,
                 )
+                self._notify_outbox_result(success=False)
         return synced
+
+    def _wait_for_outbox_attempt(self, event_id: str) -> None:
+        """等待 outbox worker 對此事件完成第一次嘗試（OPT-03）。
+
+        - 以 Condition 等待 worker 通知，不輪詢。
+        - 上限為 MEMORY_MCP_PROXY_RETAIN_WAIT_S（預設 2.5 秒，0 表示不等待）。
+        - 已知遠端離線（連續失敗中）時不等待，收據直接回報「已排入背景重試佇列」。
+        """
+        wait_s = _retain_wait_seconds()
+        if wait_s <= 0:
+            return
+
+        def attempted() -> bool:
+            st = self.outbox.get_status(event_id)
+            return bool(st) and (st.get("status") in ("synced", "failed") or int(st.get("attempts") or 0) >= 1)
+
+        with self._outbox_cond:
+            if self._remote_consecutive_failures > 0:
+                return
+            self._outbox_cond.wait_for(
+                lambda: attempted() or self._stop_event.is_set(),
+                timeout=wait_s,
+            )
+
+    def _notify_outbox_result(self, *, success: bool) -> None:
+        """記錄遠端成功／失敗並喚醒等待中的 retain（OPT-03）。"""
+        with self._outbox_cond:
+            self._remote_consecutive_failures = 0 if success else self._remote_consecutive_failures + 1
+            self._outbox_cond.notify_all()
 
     def _outbox_worker_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -1788,8 +1845,12 @@ class MemoryProxyService:
                 if not event_id:
                     raise RuntimeError("JournalManager.append_event returned empty event_id")
 
-                re_engine = self._replay_cls(memory_root=self.memory_root)
-                re_engine.replay_all_journals()
+                # OPT-03：共用服務層的 ReplayEngine（受 _layer1_lock 保護），不再每次重建與初始化 schema；
+                # _replay_cls 被替換（例如模組重新載入）時重建，確保使用目前的實作
+                if self._replay_engine is None or self._replay_engine_cls is not self._replay_cls:
+                    self._replay_engine = self._replay_cls(memory_root=self.memory_root)
+                    self._replay_engine_cls = self._replay_cls
+                self._replay_engine.replay_all_journals()
 
                 with closing(sqlite3.connect(str(self.memory_db_path), timeout=5.0)) as conn:
                     row = conn.execute(
@@ -1837,12 +1898,7 @@ class MemoryProxyService:
             )
             self._worker_wakeup.set()
             if self._worker_thread is not None and self._worker_thread.is_alive():
-                deadline = time.monotonic() + 2.5
-                while time.monotonic() < deadline:
-                    st = self.outbox.get_status(event_id)
-                    if st and (st.get("status") in ("synced", "failed") or int(st.get("attempts") or 0) >= 1):
-                        break
-                    time.sleep(0.05)
+                self._wait_for_outbox_attempt(event_id)
             else:
                 try:
                     self.process_outbox_once()
