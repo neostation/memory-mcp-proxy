@@ -306,6 +306,10 @@ class MeshDaemon:
         self._threads = []
         self._last_sync_times = {}
         self.last_sync_stats: Dict[str, Any] = self._empty_stats()
+        # OPT-05: 記憶體內清單雜湊與 journal 行數快取（不寫入同步目錄）
+        self._cache_lock = threading.Lock()
+        self._manifest_hash_cache: dict[str, tuple[int, int, str, bool]] = {}
+        self._journal_line_cache: dict[str, tuple[int, int, int, bool]] = {}
 
     @staticmethod
     def _empty_stats() -> Dict[str, Any]:
@@ -432,10 +436,8 @@ class MeshDaemon:
         clocks_dirty = False
         local_fp = self.pairing_mgr.local_fingerprint.upper()
 
-        def _record_entry(rel: str, fp: Path, raw: bytes) -> None:
+        def _record_entry(rel: str, sha: str, mtime_sec: int) -> None:
             nonlocal clocks_dirty
-            norm_raw = _normalize_portable_bytes_for_sync(rel, raw)
-            sha = hashlib.sha256(norm_raw).hexdigest()[:16]
             rec = clocks.get(rel)
             if not isinstance(rec, dict) or rec.get("sha256") != sha:
                 prev_vc = dict(rec.get("vc", {})) if isinstance(rec, dict) else {}
@@ -444,19 +446,44 @@ class MeshDaemon:
                 clocks_dirty = True
             manifest[rel] = {
                 "sha256": sha,
-                "mtime": int(fp.stat().st_mtime),
+                "mtime": mtime_sec,
                 "vc": clocks[rel]["vc"],
             }
+
+        def _process_portable_file(rel: str, fp: Path) -> None:
+            if not _is_portable_rel_path(rel, include_skills=include_skills):
+                return
+            try:
+                st = fp.stat()
+            except OSError:
+                return
+            mtime_ns = st.st_mtime_ns
+            size = st.st_size
+            with self._cache_lock:
+                cached = self._manifest_hash_cache.get(rel)
+            if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+                if cached[3]:
+                    return
+                _record_entry(rel, cached[2], int(st.st_mtime))
+                return
+            try:
+                raw = fp.read_bytes()
+            except OSError:
+                return
+            if self._contains_secret(raw):
+                with self._cache_lock:
+                    self._manifest_hash_cache[rel] = (mtime_ns, size, "", True)
+                return
+            norm_raw = _normalize_portable_bytes_for_sync(rel, raw)
+            sha = hashlib.sha256(norm_raw).hexdigest()[:16]
+            with self._cache_lock:
+                self._manifest_hash_cache[rel] = (mtime_ns, size, sha, False)
+            _record_entry(rel, sha, int(st.st_mtime))
 
         for entry in targets:
             if entry.is_file():
                 rel = entry.relative_to(self.agents_root).as_posix()
-                try:
-                    raw = entry.read_bytes()
-                except OSError:
-                    continue
-                if _is_portable_rel_path(rel, include_skills=include_skills) and not self._contains_secret(raw):
-                    _record_entry(rel, entry, raw)
+                _process_portable_file(rel, entry)
                 continue
             base_root = self.agents_root if entry != self.skills_root else self.skills_root.parent
             for root, dirs, files in os.walk(entry):
@@ -466,15 +493,7 @@ class MeshDaemon:
                     if fp.is_symlink():
                         continue
                     rel = ("skills/" + fp.relative_to(self.skills_root).as_posix()) if entry == self.skills_root else fp.relative_to(base_root).as_posix()
-                    if not _is_portable_rel_path(rel, include_skills=include_skills):
-                        continue
-                    try:
-                        raw = fp.read_bytes()
-                    except OSError:
-                        continue
-                    if self._contains_secret(raw):
-                        continue
-                    _record_entry(rel, fp, raw)
+                    _process_portable_file(rel, fp)
 
         if clocks_dirty:
             self._save_vector_clocks(clocks)
@@ -944,8 +963,42 @@ class MeshDaemon:
         result = {}
         for p in self.journal_mgr.list_all_journals():
             try:
-                with open(p, "r", encoding="utf-8") as f:
-                    count = sum(1 for _ in f)
+                st = p.stat()
+                size = st.st_size
+                mtime_ns = st.st_mtime_ns
+                key = str(p)
+                with self._cache_lock:
+                    cached = self._journal_line_cache.get(key)
+                if cached is not None and cached[0] == size and cached[1] == mtime_ns:
+                    result[p.name] = cached[2]
+                    continue
+
+                if size == 0:
+                    count = 0
+                    ends_nl = False
+                elif cached is not None and size > cached[0] and cached[3]:
+                    # 檔案僅向後追加且前次以換行結尾：從上次 byte 位置增量計數
+                    with open(p, "rb") as f:
+                        f.seek(cached[0])
+                        delta = f.read(size - cached[0])
+                    added = delta.count(b"\n") + (0 if delta.endswith(b"\n") else 1) if delta else 0
+                    count = cached[2] + added
+                    ends_nl = delta.endswith(b"\n") if delta else cached[3]
+                else:
+                    count = 0
+                    ends_nl = False
+                    with open(p, "rb") as f:
+                        while True:
+                            chunk = f.read(65536)
+                            if not chunk:
+                                break
+                            count += chunk.count(b"\n")
+                            ends_nl = chunk.endswith(b"\n")
+                    if size > 0 and not ends_nl:
+                        count += 1
+
+                with self._cache_lock:
+                    self._journal_line_cache[key] = (size, mtime_ns, count, ends_nl)
                 result[p.name] = count
             except Exception:
                 result[p.name] = 0
