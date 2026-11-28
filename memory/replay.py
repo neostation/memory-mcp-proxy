@@ -16,10 +16,14 @@ import sys
 import json
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from memory.journal import JournalManager
+
+# SQLite 鎖等待秒數（busy_timeout），沿用 sqlite3.connect 的既有預設值
+SQLITE_TIMEOUT_S = 5.0
 
 
 def event_search_text(payload: Mapping[str, Any]) -> str:
@@ -55,9 +59,23 @@ class ReplayEngine:
         self.memory_root.mkdir(parents=True, exist_ok=True)
         self._init_db_schema()
 
+    def _connect(self) -> sqlite3.Connection:
+        """開啟 memory.db 連線。
+
+        呼叫端必須以 `closing(...)` 包住，確保連線關閉；
+        `with sqlite3.connect(...) as conn` 只會 commit，不會關閉連線。
+        timeout 沿用 sqlite3 既有預設 5 秒（即 busy_timeout）；
+        synchronous 為連線層級設定，WAL 模式下 NORMAL 即可確保資料庫一致性。
+        """
+        conn = sqlite3.connect(self.db_path, timeout=SQLITE_TIMEOUT_S)
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        return conn
+
     def _init_db_schema(self):
         """確保 SQLite 記憶表格結構就位 (包含 memory_events 與 observations / FTS)"""
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(self._connect()) as conn, conn:
+            # WAL 會持久寫入資料庫檔頭，讓 outbox worker、retain、recall 可同時讀寫
+            conn.execute("PRAGMA journal_mode=WAL;")
             cursor = conn.cursor()
             cursor.execute("""
             CREATE TABLE IF NOT EXISTS memory_events (
@@ -194,7 +212,7 @@ class ReplayEngine:
         last_line = start_line - 1
         last_event_id = file_checkpoint.get("last_event_id")
 
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(self._connect()) as conn, conn:
             cursor = conn.cursor()
             for line_idx, event in new_events:
                 event_id = event.get("event_id")
@@ -300,7 +318,7 @@ class ReplayEngine:
 
     def query_project_memories(self, project_namespace: str, limit: int = 50) -> list[dict[str, Any]]:
         """檢索指定專案命名空間下的最新記憶事件"""
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(self._connect()) as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             cursor.execute("""
