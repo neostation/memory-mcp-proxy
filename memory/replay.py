@@ -323,9 +323,22 @@ class ReplayEngine:
         # - 有 offset 但驗證失敗：檔案已不是原本那份的延續（替換、壓實、截短），新檔前段的事件也可能是新的，
         #   必須從第 0 行重讀（事件寫入冪等），並允許水位回退；不可沿用舊行號而漏讀。
         # - 舊格式（沒有 offset）：沿用行號讀取並補上 offset；若檔案行數已少於水位（截短）同樣從頭重讀。
+        # 契約：journal 只追加（所有寫入經 journal_append_lock 追加；壓實為改名搬移），offset 之前的內容不得原地改寫。
+        # 已知限制：同一 inode 原地改寫 offset 之前的內容、且保留 offset 前一行與其位置時無法偵測（不重讀前段即無從得知）。
         new_events = None
         reset = False
         saved_offset = file_checkpoint.get("last_byte_offset")
+        # 檔案身分（st_dev, st_ino）不同代表已被替換（例如 os.replace），offset 一律不可信
+        try:
+            st = journal_path.stat()
+            identity = [st.st_dev, st.st_ino]
+        except OSError:
+            identity = None
+        saved_identity = file_checkpoint.get("journal_identity")
+        if isinstance(saved_offset, int) and saved_identity is not None and identity is not None and list(saved_identity) != identity:
+            new_events = None
+            reset = True
+            saved_offset = None
         if isinstance(saved_offset, int):
             new_events = self.journal_manager.read_events_from_offset(
                 journal_path, start_line, saved_offset, file_checkpoint.get("last_event_id")
@@ -447,6 +460,7 @@ class ReplayEngine:
             "last_processed_line": last_line,
             "last_event_id": last_event_id,
             "last_byte_offset": last_offset,
+            "journal_identity": identity,
             "last_replayed_at": now_str
         })
 

@@ -211,6 +211,31 @@ class TestFallback(_Isolated):
         self.engine._advance_checkpoint(self.journal.name, {"last_processed_line": 2}, regress_from=newer)
         self.assertEqual(self._cp()["last_processed_line"], 2)
 
+    def test_replacement_keeping_last_line_at_same_offset_detected_by_identity(self) -> None:
+        """Codex 反例的「替換檔案」版本：新檔前段不同、但保留最後一行與其結尾位置，以 os.replace 換入。
+        offset 前一行驗證會通過，須以檔案身分（inode）發現並從頭重讀。"""
+        self._append(4)
+        self.engine.replay_journal(self.journal)
+        old_lines = self.journal.read_bytes().split(b"\n")[:-1]
+        keep_last = old_lines[-1] + b"\n"
+        prefix_len = len(self.journal.read_bytes()) - len(keep_last)
+        new_prefix = b""
+        i = 0
+        while len(new_prefix) < prefix_len:
+            line = (json.dumps({"event_id": f"r{i}", "action": "memory_retain", "payload": {"content": "r"}}) + "\n").encode()
+            if len(new_prefix) + len(line) > prefix_len:
+                line = b" " * (prefix_len - len(new_prefix) - 1) + b"\n"
+            new_prefix += line
+            i += 1
+        tmp = self.journal.with_name(".same-tail.tmp")
+        tmp.write_bytes(new_prefix + keep_last)
+        os.replace(tmp, self.journal)
+        self.engine.replay_journal(self.journal)
+        with closing(sqlite3.connect(str(self.engine.db_path))) as conn:
+            got = conn.execute("SELECT COUNT(*) FROM memory_events WHERE event_id LIKE 'r%';").fetchone()[0]
+        self.assertEqual(got, len([l for l in new_prefix.split(b"\n") if l.strip().startswith(b"{")]))
+        self.assertGreater(got, 0)
+
     def test_old_format_checkpoint_is_upgraded(self) -> None:
         self._append(6)
         self.engine.save_checkpoints({self.journal.name: {"last_processed_line": 2, "last_event_id": None}})
