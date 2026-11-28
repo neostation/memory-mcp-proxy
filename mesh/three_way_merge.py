@@ -85,7 +85,9 @@ def three_way_merge_text(base_text: Optional[str], local_text: str, remote_text:
         has_l = li < len(l_edits)
         has_r = ri < len(r_edits)
 
-        if has_l and (not has_r or l_edits[li][1] < r_edits[ri][0] and not _overlaps(l_edits[li][:2], r_edits[ri][:2])):
+        # 區間首尾相接（例如 [0,1) 與 [1,2)）不算重疊，可依序套用（BUG-01）；
+        # 是否重疊一律交給 _overlaps 判定，邊界插入仍會被視為重疊而進入衝突處理。
+        if has_l and (not has_r or l_edits[li][1] <= r_edits[ri][0] and not _overlaps(l_edits[li][:2], r_edits[ri][:2])):
             b0, b1, l_rep = l_edits[li]
             out.extend(base_lines[pos:b0])
             out.extend(l_rep)
@@ -93,7 +95,7 @@ def three_way_merge_text(base_text: Optional[str], local_text: str, remote_text:
             li += 1
             continue
 
-        if has_r and (not has_l or r_edits[ri][1] < l_edits[li][0] and not _overlaps(l_edits[li][:2], r_edits[ri][:2])):
+        if has_r and (not has_l or r_edits[ri][1] <= l_edits[li][0] and not _overlaps(l_edits[li][:2], r_edits[ri][:2])):
             b0, b1, r_rep = r_edits[ri]
             out.extend(base_lines[pos:b0])
             out.extend(r_rep)
