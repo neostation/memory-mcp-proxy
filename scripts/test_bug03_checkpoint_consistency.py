@@ -107,6 +107,31 @@ class TestCheckpointLostUpdate(_IsolatedHome):
         self.assertEqual(cps[jx.name]["last_processed_line"], 19, "水位由 19 回退")
 
 
+class TestCheckpointLockRelease(_IsolatedHome):
+    def test_lock_released_when_body_raises(self) -> None:
+        """鎖內發生例外時必須釋放鎖，原例外不得被遮蔽；之後可再次取得鎖。"""
+        engine = ReplayEngine(memory_root=self.root)
+        with self.assertRaises(RuntimeError):
+            with engine._checkpoints_lock():
+                raise RuntimeError("boom")
+        with engine._checkpoints_lock():
+            pass
+
+    def test_lock_acquire_failure_propagates_original_error(self) -> None:
+        """取得鎖失敗時回報原本的錯誤，不嘗試解鎖、且描述符被關閉。"""
+        import memory.replay as replay_mod
+        if replay_mod.fcntl is None:
+            self.skipTest("僅適用 fcntl 平台")
+        engine = ReplayEngine(memory_root=self.root)
+        closed: list[int] = []
+        real_close = os.close
+        with mock.patch.object(replay_mod.fcntl, "flock", side_effect=OSError("acquire failed")), \
+             mock.patch.object(replay_mod.os, "close", side_effect=lambda fd: (closed.append(fd), real_close(fd))):
+            with self.assertRaisesRegex(OSError, "acquire failed"):
+                with engine._checkpoints_lock():
+                    self.fail("不應進入鎖內")
+        self.assertEqual(len(closed), 1)
+
 class TestObservationFtsIdempotent(_IsolatedHome):
     def test_replaying_observation_twice_keeps_single_fts_row(self) -> None:
         jm = JournalManager(memory_root=self.root, device_id="devO")
@@ -144,7 +169,8 @@ class TestMultiProcessReplay(_IsolatedHome):
         checkpoints = ReplayEngine.load_checkpoints(cps)
         jm = JournalManager(memory_root=self.root)
         for j in jm.list_all_journals():
-            lines = sum(1 for _ in open(j, "r", encoding="utf-8"))
+            with open(j, "r", encoding="utf-8") as fh:
+                lines = sum(1 for _ in fh)
             if any(d in j.name for d in devices):
                 self.assertEqual(checkpoints.get(j.name, {}).get("last_processed_line"), lines - 1, j.name)
 

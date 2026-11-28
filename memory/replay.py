@@ -233,22 +233,27 @@ class ReplayEngine:
         """
         lock_path = self.checkpoints_path.with_name(f".{self.checkpoints_path.name}.lock")
         fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o666)
+        locked = False
         try:
             if fcntl is not None:
                 fcntl.flock(fd, fcntl.LOCK_EX)
             elif msvcrt is not None:  # pragma: no cover - Windows 專用
                 os.lseek(fd, 0, os.SEEK_SET)
                 msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            locked = True
             yield
         finally:
-            try:
-                if fcntl is not None:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                elif msvcrt is not None:  # pragma: no cover - Windows 專用
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            finally:
-                os.close(fd)
+            # 只在確實取得鎖時解鎖；解鎖失敗不得遮蔽原本的例外（關閉描述符時系統也會釋放鎖）
+            if locked:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    elif msvcrt is not None:  # pragma: no cover - Windows 專用
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+            os.close(fd)
 
     def _advance_checkpoint(self, filename: str, entry: Mapping[str, Any]) -> None:
         """在鎖內以磁碟上最新的 checkpoints 為基礎，只更新指定 journal 的水位。
