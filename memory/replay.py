@@ -17,9 +17,19 @@ import json
 import sqlite3
 import time
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, Mapping, Optional
+
+try:  # 跨行程檔案鎖：Unix 用 fcntl，Windows 用 msvcrt（皆為標準函式庫）
+    import fcntl
+    msvcrt = None
+except ImportError:  # pragma: no cover - Windows 專用
+    fcntl = None
+    try:
+        import msvcrt
+    except ImportError:
+        msvcrt = None
 
 from memory.journal import JournalManager
 
@@ -213,6 +223,47 @@ class ReplayEngine:
                 pass
             raise
 
+    @contextmanager
+    def _checkpoints_lock(self):
+        """跨行程互斥鎖，保護 checkpoints.json 的「讀取→合併→寫入」。
+
+        鎖檔 `.checkpoints.json.lock` 以「.」開頭，mesh 同步會略過。
+        Unix 用 fcntl.flock（每次開檔各自持鎖，同行程多執行緒也互斥）；
+        Windows 用 msvcrt.locking（約 10 秒取不到鎖即拋出 OSError）。
+        """
+        lock_path = self.checkpoints_path.with_name(f".{self.checkpoints_path.name}.lock")
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o666)
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            elif msvcrt is not None:  # pragma: no cover - Windows 專用
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            yield
+        finally:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                elif msvcrt is not None:  # pragma: no cover - Windows 專用
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            finally:
+                os.close(fd)
+
+    def _advance_checkpoint(self, filename: str, entry: Mapping[str, Any]) -> None:
+        """在鎖內以磁碟上最新的 checkpoints 為基礎，只更新指定 journal 的水位。
+
+        - 其他 journal 的項目一律沿用磁碟上的最新值，不會被本行程的舊快照覆蓋。
+        - 水位只前進：若磁碟上已有更大的 last_processed_line，保留較大者。
+        """
+        with self._checkpoints_lock():
+            checkpoints = self.load_checkpoints()
+            current = checkpoints.get(filename) or {}
+            if entry.get("last_processed_line", -1) < current.get("last_processed_line", -1):
+                return
+            checkpoints[filename] = dict(entry)
+            self.save_checkpoints(checkpoints)
+
     def replay_journal(self, journal_path: Path) -> int:
         """重播單一 journal 檔案尚未消費的增量事件，返回成功寫入筆數"""
         filename = journal_path.name
@@ -295,6 +346,12 @@ class ReplayEngine:
                             payload.get("last_error", None)
                         ))
                         try:
+                            # FTS5 虛擬表沒有主鍵，INSERT OR REPLACE 不會取代舊列；
+                            # 先刪除同一 observation_id 的舊列，重播時才不會累積重複列（BUG-03）
+                            cursor.execute(
+                                "DELETE FROM observations_fts WHERE observation_id = ?;",
+                                (obs_id_val,),
+                            )
                             cursor.execute("""
                             INSERT OR REPLACE INTO observations_fts(observation_id, project_id, title, summary, decision, tags)
                             VALUES (?, ?, ?, ?, ?, ?);
@@ -317,13 +374,12 @@ class ReplayEngine:
             
             conn.commit()
 
-        # 更新該日誌的水位線
-        checkpoints[filename] = {
+        # 更新該日誌的水位線：在跨行程鎖內重新讀取最新內容、只更新本檔、且只允許前進（BUG-03）
+        self._advance_checkpoint(filename, {
             "last_processed_line": last_line,
             "last_event_id": last_event_id,
             "last_replayed_at": now_str
-        }
-        self.save_checkpoints(checkpoints)
+        })
 
         return replayed_count
 
