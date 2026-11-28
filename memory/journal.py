@@ -172,7 +172,9 @@ class JournalManager:
         exported = 0
         try:
             import sqlite3
-            with sqlite3.connect(db) as conn:
+            from contextlib import closing
+            # closing 確保連線關閉；sqlite3 的 with 只負責 commit，不會關閉連線
+            with closing(sqlite3.connect(db, timeout=5.0)) as conn, conn:
                 cursor = conn.cursor()
                 cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='observations';")
                 if not cursor.fetchone():
