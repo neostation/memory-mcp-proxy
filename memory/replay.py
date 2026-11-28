@@ -1,0 +1,324 @@
+#!/usr/bin/env -S uv run
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""
+memory/replay.py - 本地記憶收斂重播引擎 (Replay Engine)
+追蹤 checkpoints.json 水位線，將來自各設備的增量日誌自動、冪等 (Idempotent) 地寫入本機 SQLite memory.db。
+支援 PEP 723 規格與 uv run 極速跨平台執行。
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import json
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any, Mapping, Optional
+
+from memory.journal import JournalManager
+
+
+def event_search_text(payload: Mapping[str, Any]) -> str:
+    """取出事件可供檢索的主要文字（與 recall 顯示內容的取值順序一致）。"""
+    return str(
+        payload.get("content")
+        or payload.get("summary")
+        or payload.get("title")
+        or payload.get("decision")
+        or ""
+    )
+
+
+def event_search_tags(payload: Mapping[str, Any]) -> str:
+    """將事件 tags 正規化為可檢索字串。"""
+    tags = payload.get("tags")
+    if isinstance(tags, list):
+        return " ".join(str(t) for t in tags)
+    return str(tags or "")
+
+
+class ReplayEngine:
+    def __init__(self, memory_root: Optional[Path] = None):
+        if memory_root is None:
+            self.memory_root = Path.home() / ".agents" / "memory"
+        else:
+            self.memory_root = Path(memory_root).resolve()
+
+        self.db_path = self.memory_root / "memory.db"
+        self.checkpoints_path = self.memory_root / "checkpoints.json"
+        self.journal_manager = JournalManager(memory_root=self.memory_root)
+        
+        self.memory_root.mkdir(parents=True, exist_ok=True)
+        self._init_db_schema()
+
+    def _init_db_schema(self):
+        """確保 SQLite 記憶表格結構就位 (包含 memory_events 與 observations / FTS)"""
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS memory_events (
+                event_id TEXT PRIMARY KEY,
+                origin_device TEXT NOT NULL,
+                project_namespace TEXT NOT NULL,
+                action TEXT NOT NULL,
+                timestamp TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                signature TEXT NOT NULL,
+                replayed_at TEXT NOT NULL
+            );
+            """)
+            cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_project_events ON memory_events(project_namespace, timestamp);
+            """)
+            cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_origin_device ON memory_events(origin_device);
+            """)
+            # observations 表格
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS observations (
+                observation_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                importance INTEGER NOT NULL,
+                tags_json TEXT NOT NULL,
+                evidence_json TEXT NOT NULL,
+                supersedes_json TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                hindsight_status TEXT NOT NULL,
+                last_error TEXT,
+                UNIQUE(project_id, fingerprint)
+            );
+            """)
+            cursor.execute("""
+            CREATE INDEX IF NOT EXISTS observations_timeline_idx ON observations(project_id, created_at, observation_id);
+            """)
+            # observations 全文檢索虛擬表 (FTS5)
+            try:
+                cursor.execute("""
+                CREATE VIRTUAL TABLE IF NOT EXISTS observations_fts USING fts5(
+                    observation_id UNINDEXED,
+                    project_id UNINDEXED,
+                    title,
+                    summary,
+                    decision,
+                    tags
+                );
+                """)
+            except Exception:
+                pass
+            self._ensure_events_fts(cursor)
+            conn.commit()
+
+    def _ensure_events_fts(self, cursor: sqlite3.Cursor) -> None:
+        """建立 memory_events 的全文索引（trigram，支援中英文子字串），首次建立時自動補建既有事件。
+
+        retain 事件不寫入 observations，避免被 export_observations_to_journal 重新匯出成重複事件。
+        """
+        exists = cursor.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_events_fts';"
+        ).fetchone()
+        if exists:
+            return
+        try:
+            cursor.execute("""
+            CREATE VIRTUAL TABLE memory_events_fts USING fts5(
+                event_id UNINDEXED,
+                project_namespace UNINDEXED,
+                content,
+                tags,
+                tokenize = 'trigram'
+            );
+            """)
+        except sqlite3.Error:
+            # SQLite < 3.34 不支援 trigram：維持舊行為（recall 退回掃最近事件）
+            return
+        rows = cursor.execute(
+            "SELECT event_id, project_namespace, payload_json FROM memory_events;"
+        ).fetchall()
+        batch = []
+        for event_id, namespace, payload_json in rows:
+            try:
+                payload = json.loads(payload_json)
+            except Exception:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            text = event_search_text(payload)
+            if text:
+                batch.append((event_id, namespace, text, event_search_tags(payload)))
+        if batch:
+            cursor.executemany(
+                "INSERT INTO memory_events_fts(event_id, project_namespace, content, tags) VALUES (?, ?, ?, ?);",
+                batch,
+            )
+
+    def load_checkpoints(self) -> dict[str, dict[str, Any]]:
+        """讀取水位線配置"""
+        if not self.checkpoints_path.exists():
+            return {}
+        try:
+            return json.loads(self.checkpoints_path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+
+    def save_checkpoints(self, checkpoints: Mapping[str, Any]):
+        """安全寫入水位線配置"""
+        temp_path = self.checkpoints_path.with_suffix(".tmp")
+        temp_path.write_text(json.dumps(checkpoints, indent=2, ensure_ascii=False), encoding="utf-8")
+        temp_path.replace(self.checkpoints_path)
+
+    def replay_journal(self, journal_path: Path) -> int:
+        """重播單一 journal 檔案尚未消費的增量事件，返回成功寫入筆數"""
+        filename = journal_path.name
+        checkpoints = self.load_checkpoints()
+        
+        file_checkpoint = checkpoints.get(filename, {})
+        start_line = file_checkpoint.get("last_processed_line", -1) + 1
+        
+        # 讀取從 start_line 開始的增量
+        new_events = self.journal_manager.read_events(journal_path, start_line=start_line)
+        if not new_events:
+            return 0
+
+        now_str = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        replayed_count = 0
+        last_line = start_line - 1
+        last_event_id = file_checkpoint.get("last_event_id")
+
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.cursor()
+            for line_idx, event in new_events:
+                event_id = event.get("event_id")
+                origin_device = event.get("origin_device", "unknown")
+                project_namespace = event.get("project_namespace", "")
+                action = event.get("action", "")
+                timestamp = event.get("timestamp", now_str)
+                payload = event.get("payload", {})
+                payload_json = json.dumps(payload, ensure_ascii=False)
+                signature = event.get("signature", "")
+
+                try:
+                    # 1. 寫入通用 memory_events (INSERT OR IGNORE 確保冪等性)
+                    cursor.execute("""
+                    INSERT OR IGNORE INTO memory_events 
+                    (event_id, origin_device, project_namespace, action, timestamp, payload_json, signature, replayed_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                    """, (event_id, origin_device, project_namespace, action, timestamp, payload_json, signature, now_str))
+                    
+                    if cursor.rowcount > 0:
+                        replayed_count += 1
+                        # 新事件同步寫入全文索引（INSERT OR IGNORE 未插入時不重複索引）
+                        if isinstance(payload, dict):
+                            text = event_search_text(payload)
+                            if text:
+                                try:
+                                    cursor.execute(
+                                        "INSERT INTO memory_events_fts(event_id, project_namespace, content, tags) "
+                                        "VALUES (?, ?, ?, ?);",
+                                        (event_id, project_namespace, text, event_search_tags(payload)),
+                                    )
+                                except sqlite3.Error:
+                                    pass
+
+                    # 2. 若為 observation 事件，同步收斂寫入 observations 表格與 FTS 虛擬表
+                    obs_id = payload.get("observation_id")
+                    if action == "observation_upsert" or obs_id:
+                        obs_id_val = obs_id or event_id
+                        proj_val = payload.get("project_id", project_namespace)
+                        cursor.execute("""
+                        INSERT OR REPLACE INTO observations (
+                            observation_id, project_id, session_id, created_at, kind,
+                            title, summary, decision, importance, tags_json,
+                            evidence_json, supersedes_json, fingerprint, hindsight_status, last_error
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        """, (
+                            obs_id_val,
+                            proj_val,
+                            payload.get("session_id", ""),
+                            payload.get("created_at", timestamp),
+                            payload.get("kind", "note"),
+                            payload.get("title", ""),
+                            payload.get("summary", ""),
+                            payload.get("decision", ""),
+                            payload.get("importance", 1),
+                            payload.get("tags_json", "[]"),
+                            payload.get("evidence_json", "[]"),
+                            payload.get("supersedes_json", "[]"),
+                            payload.get("fingerprint", event_id),
+                            payload.get("hindsight_status", "synced"),
+                            payload.get("last_error", None)
+                        ))
+                        try:
+                            cursor.execute("""
+                            INSERT OR REPLACE INTO observations_fts(observation_id, project_id, title, summary, decision, tags)
+                            VALUES (?, ?, ?, ?, ?, ?);
+                            """, (
+                                obs_id_val,
+                                proj_val,
+                                payload.get("title", ""),
+                                payload.get("summary", ""),
+                                payload.get("decision", ""),
+                                payload.get("tags_json", "")
+                            ))
+                        except Exception:
+                            pass
+
+                except Exception as e:
+                    print(f"⚠️ [ReplayEngine] 寫入事件失敗 {event_id}: {e}")
+
+                last_line = line_idx
+                last_event_id = event_id
+            
+            conn.commit()
+
+        # 更新該日誌的水位線
+        checkpoints[filename] = {
+            "last_processed_line": last_line,
+            "last_event_id": last_event_id,
+            "last_replayed_at": now_str
+        }
+        self.save_checkpoints(checkpoints)
+
+        return replayed_count
+
+    def replay_all_journals(self) -> dict[str, int]:
+        """掃描所有日誌檔案並批次重播收斂"""
+        results = {}
+        for j in self.journal_manager.list_all_journals():
+            count = self.replay_journal(j)
+            results[j.name] = count
+        return results
+
+    def query_project_memories(self, project_namespace: str, limit: int = 50) -> list[dict[str, Any]]:
+        """檢索指定專案命名空間下的最新記憶事件"""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("""
+            SELECT event_id, origin_device, project_namespace, action, timestamp, payload_json, signature, replayed_at
+            FROM memory_events
+            WHERE project_namespace = ?
+            ORDER BY timestamp DESC
+            LIMIT ?;
+            """, (project_namespace, limit))
+            rows = cursor.fetchall()
+            
+            output = []
+            for r in rows:
+                item = dict(r)
+                try:
+                    item["payload"] = json.loads(item["payload_json"])
+                except Exception:
+                    item["payload"] = {}
+                del item["payload_json"]
+                output.append(item)
+            return output

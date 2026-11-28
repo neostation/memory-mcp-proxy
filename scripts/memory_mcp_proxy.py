@@ -1,0 +1,2956 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""Pure-stdlib local Memory MCP Proxy (Option B).
+
+Provides Streamable HTTP (`POST /mcp`, `DELETE /mcp`, `GET /mcp` -> 405,
+`GET /health`) and `stdio` transports with strict loopback binding,
+Host/Origin DNS-rebinding defenses, Bearer token authentication,
+Default-Deny MCP tool ACL, Layer 1 SQLite event-sourced writes under an
+in-process lock, and an asynchronous durable SQLite outbox for Layer 2
+Hindsight sync.
+"""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import closing, redirect_stdout
+from datetime import datetime, timezone
+import hmac
+import http.server
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import signal
+import socket
+import sqlite3
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Callable, Mapping, Optional
+import urllib.parse
+
+if sys.platform == "win32":
+    for _stream in (sys.stdin, sys.stdout, sys.stderr):
+        try:
+            if hasattr(_stream, "reconfigure"):
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+PROXY_VERSION = "1.3.0"
+PROXY_INSTRUCTIONS = (
+    "Memory MCP Proxy (Option B v1.3.0) is the unified runtime for memory, cross-device P2P sync, "
+    "project scaffolding, and .agentignore security checks (zero host PreToolUse hooks required). "
+    "Use ONLY these 8 tools: "
+    "(1) memory_recall / memory_reflect for Layer 1 memory.db and Layer 2 Hindsight reads; "
+    "(2) memory_retain for durable memory persistence (Layer 1 privacy & .agentignore gate, SQLite commit, Hindsight outbox); "
+    "(3) memory_sync for immediate single-sided cross-device P2P sync on '記憶同步' "
+    "(background listener/auto-sync stay active automatically); "
+    "(4) project_scaffold / project_health when creating or onboarding a project missing init.sh, init.py, feature_list.json, or progress.md; "
+    "(5) agentignore_check to verify whether file paths are protected by global ~/.agents/agentignore or project .agentignore; "
+    "(6) memory_status for health, outbox, and P2P diagnostics. "
+    "Forbidden: writing memory as .md/Obsidian notes, or calling raw hindsight-memory retain/sync_retain/delete_* directly."
+)
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 49210
+DEFAULT_P2P_DISCOVERY_PORT = 49200
+DEFAULT_P2P_SYNC_PORT = 49201
+DEFAULT_P2P_AUTO_INTERVAL = 120.0
+MAX_REQUEST_BODY_BYTES = 1024 * 1024  # 1 MiB
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
+DEFAULT_PROTOCOL_VERSION = "2025-03-26"
+ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
+
+ALLOWED_TOOLS = frozenset({
+    "memory_retain",
+    "memory_recall",
+    "memory_reflect",
+    "memory_status",
+    "memory_sync",
+    "project_scaffold",
+    "project_health",
+    "agentignore_check",
+})
+
+VETOED_TOOLS = frozenset({
+    "retain",
+    "sync_retain",
+    "delete_memory",
+    "clear_memories",
+    "delete_bank",
+})
+
+_URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+@)?([^\s]+)")
+_BEARER_IN_TEXT_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _safe_error_summary(exc: Exception) -> str:
+    """Return a short error summary with URLs/credentials scrubbed."""
+    msg = f"{type(exc).__name__}: {exc}"
+    msg = _BEARER_IN_TEXT_RE.sub("Bearer [REDACTED]", msg)
+    msg = _URL_CRED_RE.sub("[REDACTED_URL]", msg)
+    return msg[:240]
+
+
+def validate_loopback_host(host: str) -> str:
+    """Allow only literal loopback addresses 127.0.0.1 or ::1."""
+    normalized = (host or "").strip()
+    if normalized not in ALLOWED_LOOPBACK_HOSTS:
+        raise ValueError(
+            f"Refusing non-loopback bind host {host!r}; only '127.0.0.1' or '::1' is allowed."
+        )
+    return normalized
+
+
+def resolve_port(cli_port: Optional[int]) -> int:
+    """Resolve bind port from CLI flag, env MEMORY_MCP_PROXY_PORT, or default 49210."""
+    if cli_port is not None:
+        port = cli_port
+    else:
+        raw_env = os.environ.get("MEMORY_MCP_PROXY_PORT", "").strip()
+        if raw_env:
+            try:
+                port = int(raw_env)
+            except ValueError as exc:
+                raise ValueError(f"Invalid MEMORY_MCP_PROXY_PORT: {raw_env!r}") from exc
+        else:
+            port = DEFAULT_PORT
+    if port < 0 or port > 65535:
+        raise ValueError(f"Port out of range (0..65535): {port}")
+    return port
+
+
+def resolve_agents_home(agents_home: Optional[str | Path] = None) -> Path:
+    raw = str(agents_home).strip() if agents_home is not None else ""
+    base = Path(raw).expanduser() if raw else (Path.home() / ".agents")
+    return base.resolve(strict=False)
+
+
+def _candidate_code_roots(agents_home: Path) -> list[Path]:
+    """Return candidate roots where shared ~/.agents modules may live."""
+    candidates = [
+        agents_home,
+        Path(__file__).resolve().parent.parent,
+        Path.home() / ".agents",
+    ]
+    deduped: list[Path] = []
+    seen: set[str] = set()
+    for c in candidates:
+        resolved = str(c.resolve(strict=False))
+        if resolved not in seen:
+            seen.add(resolved)
+            deduped.append(c)
+    return deduped
+
+
+def _load_module_from_path(module_name: str, file_path: Path) -> Any:
+    spec = importlib.util.spec_from_file_location(module_name, str(file_path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load module spec from {file_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(module_name, None)
+        raise
+    return module
+
+
+def _load_memory_modules(agents_home: Path) -> tuple[Any, Any, Any]:
+    """Load privacy_guard, JournalManager, and ReplayEngine."""
+    mem_root_parent: Optional[Path] = None
+    for candidate in _candidate_code_roots(agents_home):
+        mem_dir = candidate / "memory"
+        if (
+            (mem_dir / "privacy_guard.py").is_file()
+            and (mem_dir / "journal.py").is_file()
+            and (mem_dir / "replay.py").is_file()
+        ):
+            mem_root_parent = candidate
+            break
+
+    if mem_root_parent is None:
+        raise FileNotFoundError(
+            f"Could not locate memory/{{privacy_guard,journal,replay}}.py under {agents_home} or ~/.agents"
+        )
+
+    parent_str = str(mem_root_parent)
+    if parent_str not in sys.path:
+        sys.path.insert(0, parent_str)
+
+    pg_mod = _load_module_from_path(
+        "proxy_privacy_guard", mem_root_parent / "memory" / "privacy_guard.py"
+    )
+    from memory.journal import JournalManager  # type: ignore
+    from memory.replay import ReplayEngine  # type: ignore
+
+    return pg_mod, JournalManager, ReplayEngine
+
+
+def _load_hindsight_support(
+    agents_home: Path,
+) -> tuple[Optional[Callable[[], dict[str, Any]]], Optional[type]]:
+    """Load Hindsight config loader and HindsightClient scoped to agents_home.
+
+    When running with an isolated --agents-home (different from ~/.agents),
+    only read <agents_home>/hooks/hindsight-hooks/config.json unless a custom
+    common.py inside <agents_home> defines its own loader.
+    """
+    hooks_dir = agents_home / "memory" / "hindsight_client"
+    legacy_hooks_dir = agents_home / "hooks" / "hindsight-hooks"
+    local_common = hooks_dir / "common.py"
+    if not local_common.is_file():
+        local_common = legacy_hooks_dir / "common.py"
+    local_config = agents_home / "conf" / "hindsight.json"
+    if not local_config.is_file():
+        local_config = legacy_hooks_dir / "config.json"
+    default_home = (Path.home() / ".agents").resolve(strict=False)
+    is_isolated = agents_home.resolve(strict=False) != default_home
+
+    common_path: Optional[Path] = None
+    for candidate in _candidate_code_roots(agents_home):
+        for rel_c in (
+            Path("memory") / "hindsight_client" / "common.py",
+            Path("hooks") / "hindsight-hooks" / "common.py",
+        ):
+            cand_common = candidate / rel_c
+            if cand_common.is_file() and not cand_common.is_symlink():
+                common_path = cand_common
+                break
+        if common_path is not None:
+            break
+
+    def _isolated_load_config() -> dict[str, Any]:
+        if not local_config.is_file() or local_config.is_symlink():
+            raise FileNotFoundError(
+                f"Hindsight config not found in isolated agents_home: {local_config}"
+            )
+        with local_config.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            raise ValueError("Hindsight config must be a JSON object")
+        return data
+
+    if common_path is None:
+        return (_isolated_load_config if is_isolated else None), None
+
+    try:
+        common_mod = _load_module_from_path("proxy_hindsight_common", common_path)
+    except Exception:
+        return (_isolated_load_config if is_isolated else None), None
+
+    client_cls = getattr(common_mod, "HindsightClient", None)
+    if client_cls is None:
+        return None, None
+
+    if is_isolated and common_path != local_common:
+        return _isolated_load_config, client_cls
+
+    load_cfg = getattr(common_mod, "load_config", None)
+    return load_cfg, client_cls
+
+
+def ensure_bearer_token(agents_home: Path) -> str:
+    """Load or create the per-machine 32-byte random Bearer token safely."""
+    security_dir = agents_home / "security"
+    if security_dir.is_symlink():
+        raise RuntimeError(f"Refusing symlink security directory: {security_dir}")
+    security_dir.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(security_dir, 0o700)
+        except OSError:
+            pass
+
+    token_path = security_dir / "mcp_proxy.token"
+    if token_path.is_symlink():
+        raise RuntimeError(f"Refusing symlink token file: {token_path}")
+
+    if token_path.exists():
+        if not token_path.is_file():
+            raise RuntimeError(f"Token path exists and is not a regular file: {token_path}")
+        if os.name != "nt":
+            try:
+                mode = token_path.stat().st_mode & 0o777
+                if mode != 0o600:
+                    os.chmod(token_path, 0o600)
+            except OSError:
+                pass
+        existing = token_path.read_text(encoding="utf-8").strip()
+        if len(existing) < 32:
+            raise RuntimeError(f"Existing token file is invalid/too short: {token_path}")
+        return existing
+
+    token = secrets.token_hex(32)  # 32 random bytes (256-bit entropy)
+    fd = -1
+    tmp_path: Optional[Path] = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".mcp_proxy.token.", suffix=".tmp", dir=str(security_dir)
+        )
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            fd = -1
+            handle.write(token + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.name != "nt":
+            os.chmod(tmp_path, 0o600)
+        os.replace(str(tmp_path), str(token_path))
+        tmp_path = None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink()
+
+    if os.name != "nt":
+        try:
+            os.chmod(token_path, 0o600)
+        except OSError:
+            pass
+    return token
+
+
+def _is_valid_hindsight_config(cfg: Any) -> bool:
+    if not isinstance(cfg, dict):
+        return False
+    transport = cfg.get("transport")
+    if not isinstance(transport, dict):
+        return False
+    api_mode = str(transport.get("api_mode") or "").strip().lower()
+    if api_mode == "rest":
+        base = str(transport.get("api_base_url") or "").strip()
+        if not base or "example.com" in base:
+            return False
+    else:
+        tmpl = str(transport.get("default_bank_url_template") or "").strip()
+        if not tmpl or "example.com" in tmpl:
+            return False
+    return True
+
+
+def _select_target_bank(cfg: Mapping[str, Any], project_id: Optional[str] = None) -> str:
+    banks = cfg.get("banks")
+    if not isinstance(banks, Mapping):
+        return "shared"
+    if project_id:
+        project_map = banks.get("project_map")
+        if isinstance(project_map, Mapping) and project_map.get(project_id):
+            return str(project_map[project_id])
+        prefix = str(banks.get("project_prefix") or "").strip()
+        if prefix:
+            return f"{prefix}_{project_id}"
+    return str(banks.get("controller") or banks.get("shared") or "shared")
+
+
+class OutboxStore:
+    """Durable SQLite outbox for Layer 2 Hindsight sync retries."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self._lock = threading.Lock()
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=FULL")
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._lock, closing(self._connect()) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS outbox (
+                    event_id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    tags_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_retry_at REAL NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    operation_id TEXT,
+                    last_error TEXT
+                );
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_outbox_status_retry ON outbox(status, next_retry_at);"
+            )
+            conn.commit()
+
+    def enqueue(
+        self,
+        *,
+        event_id: str,
+        project_id: str,
+        session_id: str,
+        content: str,
+        tags: list[str],
+    ) -> bool:
+        """Idempotently enqueue an event keyed by event_id. Returns True if newly inserted."""
+        now_iso = _utc_now()
+        now_ts = time.time()
+        tags_json = json.dumps(tags, ensure_ascii=False)
+        with self._lock, closing(self._connect()) as conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO outbox (
+                    event_id, project_id, session_id, content, tags_json,
+                    status, attempts, next_retry_at, created_at, updated_at,
+                    operation_id, last_error
+                ) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, NULL, NULL);
+                """,
+                (event_id, project_id, session_id, content, tags_json, now_ts, now_iso, now_iso),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+    def fetch_due(self, now_ts: Optional[float] = None, limit: int = 20) -> list[dict[str, Any]]:
+        ts = time.time() if now_ts is None else now_ts
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM outbox
+                WHERE status = 'pending' AND next_retry_at <= ?
+                ORDER BY created_at ASC
+                LIMIT ?;
+                """,
+                (ts, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def next_due_timestamp(self) -> Optional[float]:
+        with self._lock, closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT MIN(next_retry_at) AS next_ts FROM outbox WHERE status = 'pending';"
+            ).fetchone()
+            if row and row["next_ts"] is not None:
+                return float(row["next_ts"])
+            return None
+
+    def mark_synced(self, event_id: str, operation_id: Optional[str] = None) -> None:
+        with self._lock, closing(self._connect()) as conn:
+            conn.execute(
+                """
+                UPDATE outbox
+                SET status = 'synced', operation_id = ?, last_error = NULL, updated_at = ?
+                WHERE event_id = ?;
+                """,
+                (operation_id, _utc_now(), event_id),
+            )
+            conn.commit()
+
+    def get_status(self, event_id: str) -> Optional[dict[str, Any]]:
+        with self._lock, closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT status, operation_id, attempts, last_error FROM outbox WHERE event_id = ?;",
+                (event_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "status": str(row["status"]),
+                "operation_id": row["operation_id"],
+                "attempts": int(row["attempts"] or 0),
+                "last_error": row["last_error"],
+            }
+
+    def mark_retry(
+        self,
+        event_id: str,
+        *,
+        attempts: int,
+        next_retry_at: float,
+        error: str,
+        permanent_fail: bool = False,
+    ) -> None:
+        status = "failed" if permanent_fail else "pending"
+        with self._lock, closing(self._connect()) as conn:
+            conn.execute(
+                """
+                UPDATE outbox
+                SET status = ?, attempts = ?, next_retry_at = ?, last_error = ?, updated_at = ?
+                WHERE event_id = ?;
+                """,
+                (status, attempts, next_retry_at, error[:240], _utc_now(), event_id),
+            )
+            conn.commit()
+
+    def counts(self) -> dict[str, int]:
+        result = {"pending": 0, "synced": 0, "failed": 0}
+        with self._lock, closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM outbox GROUP BY status;"
+            ).fetchall()
+            for r in rows:
+                st = str(r["status"])
+                if st in result:
+                    result[st] = int(r["cnt"])
+        return result
+
+
+class JSONRPCError(Exception):
+    def __init__(self, code: int, message: str, data: Any = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.data = data
+
+
+TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "memory_retain",
+        "description": (
+            "Retain memory into local Layer 1 Machine Core SQLite (always) and "
+            "asynchronously enqueue for Layer 2 Hindsight sync when permitted by privacy policy."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "content": {"type": "string", "description": "Memory content to store."},
+                "project_id": {"type": "string", "description": "Optional project namespace."},
+                "session_id": {"type": "string", "description": "Optional session identifier."},
+                "trigger": {"type": "string", "description": "Optional trigger label."},
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional tags list.",
+                },
+                "local_only": {
+                    "type": "boolean",
+                    "description": "If true, keep strictly local and skip Hindsight outbox.",
+                },
+                "source_path": {
+                    "type": "string",
+                    "description": "Optional source file path checked against global and project .agentignore before retain.",
+                },
+                "project_root": {
+                    "type": "string",
+                    "description": "Optional project root directory used to resolve project .agentignore rules.",
+                },
+            },
+            "required": ["content"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "memory_recall",
+        "description": "Recall memories from local Layer 1 SQLite and optionally read-only Hindsight.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search query."},
+                "project_id": {"type": "string", "description": "Optional project filter."},
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "description": "Max local results.",
+                },
+                "include_remote": {
+                    "type": "boolean",
+                    "description": "If true, also query Hindsight read-only recall with graceful degradation.",
+                },
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "memory_reflect",
+        "description": "Read-only Hindsight reflect query with graceful fallback when offline.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Reflection question/query."},
+                "project_id": {"type": "string", "description": "Optional project filter."},
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "memory_status",
+        "description": "Return local memory counts, outbox counts, P2P listener status, and Hindsight config availability.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "memory_sync",
+        "description": (
+            "Trigger immediate single-sided P2P incremental sync (memory.db, skills, rules) "
+            "with online peers in the same key group without requiring the peer to run sync manually."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "key_group": {
+                    "type": "string",
+                    "description": "Optional ~/.agents/conf/<group>.key name to sync.",
+                },
+                "peer": {
+                    "type": "string",
+                    "description": "Optional target peer IP, IP:port, or 8-hex fingerprint.",
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "description": "If true, report group inventory and trusted devices without syncing.",
+                },
+                "timeout": {
+                    "type": "number",
+                    "minimum": 0.2,
+                    "maximum": 30.0,
+                    "description": "Discovery timeout in seconds (default 3.0).",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "project_scaffold",
+        "description": (
+            "Initialize missing Harness foundation files (init.sh, init.py, feature_list.json, progress.md) "
+            "in a project directory without overwriting existing files."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_root": {
+                    "type": "string",
+                    "description": "Existing non-symlink project directory path.",
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "description": "If true, report missing vs existing files without writing.",
+                },
+            },
+            "required": ["project_root"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "project_health",
+        "description": "Inspect project scaffold files and .agentignore rule availability without modifying disk.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_root": {
+                    "type": "string",
+                    "description": "Project directory path to inspect.",
+                },
+            },
+            "required": ["project_root"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "agentignore_check",
+        "description": (
+            "Check paths against global ~/.agents/agentignore and optional project .agentignore rules "
+            "(including '!' whitelist overrides)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "List of file or directory paths to evaluate.",
+                },
+                "project_root": {
+                    "type": "string",
+                    "description": "Optional project root directory containing a local .agentignore file.",
+                },
+            },
+            "required": ["paths"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+class AgentIgnoreMatcher:
+    """Evaluate global ~/.agents/agentignore and project .agentignore patterns with '!' whitelist support."""
+
+    def __init__(self, agents_home: Path, project_root: Optional[Path] = None) -> None:
+        self.rules: list[tuple[bool, str, str]] = []
+        self.global_rule_count = 0
+        self.project_rule_count = 0
+
+        global_file = agents_home / "agentignore"
+        if global_file.is_file() and not global_file.is_symlink():
+            g_rules = self._parse_file(global_file)
+            self.global_rule_count = len(g_rules)
+            self.rules.extend(g_rules)
+
+        if project_root is not None:
+            proj_file = project_root / ".agentignore"
+            if proj_file.is_file() and not proj_file.is_symlink():
+                p_rules = self._parse_file(proj_file)
+                self.project_rule_count = len(p_rules)
+                self.rules.extend(p_rules)
+
+    @staticmethod
+    def _parse_file(file_path: Path) -> list[tuple[bool, str, str]]:
+        parsed: list[tuple[bool, str, str]] = []
+        try:
+            lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return parsed
+        for raw_line in lines:
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            negated = stripped.startswith("!")
+            pat = stripped[1:].strip() if negated else stripped
+            pat = pat.replace("\\", "/")
+            if pat:
+                parsed.append((negated, pat, stripped))
+        return parsed
+
+    @staticmethod
+    def _match_pattern(norm_path: str, pattern: str) -> bool:
+        import fnmatch
+
+        clean_path = norm_path.strip("/")
+        if not clean_path:
+            return False
+        pat = pattern.lstrip("/")
+        dir_only = pat.endswith("/")
+        pat_core = pat.rstrip("/")
+        if not pat_core:
+            return False
+
+        parts = [p for p in clean_path.split("/") if p]
+        base = parts[-1] if parts else clean_path
+
+        variants = {pat_core}
+        if pat_core.startswith("**/"):
+            variants.add(pat_core[3:])
+        if "/**/" in pat_core:
+            variants.add(pat_core.replace("/**/", "/"))
+
+        for var in variants:
+            if fnmatch.fnmatchcase(clean_path, var) or fnmatch.fnmatchcase(clean_path, f"{var}/**"):
+                return True
+            if "/" not in var:
+                if fnmatch.fnmatchcase(base, var):
+                    return True
+                if any(fnmatch.fnmatchcase(seg, var) for seg in parts[:-1]):
+                    return True
+            if dir_only and any(fnmatch.fnmatchcase(seg, var) for seg in parts):
+                return True
+        return False
+
+    def check_path(self, raw_path: str) -> tuple[bool, Optional[str]]:
+        norm_path = raw_path.replace("\\", "/").strip()
+        if not norm_path:
+            return False, None
+        ignored = False
+        matched_rule: Optional[str] = None
+        for negated, pattern, raw_rule in self.rules:
+            if self._match_pattern(norm_path, pattern):
+                ignored = not negated
+                matched_rule = raw_rule
+        return ignored, matched_rule
+
+
+def _load_mesh_support(agents_home: Path) -> Optional[dict[str, Any]]:
+    """Load mesh/discovery, mesh/key_conf, mesh/daemon, and security/pairing helpers."""
+    mesh_root: Optional[Path] = None
+    for candidate in _candidate_code_roots(agents_home):
+        if (
+            (candidate / "mesh" / "daemon.py").is_file()
+            and (candidate / "mesh" / "discovery.py").is_file()
+            and (candidate / "mesh" / "key_conf.py").is_file()
+            and (candidate / "security" / "pairing.py").is_file()
+        ):
+            mesh_root = candidate
+            break
+    if mesh_root is None:
+        return None
+
+    parent_str = str(mesh_root)
+    if parent_str not in sys.path:
+        sys.path.insert(0, parent_str)
+
+    try:
+        from mesh.daemon import MeshDaemon, send_framed_msg, recv_framed_msg  # type: ignore
+        from mesh.discovery import (  # type: ignore
+            create_discovery_packet,
+            verify_discovery_packet,
+            verify_packet_for_tokens,
+        )
+        from mesh.key_conf import load_key_groups  # type: ignore
+        from security.pairing import DevicePairingManager  # type: ignore
+    except Exception:
+        return None
+
+    return {
+        "MeshDaemon": MeshDaemon,
+        "send_framed_msg": send_framed_msg,
+        "recv_framed_msg": recv_framed_msg,
+        "create_discovery_packet": create_discovery_packet,
+        "verify_discovery_packet": verify_discovery_packet,
+        "verify_packet_for_tokens": verify_packet_for_tokens,
+        "load_key_groups": load_key_groups,
+        "DevicePairingManager": DevicePairingManager,
+    }
+
+
+class BackgroundP2PSyncManager:
+    """Passive multi-key LAN P2P listener + single-sided immediate sync engine."""
+
+    def __init__(
+        self,
+        agents_home: Path,
+        *,
+        layer1_lock: threading.Lock,
+        discovery_port: int = DEFAULT_P2P_DISCOVERY_PORT,
+        sync_port: int = DEFAULT_P2P_SYNC_PORT,
+        auto_interval: float = DEFAULT_P2P_AUTO_INTERVAL,
+    ) -> None:
+        self.agents_home = agents_home
+        self.security_root = agents_home / "security"
+        self.memory_root = agents_home / "memory"
+        self.skills_root = agents_home / "skills"
+        self.conf_dir = agents_home / "conf"
+        self._layer1_lock = layer1_lock
+        self._sync_lock = threading.Lock()
+        self.discovery_port = int(discovery_port)
+        self.sync_port = int(sync_port)
+        self.auto_interval = float(auto_interval)
+
+        self._mesh = _load_mesh_support(agents_home)
+        self._stop_event = threading.Event()
+        self._udp_sock: Optional[socket.socket] = None
+        self._tcp_sock: Optional[socket.socket] = None
+        self._threads: list[threading.Thread] = []
+        self._listening = False
+        self._seen_nonces: set[str] = set()
+        self._last_sync_times: dict[str, float] = {}
+        self.last_sync_at: Optional[str] = None
+        self.last_error: Optional[str] = None
+
+    @property
+    def is_listening(self) -> bool:
+        return self._listening and not self._stop_event.is_set()
+
+    def _load_group_specs(self, only_group: Optional[str] = None) -> tuple[list[dict[str, Any]], Optional[str]]:
+        if self._mesh is None:
+            return [], "mesh_modules_unavailable"
+        groups = self._mesh["load_key_groups"](self.conf_dir, only_group=only_group)
+        if only_group and not groups:
+            return [], f"key_group_not_found:{only_group}"
+        if not groups:
+            return [{
+                "name": "legacy_default",
+                "cluster_token": None,
+                "key_id": None,
+                "hosts": (),
+                "auto_approve_same_key": False,
+            }], None
+        return [
+            {
+                "name": g.name,
+                "cluster_token": g.cluster_token,
+                "key_id": g.key_id,
+                "hosts": tuple(g.hosts),
+                "auto_approve_same_key": True,
+            }
+            for g in groups
+        ], None
+
+    def groups_count(self) -> int:
+        specs, err = self._load_group_specs()
+        return 0 if err else len(specs)
+
+    def _make_daemon(self, spec: Mapping[str, Any], *, discovery_port: Optional[int] = None) -> Any:
+        assert self._mesh is not None
+        MeshDaemon = self._mesh["MeshDaemon"]
+        kwargs: dict[str, Any] = {
+            "security_root": self.security_root,
+            "memory_root": self.memory_root,
+            "skills_root": self.skills_root,
+            "agents_root": self.agents_home,
+            "key_id": spec.get("key_id"),
+            "auto_approve_same_key": bool(spec.get("auto_approve_same_key", False)),
+            "discovery_port": discovery_port if discovery_port is not None else self.discovery_port,
+            "sync_port": self.sync_port,
+        }
+        if spec.get("cluster_token") is not None:
+            kwargs["cluster_token"] = spec["cluster_token"]
+        return MeshDaemon(**kwargs)
+
+    def start(self) -> None:
+        if self._mesh is None or self._listening:
+            return
+        self._stop_event.clear()
+
+        udp_ok = False
+        tcp_ok = False
+        try:
+            udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            udp_sock.bind(("0.0.0.0", self.discovery_port))
+            udp_sock.settimeout(0.8)
+            self._udp_sock = udp_sock
+            udp_ok = True
+        except OSError as exc:
+            self.last_error = f"udp_bind:{type(exc).__name__}"
+
+        try:
+            tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            tcp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            tcp_sock.bind(("0.0.0.0", self.sync_port))
+            tcp_sock.listen(8)
+            tcp_sock.settimeout(0.8)
+            self._tcp_sock = tcp_sock
+            tcp_ok = True
+        except OSError as exc:
+            self.last_error = f"tcp_bind:{type(exc).__name__}"
+
+        if not tcp_ok:
+            if self._udp_sock is not None:
+                try:
+                    self._udp_sock.close()
+                except OSError:
+                    pass
+                self._udp_sock = None
+            return
+
+        self._listening = True
+        if udp_ok:
+            t_udp = threading.Thread(
+                target=self._udp_listener_loop,
+                name="memory-mcp-p2p-udp",
+                daemon=True,
+            )
+            t_udp.start()
+            self._threads.append(t_udp)
+
+        t_tcp = threading.Thread(
+            target=self._tcp_listener_loop,
+            name="memory-mcp-p2p-tcp",
+            daemon=True,
+        )
+        t_tcp.start()
+        self._threads.append(t_tcp)
+
+        if self.auto_interval > 0:
+            t_auto = threading.Thread(
+                target=self._auto_sync_loop,
+                name="memory-mcp-p2p-auto",
+                daemon=True,
+            )
+            t_auto.start()
+            self._threads.append(t_auto)
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._listening = False
+        for sock in (self._udp_sock, self._tcp_sock):
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        self._udp_sock = None
+        self._tcp_sock = None
+        for t in self._threads:
+            if t.is_alive():
+                t.join(timeout=1.5)
+        self._threads.clear()
+
+    def _udp_listener_loop(self) -> None:
+        assert self._mesh is not None
+        create_pkt = self._mesh["create_discovery_packet"]
+        verify_pkt = self._mesh["verify_discovery_packet"]
+        verify_multi = self._mesh["verify_packet_for_tokens"]
+        PairingMgr = self._mesh["DevicePairingManager"]
+
+        while not self._stop_event.is_set() and self._udp_sock is not None:
+            try:
+                data, addr = self._udp_sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+            try:
+                if len(self._seen_nonces) > 4096:
+                    self._seen_nonces.clear()
+                specs, err = self._load_group_specs()
+                if err or not specs:
+                    continue
+
+                matched_spec: Optional[dict[str, Any]] = None
+                verified_pkt: Optional[dict[str, Any]] = None
+                tokens_by_key = {
+                    str(s["key_id"]): s["cluster_token"]
+                    for s in specs
+                    if s.get("key_id") and s.get("cluster_token") is not None
+                }
+                if tokens_by_key:
+                    ok, matched_kid, pkt, _ = verify_multi(
+                        data, tokens_by_key, seen_nonces=self._seen_nonces
+                    )
+                    if ok and pkt and matched_kid:
+                        verified_pkt = pkt
+                        matched_spec = next(
+                            (s for s in specs if s.get("key_id") == matched_kid), None
+                        )
+                else:
+                    legacy_spec = specs[0]
+                    daemon_tmp = self._make_daemon(legacy_spec)
+                    ok, pkt, _ = verify_pkt(
+                        data,
+                        daemon_tmp.cluster_token,
+                        seen_nonces=self._seen_nonces,
+                        expected_key_id=None,
+                    )
+                    if ok and pkt:
+                        verified_pkt = pkt
+                        matched_spec = legacy_spec
+
+                if not matched_spec or not verified_pkt:
+                    continue
+
+                with redirect_stdout(io.StringIO()):
+                    pm = PairingMgr(security_root=self.security_root)
+                    local_fp = pm.local_fingerprint.upper()
+                    peer_fp = str(verified_pkt.get("device_id") or "").upper()
+                    if not peer_fp or peer_fp == local_fp:
+                        continue
+                    pkt_type = str(verified_pkt.get("type") or "hello")
+                    peer_ip = addr[0]
+                    if matched_spec.get("auto_approve_same_key") and not pm.is_trusted(peer_fp):
+                        kid = matched_spec.get("key_id")
+                        label = f"Key_{kid}_{peer_fp}" if kid else f"Peer_{peer_fp}"
+                        pm.approve_device(peer_fp, label, ip=peer_ip)
+                    elif pm.is_trusted(peer_fp):
+                        pm.update_device_ip(peer_fp, peer_ip)
+
+                    if pkt_type in ("hello", "probe") and self._udp_sock is not None:
+                        tok = matched_spec.get("cluster_token")
+                        if tok is None:
+                            tok = self._make_daemon(matched_spec).cluster_token
+                        reply_pkt = create_pkt(
+                            device_id=local_fp,
+                            token=tok,
+                            sync_port=self.sync_port,
+                            pkt_type="probe_reply",
+                            key_id=matched_spec.get("key_id"),
+                        )
+                        self._udp_sock.sendto(reply_pkt, addr)
+            except Exception:
+                continue
+
+    def _tcp_listener_loop(self) -> None:
+        while not self._stop_event.is_set() and self._tcp_sock is not None:
+            try:
+                conn, addr = self._tcp_sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            t = threading.Thread(
+                target=self._handle_incoming_sync,
+                args=(conn, addr),
+                daemon=True,
+            )
+            t.start()
+
+    def _handle_incoming_sync(self, conn: socket.socket, addr: tuple[str, int]) -> None:
+        assert self._mesh is not None
+        recv_framed_msg = self._mesh["recv_framed_msg"]
+        send_framed_msg = self._mesh["send_framed_msg"]
+
+        try:
+            raw = recv_framed_msg(conn, timeout=10.0)
+            if not raw:
+                return
+            specs, err = self._load_group_specs()
+            if err or not specs:
+                return
+
+            with self._sync_lock, self._layer1_lock, redirect_stdout(io.StringIO()):
+                daemon = None
+                sender_fp = ""
+                query: Optional[dict[str, Any]] = None
+                for spec in specs:
+                    cand = self._make_daemon(spec)
+                    try:
+                        cand._auto_trust_sender_if_same_key(raw, addr[0])
+                        fp, dec = cand.transport.decrypt_payload(raw)
+                        if dec.get("type") != "watermark_query":
+                            continue
+                        if cand.key_id and dec.get("key_id") != cand.key_id:
+                            continue
+                        daemon = cand
+                        sender_fp = fp
+                        query = dec
+                        break
+                    except Exception:
+                        continue
+
+                if daemon is None or query is None:
+                    return
+
+                daemon.ensure_observations_exported()
+                peer_checkpoints = query.get("checkpoints", {})
+                peer_event_ids_map = query.get("journal_event_ids") or {}
+                peer_skills = query.get("skills_manifest", {})
+                peer_portable = query.get("portable_manifest")
+
+                deltas_for_peer = []
+                for j_file in daemon.journal_mgr.list_all_journals():
+                    peer_line = peer_checkpoints.get(j_file.name, 0)
+                    peer_ids = (
+                        set(peer_event_ids_map[j_file.name])
+                        if j_file.name in peer_event_ids_map
+                        else None
+                    )
+                    new_lines = daemon._read_journal_lines_for_peer(j_file.name, peer_line, peer_ids)
+                    if new_lines:
+                        deltas_for_peer.append({"journal": j_file.name, "lines": new_lines})
+
+                my_skills = daemon._get_local_skills_manifest()
+                server_skills_packages = {}
+                skills_needed_from_peer = []
+                for s_name, s_hash in my_skills.items():
+                    if peer_skills.get(s_name) != s_hash and peer_portable is None:
+                        pkg = daemon._package_skill(s_name)
+                        if pkg:
+                            server_skills_packages[s_name] = pkg
+                for s_name in peer_skills:
+                    if (
+                        s_name not in my_skills
+                        and s_name not in daemon.EXCLUDED_SKILLS
+                        and peer_portable is None
+                    ):
+                        skills_needed_from_peer.append(s_name)
+
+                my_portable = daemon._get_local_portable_manifest(include_skills=True)
+                daemon._seed_identical_bases(my_portable, peer_portable)
+                to_send_portable = daemon._select_server_portable_paths(my_portable, peer_portable)
+                server_portable_pkg = daemon._package_portable_files(to_send_portable)
+
+                my_status = daemon._get_local_journal_checkpoints()
+                my_event_ids = daemon._get_all_journal_event_ids()
+                resp_payload: dict[str, Any] = {
+                    "type": "sync_response",
+                    "key_id": daemon.key_id,
+                    "deltas": deltas_for_peer,
+                    "my_checkpoints": my_status,
+                    "my_journal_event_ids": my_event_ids,
+                    "skills_packages": server_skills_packages,
+                    "skills_requested": skills_needed_from_peer,
+                    "portable_manifest": my_portable,
+                    "portable_packages": server_portable_pkg,
+                }
+                send_framed_msg(conn, daemon.transport.encrypt_payload(sender_fp, resp_payload))
+
+                raw_push = recv_framed_msg(conn, timeout=20.0)
+                if raw_push:
+                    _, push_payload = daemon.transport.decrypt_payload(raw_push)
+                    if push_payload.get("type") == "delta_push":
+                        incoming_deltas = push_payload.get("deltas", [])
+                        total_incoming = 0
+                        for d in incoming_deltas:
+                            total_incoming += daemon._append_journal_lines(
+                                d.get("journal"), d.get("lines", [])
+                            )
+                        if total_incoming > 0:
+                            daemon.replay_engine.replay_all_journals()
+
+                        incoming_skills = push_payload.get("skills_packages", {})
+                        for s_name, s_b64 in incoming_skills.items():
+                            daemon._unpack_skill(s_name, s_b64)
+
+                        daemon._unpack_portable_files_server(
+                            push_payload.get("portable_packages"),
+                            push_payload.get("updated_vcs"),
+                        )
+
+                send_framed_msg(conn, daemon.transport.encrypt_payload(sender_fp, {"type": "ack"}))
+                self.last_sync_at = _utc_now()
+                self._last_sync_times[f"{daemon.key_id or 'default'}:{sender_fp}"] = time.time()
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _auto_sync_loop(self) -> None:
+        # Initial slight delay so local server startup finishes cleanly.
+        if self._stop_event.wait(timeout=min(15.0, max(1.0, self.auto_interval / 4.0))):
+            return
+        while not self._stop_event.is_set():
+            try:
+                self._run_auto_sync_pass()
+            except Exception:
+                pass
+            if self._stop_event.wait(timeout=self.auto_interval):
+                break
+
+    def _run_auto_sync_pass(self) -> None:
+        specs, err = self._load_group_specs()
+        if err or not specs:
+            return
+        for spec in specs:
+            if self._stop_event.is_set():
+                return
+            with redirect_stdout(io.StringIO()):
+                daemon = self._make_daemon(spec)
+                local_fp = daemon.pairing_mgr.local_fingerprint.upper()
+                hosts = list(spec.get("hosts") or ())
+                discovered = daemon.discover_peers(timeout=1.0, direct_ips=hosts or None)
+                for fp, info in discovered.items():
+                    fp_u = fp.upper()
+                    if local_fp <= fp_u:
+                        continue
+                    cache_key = f"{spec.get('key_id') or 'default'}:{fp_u}"
+                    if time.time() - self._last_sync_times.get(cache_key, 0.0) < max(30.0, self.auto_interval * 0.5):
+                        continue
+                    with self._sync_lock, self._layer1_lock:
+                        if daemon.sync_with_peer(info["ip"], int(info["sync_port"]), fp_u):
+                            daemon.pairing_mgr.update_device_ip(fp_u, info["ip"])
+                            daemon.replay_engine.replay_all_journals()
+                            self._last_sync_times[cache_key] = time.time()
+                            self.last_sync_at = _utc_now()
+
+    def _sync_single_group(
+        self,
+        spec: Mapping[str, Any],
+        *,
+        dry_run: bool,
+        timeout: float,
+        peer: Optional[str],
+        discovery_port_override: Optional[int],
+    ) -> dict[str, Any]:
+        group_name = str(spec["name"])
+        key_id = spec.get("key_id")
+        hosts = tuple(spec.get("hosts") or ())
+
+        with redirect_stdout(io.StringIO()):
+            daemon = self._make_daemon(spec, discovery_port=discovery_port_override)
+            trusted = daemon.pairing_mgr.load_trusted_devices()
+            local_fp = daemon.pairing_mgr.local_fingerprint.upper()
+
+            if dry_run:
+                return {
+                    "ok": True,
+                    "via": "memory_mcp_proxy",
+                    "group": group_name,
+                    "key_id": key_id,
+                    "mode": "dry-run",
+                    "passive_listener_active": self.is_listening,
+                    "local_fingerprint": local_fp,
+                    "configured_hosts": list(hosts),
+                    "trusted_devices": {
+                        fp: {
+                            "device_name": info.get("device_name"),
+                            "ip": info.get("ip"),
+                            "status": info.get("status"),
+                        }
+                        for fp, info in trusted.items()
+                    },
+                    "local_inventory": {
+                        "skills_count": len(daemon._get_local_skills_manifest()),
+                        "portable_files_count": len(daemon._get_local_portable_manifest()),
+                    },
+                }
+
+            direct_ips: list[str] = list(hosts)
+            target_ip: Optional[str] = None
+            target_port: Optional[int] = None
+            target_fp: Optional[str] = None
+            ip_re = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+            ip_port_re = re.compile(r"^(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})$")
+            fp_re = re.compile(r"^[0-9A-Fa-f]{8}$")
+
+            if peer:
+                p_clean = peer.strip()
+                m_ip_port = ip_port_re.fullmatch(p_clean)
+                if m_ip_port:
+                    target_ip = m_ip_port.group(1)
+                    target_port = int(m_ip_port.group(2))
+                    if target_ip not in direct_ips:
+                        direct_ips.append(target_ip)
+                elif ip_re.fullmatch(p_clean):
+                    target_ip = p_clean
+                    if target_ip not in direct_ips:
+                        direct_ips.append(target_ip)
+                elif fp_re.fullmatch(p_clean):
+                    target_fp = p_clean.upper()
+
+            with self._sync_lock, self._layer1_lock:
+                exported = daemon.ensure_observations_exported()
+                discovered = daemon.discover_peers(
+                    timeout=min(max(timeout, 0.2), 10.0),
+                    direct_ips=direct_ips or None,
+                )
+
+                candidates: list[tuple[str, str, int]] = []
+                if target_fp:
+                    info = trusted.get(target_fp, {})
+                    if target_fp in discovered:
+                        candidates.append((
+                            target_fp,
+                            discovered[target_fp]["ip"],
+                            int(discovered[target_fp]["sync_port"]),
+                        ))
+                    elif target_ip:
+                        candidates.append((target_fp, target_ip, target_port or self.sync_port))
+                    elif info.get("ip"):
+                        candidates.append((target_fp, str(info["ip"]), self.sync_port))
+                elif target_ip:
+                    matched_fp = next(
+                        (fp.upper() for fp, info in discovered.items() if info.get("ip") == target_ip),
+                        None,
+                    )
+                    if not matched_fp:
+                        matched_fp = next(
+                            (fp.upper() for fp, info in trusted.items() if info.get("ip") == target_ip),
+                            None,
+                        )
+                    if not matched_fp and len(trusted) == 1:
+                        matched_fp = next(iter(trusted.keys())).upper()
+                    if matched_fp:
+                        port = target_port or int(
+                            discovered.get(matched_fp, {}).get("sync_port", self.sync_port)
+                        )
+                        candidates.append((matched_fp, target_ip, port))
+                else:
+                    seen_fps: set[str] = set()
+                    for fp, info in discovered.items():
+                        fp_u = fp.upper()
+                        candidates.append((fp_u, info["ip"], int(info["sync_port"])))
+                        seen_fps.add(fp_u)
+                    for fp, info in trusted.items():
+                        fp_u = fp.upper()
+                        ip_val = str(info.get("ip") or "")
+                        if info.get("status") == "approved" and fp_u not in seen_fps and ip_val:
+                            if not key_id or ip_val in direct_ips:
+                                candidates.append((fp_u, ip_val, self.sync_port))
+                                seen_fps.add(fp_u)
+
+                if not candidates:
+                    return {
+                        "ok": False,
+                        "via": "memory_mcp_proxy",
+                        "group": group_name,
+                        "key_id": key_id,
+                        "mode": "single_sided_immediate",
+                        "passive_listener_active": self.is_listening,
+                        "local_fingerprint": local_fp,
+                        "exported_observations": exported,
+                        "synced_peers": [],
+                        "failed_peers": [],
+                        "error": "no_online_peers",
+                        "hint": (
+                            "目前未發現同 Key 在線設備；本機被動監聽持續開啟中，"
+                            "對端上線後背景將自動收斂，或可隨時再次單邊呼叫「記憶同步」。"
+                        ),
+                    }
+
+                synced_peers: list[dict[str, Any]] = []
+                failed_peers: list[dict[str, Any]] = []
+                for fp, ip, port in candidates:
+                    if daemon.sync_with_peer(ip, port, fp):
+                        daemon.pairing_mgr.update_device_ip(fp, ip)
+                        replayed = sum(daemon.replay_engine.replay_all_journals().values())
+                        cache_key = f"{key_id or 'default'}:{fp}"
+                        self._last_sync_times[cache_key] = time.time()
+                        self.last_sync_at = _utc_now()
+                        synced_peers.append({
+                            "fingerprint": fp,
+                            "ip": ip,
+                            "port": port,
+                            "replayed_total": replayed,
+                            "stats": dict(daemon.last_sync_stats),
+                        })
+                    else:
+                        failed_peers.append({"fingerprint": fp, "ip": ip, "port": port})
+
+                if synced_peers:
+                    return {
+                        "ok": True,
+                        "via": "memory_mcp_proxy",
+                        "group": group_name,
+                        "key_id": key_id,
+                        "mode": "single_sided_immediate",
+                        "passive_listener_active": self.is_listening,
+                        "local_fingerprint": local_fp,
+                        "exported_observations": exported,
+                        "synced_peers": synced_peers,
+                        "failed_peers": failed_peers,
+                    }
+
+                return {
+                    "ok": False,
+                    "via": "memory_mcp_proxy",
+                    "group": group_name,
+                    "key_id": key_id,
+                    "mode": "single_sided_immediate",
+                    "passive_listener_active": self.is_listening,
+                    "local_fingerprint": local_fp,
+                    "exported_observations": exported,
+                    "synced_peers": [],
+                    "failed_peers": failed_peers,
+                    "error": "peer_unreachable",
+                    "hint": "探測到目標但無法建立 TCP 同步連線，請確認對端 Proxy 已啟動及防火牆設定。",
+                }
+
+    def sync_now(
+        self,
+        *,
+        key_group: Optional[str] = None,
+        peer: Optional[str] = None,
+        dry_run: bool = False,
+        timeout: float = 3.0,
+        discovery_port_override: Optional[int] = None,
+    ) -> dict[str, Any]:
+        specs, err = self._load_group_specs(only_group=key_group)
+        if err:
+            return {
+                "ok": False,
+                "via": "memory_mcp_proxy",
+                "error": err,
+                "passive_listener_active": self.is_listening,
+            }
+        if len(specs) == 1:
+            return self._sync_single_group(
+                specs[0],
+                dry_run=dry_run,
+                timeout=timeout,
+                peer=peer,
+                discovery_port_override=discovery_port_override,
+            )
+        results = [
+            self._sync_single_group(
+                s,
+                dry_run=dry_run,
+                timeout=timeout,
+                peer=peer,
+                discovery_port_override=discovery_port_override,
+            )
+            for s in specs
+        ]
+        return {
+            "ok": any(r.get("ok") for r in results),
+            "via": "memory_mcp_proxy",
+            "mode": "multi_key",
+            "passive_listener_active": self.is_listening,
+            "groups": results,
+        }
+
+
+class MemoryProxyService:
+    """Core MCP request dispatcher, Layer 1 gateway, and Layer 2 async outbox worker."""
+
+    def __init__(
+        self,
+        agents_home: Path,
+        *,
+        bind_label: str = "127.0.0.1:49210",
+        start_worker: bool = True,
+        start_p2p: bool = False,
+        p2p_discovery_port: int = DEFAULT_P2P_DISCOVERY_PORT,
+        p2p_sync_port: int = DEFAULT_P2P_SYNC_PORT,
+        p2p_auto_interval: float = DEFAULT_P2P_AUTO_INTERVAL,
+    ) -> None:
+        self.agents_home = agents_home
+        self.memory_root = agents_home / "memory"
+        self.memory_db_path = self.memory_root / "memory.db"
+        self.outbox_db_path = self.memory_root / "proxy_outbox.db"
+        self.policy_path = self.memory_root / "privacy_policy.json"
+        self.bind_label = bind_label
+
+        self._layer1_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._worker_wakeup = threading.Event()
+
+        self._privacy_guard, self._journal_cls, self._replay_cls = _load_memory_modules(agents_home)
+        self._load_hindsight_config, self._hindsight_client_cls = _load_hindsight_support(agents_home)
+
+        self.memory_root.mkdir(parents=True, exist_ok=True)
+        self.outbox = OutboxStore(self.outbox_db_path)
+
+        # Initialize Layer 1 DB schema up front so /health and recall work on empty homes.
+        with self._layer1_lock:
+            try:
+                self._replay_cls(memory_root=self.memory_root)
+            except Exception:
+                pass
+
+        self.p2p = BackgroundP2PSyncManager(
+            agents_home,
+            layer1_lock=self._layer1_lock,
+            discovery_port=p2p_discovery_port,
+            sync_port=p2p_sync_port,
+            auto_interval=p2p_auto_interval,
+        )
+        if start_p2p:
+            self.p2p.start()
+
+        self._worker_thread: Optional[threading.Thread] = None
+        if start_worker:
+            self._worker_thread = threading.Thread(
+                target=self._outbox_worker_loop,
+                name="memory-mcp-outbox-worker",
+                daemon=True,
+            )
+            self._worker_thread.start()
+
+    def close(self) -> None:
+        self._stop_event.set()
+        self._worker_wakeup.set()
+        self.p2p.stop()
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            self._worker_thread.join(timeout=2.0)
+
+    def _get_hindsight_client(self) -> tuple[Optional[dict[str, Any]], Optional[Any], str]:
+        if self._load_hindsight_config is None or self._hindsight_client_cls is None:
+            return None, None, "hindsight_module_unavailable"
+        try:
+            cfg = self._load_hindsight_config()
+        except FileNotFoundError:
+            return None, None, "hindsight_config_missing"
+        except Exception as exc:
+            return None, None, f"hindsight_config_error:{type(exc).__name__}"
+        if not _is_valid_hindsight_config(cfg):
+            return cfg, None, "hindsight_config_placeholder_or_incomplete"
+        try:
+            client = self._hindsight_client_cls(cfg)
+            return cfg, client, "ok"
+        except Exception as exc:
+            return cfg, None, f"hindsight_client_error:{type(exc).__name__}"
+
+    def health_summary(self) -> dict[str, Any]:
+        db_ready = False
+        outbox_pending = 0
+        try:
+            if self.memory_db_path.is_file():
+                with closing(sqlite3.connect(str(self.memory_db_path), timeout=2.0)) as conn:
+                    conn.execute("SELECT 1;").fetchone()
+                db_ready = True
+        except sqlite3.Error:
+            db_ready = False
+        try:
+            outbox_pending = self.outbox.counts().get("pending", 0)
+        except sqlite3.Error:
+            db_ready = False
+        return {
+            "status": "ok" if db_ready else "degraded",
+            "version": PROXY_VERSION,
+            "db_ready": db_ready,
+            "outbox_pending": outbox_pending,
+            "bind": self.bind_label,
+            "p2p_listening": self.p2p.is_listening,
+            "p2p_sync_port": self.p2p.sync_port,
+            "p2p_groups_count": self.p2p.groups_count(),
+            "last_sync_at": self.p2p.last_sync_at,
+        }
+
+    # --- Outbox Background Worker ---
+
+    def process_outbox_once(self) -> int:
+        """Process currently due outbox entries once. Returns number of synced items."""
+        due = self.outbox.fetch_due(limit=20)
+        if not due:
+            return 0
+
+        cfg, client, cfg_status = self._get_hindsight_client()
+        synced = 0
+        for row in due:
+            if self._stop_event.is_set():
+                break
+            event_id = str(row["event_id"])
+            attempts = int(row["attempts"]) + 1
+            if client is None or cfg is None:
+                delay = min(60.0, 2.0 * (2 ** min(attempts - 1, 4)))
+                self.outbox.mark_retry(
+                    event_id,
+                    attempts=attempts,
+                    next_retry_at=time.time() + delay,
+                    error=cfg_status,
+                    permanent_fail=False,
+                )
+                continue
+
+            # Defense-in-depth: never emit unredacted credentials from outbox.
+            content = str(row["content"])
+            if self._privacy_guard.contains_secret_pattern(content):
+                self.outbox.mark_retry(
+                    event_id,
+                    attempts=attempts,
+                    next_retry_at=time.time() + 3600.0,
+                    error="blocked_secret_in_outbox",
+                    permanent_fail=True,
+                )
+                continue
+
+            try:
+                tags = json.loads(row["tags_json"])
+                if not isinstance(tags, list):
+                    tags = []
+            except Exception:
+                tags = []
+
+            target_bank = _select_target_bank(cfg, str(row["project_id"]))
+            try:
+                res = client.call_tool_result(
+                    target_bank,
+                    "sync_retain",
+                    {
+                        "content": content,
+                        "context": "general",
+                        "async": True,
+                        "document_id": f"proxy-{event_id}",
+                        "tags": tags,
+                    },
+                )
+                op_id: Optional[str] = None
+                raw_text = (
+                    res.get("result", {})
+                    .get("content", [{}])[0]
+                    .get("text", "")
+                    if isinstance(res, dict)
+                    else ""
+                )
+                if raw_text:
+                    try:
+                        parsed = json.loads(raw_text)
+                        if isinstance(parsed, dict):
+                            if parsed.get("success") is False:
+                                raise RuntimeError("remote_rejected")
+                            if parsed.get("operation_id"):
+                                op_id = str(parsed["operation_id"])
+                    except json.JSONDecodeError:
+                        pass
+                self.outbox.mark_synced(event_id, operation_id=op_id)
+                synced += 1
+            except Exception as exc:
+                delay = min(300.0, 2.0 * (2 ** min(attempts - 1, 7)))
+                self.outbox.mark_retry(
+                    event_id,
+                    attempts=attempts,
+                    next_retry_at=time.time() + delay,
+                    error=_safe_error_summary(exc),
+                    permanent_fail=False,
+                )
+        return synced
+
+    def _outbox_worker_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self.process_outbox_once()
+            except Exception:
+                pass
+            wait_seconds = 10.0
+            try:
+                next_due = self.outbox.next_due_timestamp()
+                if next_due is not None:
+                    delta = max(0.05, next_due - time.time())
+                    wait_seconds = min(wait_seconds, delta)
+            except Exception:
+                pass
+            self._worker_wakeup.wait(timeout=wait_seconds)
+            self._worker_wakeup.clear()
+
+    # --- MCP Tool Implementations ---
+
+    def _tool_memory_retain(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        raw_content = args.get("content")
+        if not isinstance(raw_content, str) or not raw_content.strip():
+            raise JSONRPCError(-32602, "'content' must be a non-empty string")
+
+        raw_project = args.get("project_id")
+        project_id = (
+            str(raw_project).strip()
+            if isinstance(raw_project, str) and raw_project.strip()
+            else "global"
+        )
+
+        raw_session = args.get("session_id")
+        session_id = (
+            str(raw_session).strip()
+            if isinstance(raw_session, str) and raw_session.strip()
+            else f"mcp_{time.strftime('%Y%m%d_%H%M%S')}"
+        )
+
+        raw_trigger = args.get("trigger")
+        trigger = (
+            str(raw_trigger).strip()
+            if isinstance(raw_trigger, str) and raw_trigger.strip()
+            else "mcp_retain"
+        )
+
+        raw_tags = args.get("tags")
+        tags: list[str] = []
+        if raw_tags is not None:
+            if not isinstance(raw_tags, list):
+                raise JSONRPCError(-32602, "'tags' must be a list of strings")
+            tags = [str(t).strip() for t in raw_tags if isinstance(t, str) and str(t).strip()]
+
+        local_only_arg = bool(args.get("local_only", False))
+
+        raw_source_path = args.get("source_path")
+        raw_proj_root = args.get("project_root")
+        proj_root_path: Optional[Path] = None
+        if isinstance(raw_proj_root, str) and raw_proj_root.strip():
+            cand_root = Path(raw_proj_root.strip()).expanduser()
+            if cand_root.is_dir() and not cand_root.is_symlink():
+                proj_root_path = cand_root.resolve()
+
+        if isinstance(raw_source_path, str) and raw_source_path.strip():
+            matcher = AgentIgnoreMatcher(self.agents_home, project_root=proj_root_path)
+            is_ign, matched_rule = matcher.check_path(raw_source_path.strip())
+            if is_ign:
+                err_payload = {
+                    "ok": False,
+                    "error": "blocked_by_agentignore",
+                    "blocked_by": "agentignore",
+                    "source_path": raw_source_path.strip(),
+                    "matched_rule": matched_rule,
+                }
+                return {
+                    "content": [
+                        {"type": "text", "text": json.dumps(err_payload, ensure_ascii=False, indent=2)}
+                    ],
+                    "isError": True,
+                }
+
+        policy = self._privacy_guard.load_privacy_policy(self.policy_path)
+        decision = self._privacy_guard.evaluate_privacy_policy(
+            raw_content.strip(),
+            tags=tags,
+            project_id=project_id,
+            policy=policy,
+        )
+        sanitized_text = decision.sanitized_text
+        allow_remote = bool(decision.allow_remote)
+        isolation_layer = decision.layer
+        isolation_reason = decision.reason
+
+        if local_only_arg:
+            allow_remote = False
+            if isolation_layer == "allow":
+                isolation_layer = "layer2_local_only"
+                isolation_reason = "explicit_local_only"
+
+        # Layer 1 write under in-process threading.Lock
+        event_id = ""
+        try:
+            with self._layer1_lock:
+                jm = self._journal_cls(memory_root=self.memory_root)
+                event = jm.append_event(
+                    project_namespace=project_id,
+                    action="memory_retain",
+                    payload={
+                        "content": sanitized_text,
+                        "session_id": session_id,
+                        "trigger": trigger,
+                        "tags": tags,
+                        "local_only": not allow_remote,
+                        "privacy_layer": isolation_layer,
+                        "timestamp": _utc_now(),
+                    },
+                )
+                event_id = str(event.get("event_id") or "")
+                if not event_id:
+                    raise RuntimeError("JournalManager.append_event returned empty event_id")
+
+                re_engine = self._replay_cls(memory_root=self.memory_root)
+                re_engine.replay_all_journals()
+
+                with closing(sqlite3.connect(str(self.memory_db_path), timeout=5.0)) as conn:
+                    row = conn.execute(
+                        "SELECT 1 FROM memory_events WHERE event_id = ?;",
+                        (event_id,),
+                    ).fetchone()
+                    if row is None:
+                        raise RuntimeError(
+                            f"Layer 1 verification failed: {event_id} not persisted in memory.db"
+                        )
+        except Exception as exc:
+            err_msg = _safe_error_summary(exc)
+            receipt_text = (
+                "```text\n"
+                "🧠 [Memory Gateway Receipt]\n"
+                f"├─ 💾 Layer 1 (Machine Core) : 寫入失敗（{err_msg}）\n"
+                "└─ 🌐 Layer 2 (Hindsight Index): 未排入（因 Layer 1 寫入失敗而中止）\n"
+                "```"
+            )
+            return {
+                "content": [{"type": "text", "text": receipt_text}],
+                "isError": True,
+            }
+
+        # Layer 2 outbox enqueue (only if privacy guard + local_only permit)
+        if not allow_remote:
+            if isolation_layer == "layer1_secret_blocked":
+                layer2_msg = "已略過遠端同步（僅本機保存：已套用第 1 層機密遮罩）"
+            else:
+                layer2_msg = f"已略過遠端同步（僅本機保存：{isolation_reason}）"
+        elif self._privacy_guard.contains_secret_pattern(sanitized_text):
+            layer2_msg = "已略過遠端同步（僅本機保存：第 1 層機密檢查保護）"
+        else:
+            outbox_tags = list(
+                dict.fromkeys(
+                    [f"project:{project_id}", f"session:{session_id}", "source:memory_mcp_proxy", *tags]
+                )
+            )
+            self.outbox.enqueue(
+                event_id=event_id,
+                project_id=project_id,
+                session_id=session_id,
+                content=sanitized_text,
+                tags=outbox_tags,
+            )
+            self._worker_wakeup.set()
+            if self._worker_thread is not None and self._worker_thread.is_alive():
+                deadline = time.monotonic() + 2.5
+                while time.monotonic() < deadline:
+                    st = self.outbox.get_status(event_id)
+                    if st and (st.get("status") in ("synced", "failed") or int(st.get("attempts") or 0) >= 1):
+                        break
+                    time.sleep(0.05)
+            else:
+                try:
+                    self.process_outbox_once()
+                except Exception:
+                    pass
+
+            st_after = self.outbox.get_status(event_id)
+            if st_after and st_after.get("status") == "synced":
+                op_id = st_after.get("operation_id")
+                id_info = f"操作 ID: {op_id}" if op_id else f"事件 ID: {event_id}"
+                layer2_msg = f"同步成功（範疇: {project_id}，{id_info}）"
+            else:
+                pending_cnt = self.outbox.counts().get("pending", 1)
+                layer2_msg = f"遠端暫時離線，已排入背景重試佇列（待傳送: {pending_cnt} 筆，事件 ID: {event_id}）"
+
+        layer1_msg = f"成功寫入（{self.memory_db_path}，事件 ID: {event_id}）"
+        receipt_text = (
+            "```text\n"
+            "🧠 [Memory Gateway Receipt]\n"
+            f"├─ 💾 Layer 1 (Machine Core) : {layer1_msg}\n"
+            f"└─ 🌐 Layer 2 (Hindsight Index): {layer2_msg}\n"
+            "```"
+        )
+        return {
+            "content": [{"type": "text", "text": receipt_text}],
+            "isError": False,
+        }
+
+    @staticmethod
+    def _fts_event_candidates(
+        conn: sqlite3.Connection, tokens: list[str], project_id: Optional[str], cap: int
+    ) -> list[sqlite3.Row]:
+        """從 memory_events_fts 取出候選事件列；評分仍由呼叫端統一計算。
+
+        trigram 只能 MATCH 長度 >= 3 的詞；較短的詞（例如兩字中文）改用 LIKE。
+        """
+        long_toks = [t for t in tokens[:8] if len(t) >= 3]
+        short_toks = [t for t in tokens[:8] if len(t) < 3]
+        scope_sql = " AND f.project_namespace = ?" if project_id else ""
+        base = (
+            "SELECT e.event_id, e.project_namespace, e.action, e.timestamp, e.payload_json "
+            "FROM memory_events_fts f JOIN memory_events e ON e.event_id = f.event_id WHERE "
+        )
+        found: list[sqlite3.Row] = []
+        try:
+            if long_toks:
+                match_expr = " OR ".join('"' + t.replace('"', '""') + '"' for t in long_toks)
+                params: list[Any] = [match_expr]
+                if project_id:
+                    params.append(project_id)
+                params.append(cap)
+                found.extend(
+                    conn.execute(
+                        base + "memory_events_fts MATCH ?" + scope_sql + " ORDER BY e.timestamp DESC LIMIT ?;",
+                        params,
+                    ).fetchall()
+                )
+            if short_toks:
+                esc = [t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") for t in short_toks]
+                like_sql = " OR ".join(
+                    "f.content LIKE ? ESCAPE '\\' OR f.tags LIKE ? ESCAPE '\\'" for _ in esc
+                )
+                params = [p for t in esc for p in (f"%{t}%", f"%{t}%")]
+                if project_id:
+                    params.append(project_id)
+                params.append(cap)
+                found.extend(
+                    conn.execute(
+                        base + "(" + like_sql + ")" + scope_sql + " ORDER BY e.timestamp DESC LIMIT ?;",
+                        params,
+                    ).fetchall()
+                )
+        except sqlite3.Error:
+            return []
+        return found
+
+    def _search_local_db(
+        self, query: str, project_id: Optional[str], limit: int
+    ) -> list[dict[str, Any]]:
+        if not self.memory_db_path.is_file():
+            return []
+
+        tokens = [
+            tok.casefold()
+            for tok in re.findall(r"[A-Za-z0-9_.\-]+|[\u4e00-\u9fff]+", query)
+            if tok
+        ]
+        q_lower = query.strip().casefold()
+        results: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+
+        with closing(sqlite3.connect(str(self.memory_db_path), timeout=5.0)) as conn:
+            conn.row_factory = sqlite3.Row
+            tables = {
+                str(r["name"])
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type IN ('table', 'view');"
+                ).fetchall()
+            }
+
+            if "observations_fts" in tables and "observations" in tables and tokens:
+                fts_query = " OR ".join('"' + tok.replace('"', '""') + '"' for tok in tokens[:8])
+                try:
+                    sql = (
+                        "SELECT o.observation_id, o.project_id, o.session_id, o.created_at, "
+                        "o.kind, o.title, o.summary, o.decision, o.tags_json "
+                        "FROM observations_fts f "
+                        "JOIN observations o ON f.observation_id = o.observation_id "
+                        "WHERE observations_fts MATCH ?"
+                    )
+                    params: list[Any] = [fts_query]
+                    if project_id:
+                        sql += " AND o.project_id = ?"
+                        params.append(project_id)
+                    sql += " ORDER BY o.created_at DESC LIMIT ?;"
+                    params.append(limit)
+                    for row in conn.execute(sql, params).fetchall():
+                        obs_id = str(row["observation_id"])
+                        seen_ids.add(obs_id)
+                        results.append(
+                            {
+                                "id": obs_id,
+                                "source": "observations_fts",
+                                "project_id": row["project_id"],
+                                "created_at": row["created_at"],
+                                "title": row["title"],
+                                "content": row["summary"] or row["decision"] or row["title"],
+                                "tags": _safe_json_list(row["tags_json"]),
+                                "_score": 100,
+                            }
+                        )
+                except sqlite3.Error:
+                    pass
+
+            if "observations" in tables and len(results) < limit:
+                like_pattern = f"%{query.strip()}%"
+                sql = (
+                    "SELECT observation_id, project_id, session_id, created_at, "
+                    "kind, title, summary, decision, tags_json "
+                    "FROM observations "
+                    "WHERE (title LIKE ? OR summary LIKE ? OR decision LIKE ? OR tags_json LIKE ?)"
+                )
+                params = [like_pattern, like_pattern, like_pattern, like_pattern]
+                if project_id:
+                    sql += " AND project_id = ?"
+                    params.append(project_id)
+                sql += " ORDER BY created_at DESC LIMIT ?;"
+                params.append(limit)
+                for row in conn.execute(sql, params).fetchall():
+                    obs_id = str(row["observation_id"])
+                    if obs_id in seen_ids:
+                        continue
+                    seen_ids.add(obs_id)
+                    results.append(
+                        {
+                            "id": obs_id,
+                            "source": "observations",
+                            "project_id": row["project_id"],
+                            "created_at": row["created_at"],
+                            "title": row["title"],
+                            "content": row["summary"] or row["decision"] or row["title"],
+                            "tags": _safe_json_list(row["tags_json"]),
+                            "_score": 80,
+                        }
+                    )
+
+            if "memory_events" in tables:
+                event_rows: list[sqlite3.Row] = []
+                # 1) 全文索引：涵蓋全部歷史事件，不受「最近 500 筆」限制
+                if "memory_events_fts" in tables and tokens:
+                    event_rows.extend(
+                        self._fts_event_candidates(conn, tokens, project_id, max(limit * 10, 100))
+                    )
+                # 2) 最近事件掃描：相容沒有 trigram 索引的舊環境
+                sql = (
+                    "SELECT event_id, project_namespace, action, timestamp, payload_json "
+                    "FROM memory_events"
+                )
+                params = []
+                if project_id:
+                    sql += " WHERE project_namespace = ?"
+                    params.append(project_id)
+                sql += " ORDER BY timestamp DESC LIMIT 500;"
+                event_rows.extend(conn.execute(sql, params).fetchall())
+                for row in event_rows:
+                    event_id = str(row["event_id"])
+                    if event_id in seen_ids:
+                        continue
+                    try:
+                        payload = json.loads(row["payload_json"])
+                        if not isinstance(payload, dict):
+                            payload = {}
+                    except Exception:
+                        payload = {}
+                    content_text = str(
+                        payload.get("content")
+                        or payload.get("summary")
+                        or payload.get("title")
+                        or payload.get("decision")
+                        or ""
+                    )
+                    searchable = " ".join(
+                        [
+                            content_text,
+                            str(payload.get("tags") or ""),
+                            str(row["project_namespace"] or ""),
+                        ]
+                    ).casefold()
+                    score = 0
+                    if q_lower and q_lower in searchable:
+                        score += 100
+                    elif tokens:
+                        hits = sum(1 for tok in tokens if tok in searchable)
+                        if hits > 0:
+                            score += hits * 20
+                    if score <= 0:
+                        continue
+                    seen_ids.add(event_id)
+                    results.append(
+                        {
+                            "id": event_id,
+                            "source": "memory_events",
+                            "project_id": row["project_namespace"],
+                            "created_at": row["timestamp"],
+                            "action": row["action"],
+                            "content": content_text,
+                            "tags": payload.get("tags") if isinstance(payload.get("tags"), list) else [],
+                            "_score": score,
+                        }
+                    )
+
+        results.sort(
+            key=lambda item: (int(item.get("_score", 0)), str(item.get("created_at", ""))),
+            reverse=True,
+        )
+        trimmed = results[:limit]
+        for item in trimmed:
+            item.pop("_score", None)
+        return trimmed
+
+    def _tool_memory_recall(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        raw_query = args.get("query")
+        if not isinstance(raw_query, str) or not raw_query.strip():
+            raise JSONRPCError(-32602, "'query' must be a non-empty string")
+        query = raw_query.strip()
+
+        raw_project = args.get("project_id")
+        project_id = (
+            str(raw_project).strip()
+            if isinstance(raw_project, str) and raw_project.strip()
+            else None
+        )
+
+        raw_limit = args.get("limit", 10)
+        if isinstance(raw_limit, bool):
+            raise JSONRPCError(-32602, "'limit' must be an integer")
+        try:
+            limit = int(raw_limit)
+        except (TypeError, ValueError) as exc:
+            raise JSONRPCError(-32602, "'limit' must be an integer") from exc
+        limit = max(1, min(limit, 100))
+
+        include_remote = bool(args.get("include_remote", False))
+
+        local_results = self._search_local_db(query, project_id, limit)
+        remote_results: list[Any] = []
+        remote_status = "skipped"
+
+        if include_remote:
+            cfg, client, cfg_status = self._get_hindsight_client()
+            if client is None or cfg is None:
+                remote_status = f"unavailable:{cfg_status}"
+            else:
+                target_bank = _select_target_bank(cfg, project_id)
+                try:
+                    raw_text = client.call_tool(
+                        target_bank,
+                        "recall",
+                        {"query": query},
+                    )
+                    try:
+                        parsed = json.loads(raw_text)
+                        if isinstance(parsed, dict) and isinstance(parsed.get("results"), list):
+                            remote_results = parsed["results"][:limit]
+                        elif raw_text.strip():
+                            remote_results = [{"text": raw_text.strip()}]
+                    except json.JSONDecodeError:
+                        if raw_text.strip():
+                            remote_results = [{"text": raw_text.strip()}]
+                    remote_status = "ok"
+                except Exception as exc:
+                    remote_status = f"degraded:{_safe_error_summary(exc)}"
+
+        payload = {
+            "query": query,
+            "project_id": project_id,
+            "local_results": local_results,
+            "remote_results": remote_results,
+            "remote_status": remote_status,
+            "total_local": len(local_results),
+            "total_remote": len(remote_results),
+        }
+        return {
+            "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}],
+            "isError": False,
+        }
+
+    def _tool_memory_reflect(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        raw_query = args.get("query")
+        if not isinstance(raw_query, str) or not raw_query.strip():
+            raise JSONRPCError(-32602, "'query' must be a non-empty string")
+        query = raw_query.strip()
+
+        raw_project = args.get("project_id")
+        project_id = (
+            str(raw_project).strip()
+            if isinstance(raw_project, str) and raw_project.strip()
+            else None
+        )
+
+        cfg, client, cfg_status = self._get_hindsight_client()
+        if client is None or cfg is None:
+            local_hits = self._search_local_db(query, project_id, 5)
+            payload = {
+                "query": query,
+                "project_id": project_id,
+                "status": "fallback_local",
+                "remote_status": f"unavailable:{cfg_status}",
+                "reflection": "",
+                "local_context": local_hits,
+            }
+            return {
+                "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}],
+                "isError": False,
+            }
+
+        target_bank = _select_target_bank(cfg, project_id)
+        try:
+            reflection_text = client.call_tool(target_bank, "reflect", {"query": query})
+            payload = {
+                "query": query,
+                "project_id": project_id,
+                "status": "ok",
+                "remote_status": "ok",
+                "reflection": reflection_text,
+            }
+        except Exception as exc:
+            local_hits = self._search_local_db(query, project_id, 5)
+            payload = {
+                "query": query,
+                "project_id": project_id,
+                "status": "fallback_local",
+                "remote_status": f"degraded:{_safe_error_summary(exc)}",
+                "reflection": "",
+                "local_context": local_hits,
+            }
+        return {
+            "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}],
+            "isError": False,
+        }
+
+    def _tool_memory_status(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        del args
+        events_count = 0
+        observations_count = 0
+        db_ready = False
+        if self.memory_db_path.is_file():
+            try:
+                with closing(sqlite3.connect(str(self.memory_db_path), timeout=3.0)) as conn:
+                    tables = {
+                        str(r[0])
+                        for r in conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table';"
+                        ).fetchall()
+                    }
+                    if "memory_events" in tables:
+                        events_count = int(
+                            conn.execute("SELECT COUNT(*) FROM memory_events;").fetchone()[0]
+                        )
+                    if "observations" in tables:
+                        observations_count = int(
+                            conn.execute("SELECT COUNT(*) FROM observations;").fetchone()[0]
+                        )
+                    db_ready = True
+            except sqlite3.Error:
+                db_ready = False
+
+        outbox_counts = self.outbox.counts()
+        cfg, client, cfg_status = self._get_hindsight_client()
+        status_payload = {
+            "version": PROXY_VERSION,
+            "db_ready": db_ready,
+            "local_events_count": events_count,
+            "local_observations_count": observations_count,
+            "outbox_pending": outbox_counts["pending"],
+            "outbox_synced": outbox_counts["synced"],
+            "outbox_failed": outbox_counts["failed"],
+            "hindsight_configured": client is not None and cfg is not None,
+            "hindsight_status": cfg_status,
+            "p2p_listening": self.p2p.is_listening,
+            "p2p_sync_port": self.p2p.sync_port,
+            "p2p_groups_count": self.p2p.groups_count(),
+            "last_sync_at": self.p2p.last_sync_at,
+        }
+        return {
+            "content": [
+                {"type": "text", "text": json.dumps(status_payload, ensure_ascii=False, indent=2)}
+            ],
+            "isError": False,
+        }
+
+    def _tool_memory_sync(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        raw_group = args.get("key_group")
+        key_group: Optional[str] = None
+        if raw_group is not None:
+            if not isinstance(raw_group, str):
+                raise JSONRPCError(-32602, "'key_group' must be a string")
+            key_group = raw_group.strip() or None
+
+        raw_peer = args.get("peer")
+        peer: Optional[str] = None
+        if raw_peer is not None:
+            if not isinstance(raw_peer, str):
+                raise JSONRPCError(-32602, "'peer' must be a string")
+            peer = raw_peer.strip() or None
+
+        dry_run = bool(args.get("dry_run", False))
+        raw_timeout = args.get("timeout", 3.0)
+        if isinstance(raw_timeout, bool):
+            raise JSONRPCError(-32602, "'timeout' must be a number")
+        try:
+            timeout = float(raw_timeout)
+        except (TypeError, ValueError) as exc:
+            raise JSONRPCError(-32602, "'timeout' must be a number") from exc
+        timeout = max(0.2, min(timeout, 30.0))
+
+        report = self.p2p.sync_now(
+            key_group=key_group,
+            peer=peer,
+            dry_run=dry_run,
+            timeout=timeout,
+        )
+        return {
+            "content": [
+                {"type": "text", "text": json.dumps(report, ensure_ascii=False, indent=2)}
+            ],
+            "isError": False,
+        }
+
+    @staticmethod
+    def _resolve_project_dir(raw_root: Any) -> Path:
+        if not isinstance(raw_root, str) or not raw_root.strip():
+            raise JSONRPCError(-32602, "'project_root' must be a non-empty string")
+        p = Path(raw_root.strip()).expanduser()
+        if p.is_symlink():
+            raise JSONRPCError(-32602, f"Refusing symlink project_root: {p}")
+        if not p.is_dir():
+            raise JSONRPCError(-32602, f"project_root directory does not exist: {p}")
+        return p.resolve()
+
+    def _tool_project_health(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        project_dir = self._resolve_project_dir(args.get("project_root"))
+        required = ("init.sh", "init.py", "feature_list.json", "progress.md")
+        present = [name for name in required if (project_dir / name).exists()]
+        missing = [name for name in required if not (project_dir / name).exists()]
+        matcher = AgentIgnoreMatcher(self.agents_home, project_root=project_dir)
+        payload = {
+            "ok": True,
+            "project_root": str(project_dir),
+            "present": present,
+            "missing": missing,
+            "has_project_agentignore": (project_dir / ".agentignore").is_file(),
+            "global_agentignore_rules": matcher.global_rule_count,
+            "project_agentignore_rules": matcher.project_rule_count,
+        }
+        return {
+            "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}],
+            "isError": False,
+        }
+
+    def _tool_project_scaffold(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        project_dir = self._resolve_project_dir(args.get("project_root"))
+        dry_run = bool(args.get("dry_run", False))
+        templates: dict[str, tuple[str, bool]] = {
+            "init.sh": (
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "echo \"[init] Verifying project scaffold in $(pwd)\"\n"
+                "for f in progress.md feature_list.json init.py; do\n"
+                "  test -f \"$f\" || { echo \"Missing $f\" >&2; exit 1; }\n"
+                "done\n"
+                "echo \"[init] OK\"\n",
+                True,
+            ),
+            "init.py": (
+                "#!/usr/bin/env python3\n"
+                "from pathlib import Path\n\n"
+                "root = Path(__file__).resolve().parent\n"
+                "missing = [f for f in ('progress.md', 'feature_list.json') if not (root / f).is_file()]\n"
+                "if missing:\n"
+                "    raise SystemExit(f'Missing scaffold files: {missing}')\n"
+                "print('[init.py] OK')\n",
+                False,
+            ),
+            "feature_list.json": (
+                json.dumps({"features": []}, indent=2) + "\n",
+                False,
+            ),
+            "progress.md": (
+                "# Project Progress\n\n- Status: initialized\n",
+                False,
+            ),
+        }
+        created: list[str] = []
+        existing: list[str] = []
+        for fname, (content, is_exec) in templates.items():
+            target = project_dir / fname
+            if target.exists() or target.is_symlink():
+                existing.append(fname)
+                continue
+            created.append(fname)
+            if not dry_run:
+                tmp = target.with_name(f".{fname}.tmp")
+                tmp.write_text(content, encoding="utf-8")
+                os.replace(tmp, target)
+                if is_exec and os.name != "nt":
+                    os.chmod(target, 0o755)
+        payload = {
+            "ok": True,
+            "project_root": str(project_dir),
+            "dry_run": dry_run,
+            "created": created,
+            "existing": existing,
+        }
+        return {
+            "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}],
+            "isError": False,
+        }
+
+    def _tool_agentignore_check(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        raw_paths = args.get("paths")
+        if not isinstance(raw_paths, list) or not all(isinstance(x, str) for x in raw_paths):
+            raise JSONRPCError(-32602, "'paths' must be a list of strings")
+        raw_root = args.get("project_root")
+        proj_dir: Optional[Path] = None
+        if raw_root is not None:
+            proj_dir = self._resolve_project_dir(raw_root)
+        matcher = AgentIgnoreMatcher(self.agents_home, project_root=proj_dir)
+        results = []
+        for p in raw_paths:
+            ignored, matched_rule = matcher.check_path(p)
+            results.append({"path": p, "ignored": ignored, "matched_rule": matched_rule})
+        payload = {
+            "ok": True,
+            "global_rules": matcher.global_rule_count,
+            "project_rules": matcher.project_rule_count,
+            "results": results,
+        }
+        return {
+            "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}],
+            "isError": False,
+        }
+
+    # --- JSON-RPC 2.0 Dispatcher ---
+
+    def handle_jsonrpc_message(self, msg: Any) -> Optional[dict[str, Any]]:
+        """Process one JSON-RPC 2.0 object. Returns None for notifications."""
+        if not isinstance(msg, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid Request"},
+            }
+
+        req_id = msg.get("id")
+        is_notification = "id" not in msg
+        method = msg.get("method")
+        if msg.get("jsonrpc") != "2.0" or not isinstance(method, str) or not method:
+            if is_notification:
+                return None
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32600, "message": "Invalid JSON-RPC 2.0 Request"},
+            }
+
+        params = msg.get("params")
+        if params is None:
+            params = {}
+        elif not isinstance(params, dict):
+            if is_notification:
+                return None
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: expected object"},
+            }
+
+        if method == "notifications/initialized" or (
+            is_notification and method.startswith("notifications/")
+        ):
+            return None
+
+        try:
+            if method == "initialize":
+                requested_ver = params.get("protocolVersion")
+                protocol_ver = (
+                    requested_ver
+                    if isinstance(requested_ver, str) and requested_ver in SUPPORTED_PROTOCOL_VERSIONS
+                    else DEFAULT_PROTOCOL_VERSION
+                )
+                result: dict[str, Any] = {
+                    "protocolVersion": protocol_ver,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": "memory-mcp-proxy", "version": PROXY_VERSION},
+                    "instructions": PROXY_INSTRUCTIONS,
+                }
+            elif method == "ping":
+                result = {}
+            elif method == "tools/list":
+                result = {"tools": TOOL_DEFINITIONS}
+            elif method == "tools/call":
+                tool_name = params.get("name")
+                if not isinstance(tool_name, str) or not tool_name:
+                    raise JSONRPCError(-32602, "Missing or invalid tool name")
+                if tool_name in VETOED_TOOLS:
+                    raise JSONRPCError(
+                        -32601,
+                        f"Autonomous Local Veto: tool '{tool_name}' is forbidden on this proxy.",
+                    )
+                if tool_name not in ALLOWED_TOOLS:
+                    raise JSONRPCError(
+                        -32601,
+                        f"Unknown or disallowed tool '{tool_name}'.",
+                    )
+                tool_args = params.get("arguments")
+                if tool_args is None:
+                    tool_args = {}
+                elif not isinstance(tool_args, dict):
+                    raise JSONRPCError(-32602, "Tool 'arguments' must be an object")
+
+                if tool_name == "memory_retain":
+                    result = self._tool_memory_retain(tool_args)
+                elif tool_name == "memory_recall":
+                    result = self._tool_memory_recall(tool_args)
+                elif tool_name == "memory_reflect":
+                    result = self._tool_memory_reflect(tool_args)
+                elif tool_name == "memory_sync":
+                    result = self._tool_memory_sync(tool_args)
+                elif tool_name == "project_scaffold":
+                    result = self._tool_project_scaffold(tool_args)
+                elif tool_name == "project_health":
+                    result = self._tool_project_health(tool_args)
+                elif tool_name == "agentignore_check":
+                    result = self._tool_agentignore_check(tool_args)
+                else:
+                    result = self._tool_memory_status(tool_args)
+            else:
+                raise JSONRPCError(-32601, f"Method not found: {method}")
+        except JSONRPCError as exc:
+            if is_notification:
+                return None
+            err_obj: dict[str, Any] = {"code": exc.code, "message": exc.message}
+            if exc.data is not None:
+                err_obj["data"] = exc.data
+            return {"jsonrpc": "2.0", "id": req_id, "error": err_obj}
+        except Exception as exc:
+            if is_notification:
+                return None
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32603, "message": _safe_error_summary(exc)},
+            }
+
+        if is_notification:
+            return None
+        return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+
+def _safe_json_list(raw: Any) -> list[str]:
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            return [str(x) for x in parsed]
+    except Exception:
+        pass
+    return []
+
+
+class MCPProxyHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        RequestHandlerClass: type[http.server.BaseHTTPRequestHandler],
+        *,
+        service: MemoryProxyService,
+        bearer_token: str,
+        bind_host: str,
+    ) -> None:
+        self.address_family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
+        super().__init__(server_address, RequestHandlerClass)
+        self.service = service
+        self.bearer_token = bearer_token
+        self.bind_host = bind_host
+        actual_port = self.server_address[1]
+        self.service.bind_label = (
+            f"[{bind_host}]:{actual_port}" if ":" in bind_host else f"{bind_host}:{actual_port}"
+        )
+
+
+class MCPProxyRequestHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server: MCPProxyHTTPServer
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        # Never log request lines, headers, or tokens.
+        return
+
+    def _send_json(
+        self,
+        status: int,
+        payload: Any,
+        *,
+        extra_headers: Optional[dict[str, str]] = None,
+    ) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_empty(self, status: int, *, extra_headers: Optional[dict[str, str]] = None) -> None:
+        self.send_response(status)
+        if status != 204:
+            self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+
+    def _check_security_gates(self) -> bool:
+        """Enforce Host allowlist and reject any Origin header (DNS rebinding guard)."""
+        if "Origin" in self.headers:
+            self._send_json(403, {"error": "forbidden_origin"})
+            return False
+
+        host_header = self.headers.get("Host")
+        if not host_header:
+            self._send_json(403, {"error": "forbidden_host"})
+            return False
+
+        port = self.server.server_address[1]
+        allowed_hosts = {
+            "127.0.0.1",
+            f"127.0.0.1:{port}",
+            "localhost",
+            f"localhost:{port}",
+        }
+        if self.server.bind_host == "::1":
+            allowed_hosts.add("[::1]")
+            allowed_hosts.add(f"[::1]:{port}")
+
+        if host_header.strip().lower() not in allowed_hosts:
+            self._send_json(403, {"error": "forbidden_host"})
+            return False
+        return True
+
+    def _check_bearer_auth(self) -> bool:
+        auth = self.headers.get("Authorization")
+        if not isinstance(auth, str) or " " not in auth:
+            self._send_json(
+                401,
+                {"error": "unauthorized"},
+                extra_headers={"WWW-Authenticate": "Bearer"},
+            )
+            return False
+        scheme, token = auth.split(" ", 1)
+        if scheme.lower() != "bearer" or not hmac.compare_digest(token, self.server.bearer_token):
+            self._send_json(
+                401,
+                {"error": "unauthorized"},
+                extra_headers={"WWW-Authenticate": "Bearer"},
+            )
+            return False
+        return True
+
+    def do_GET(self) -> None:
+        if not self._check_security_gates():
+            return
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/health":
+            self._send_json(200, self.server.service.health_summary())
+            return
+        if path == "/mcp":
+            if not self._check_bearer_auth():
+                return
+            self._send_json(
+                405,
+                {"error": "method_not_allowed"},
+                extra_headers={"Allow": "POST, DELETE"},
+            )
+            return
+        self._send_json(404, {"error": "not_found"})
+
+    def do_DELETE(self) -> None:
+        if not self._check_security_gates():
+            return
+        path = urllib.parse.urlsplit(self.path).path
+        if path != "/mcp":
+            self._send_json(404, {"error": "not_found"})
+            return
+        if not self._check_bearer_auth():
+            return
+        self._send_empty(204)
+
+    def do_POST(self) -> None:
+        if not self._check_security_gates():
+            return
+        path = urllib.parse.urlsplit(self.path).path
+        if path != "/mcp":
+            self._send_json(404, {"error": "not_found"})
+            return
+        if not self._check_bearer_auth():
+            return
+
+        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            self.close_connection = True
+            self._send_json(
+                400,
+                {"error": "chunked_encoding_not_supported"},
+                extra_headers={"Connection": "close"},
+            )
+            return
+
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
+            self.close_connection = True
+            self._send_json(
+                400,
+                {"error": "content_length_required"},
+                extra_headers={"Connection": "close"},
+            )
+            return
+        try:
+            content_length = int(raw_len.strip())
+        except ValueError:
+            self.close_connection = True
+            self._send_json(
+                400,
+                {"error": "invalid_content_length"},
+                extra_headers={"Connection": "close"},
+            )
+            return
+        if content_length < 0:
+            self.close_connection = True
+            self._send_json(
+                400,
+                {"error": "invalid_content_length"},
+                extra_headers={"Connection": "close"},
+            )
+            return
+        if content_length > MAX_REQUEST_BODY_BYTES:
+            self.close_connection = True
+            self._send_json(
+                413,
+                {"error": "payload_too_large"},
+                extra_headers={"Connection": "close"},
+            )
+            return
+
+        raw_body = self.rfile.read(content_length)
+        if len(raw_body) != content_length:
+            self._send_json(400, {"error": "incomplete_body"})
+            return
+
+        try:
+            parsed = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send_json(
+                400,
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": "Parse error"},
+                },
+            )
+            return
+
+        if isinstance(parsed, list):
+            if not parsed:
+                self._send_json(
+                    400,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32600, "message": "Invalid Request"},
+                    },
+                )
+                return
+            responses = []
+            for item in parsed:
+                resp = self.server.service.handle_jsonrpc_message(item)
+                if resp is not None:
+                    responses.append(resp)
+            if not responses:
+                self._send_empty(202)
+                return
+            self._send_json(200, responses)
+            return
+
+        resp = self.server.service.handle_jsonrpc_message(parsed)
+        if resp is None:
+            self._send_empty(202)
+            return
+        self._send_json(200, resp)
+
+    def do_PUT(self) -> None:
+        if not self._check_security_gates():
+            return
+        self._send_json(405, {"error": "method_not_allowed"})
+
+
+def create_http_server(
+    *,
+    host: str,
+    port: int,
+    agents_home: Path,
+    start_worker: bool = True,
+    start_p2p: bool = False,
+    p2p_discovery_port: int = DEFAULT_P2P_DISCOVERY_PORT,
+    p2p_sync_port: int = DEFAULT_P2P_SYNC_PORT,
+    p2p_auto_interval: float = DEFAULT_P2P_AUTO_INTERVAL,
+) -> MCPProxyHTTPServer:
+    validated_host = validate_loopback_host(host)
+    token = ensure_bearer_token(agents_home)
+    bind_label = f"[{validated_host}]:{port}" if ":" in validated_host else f"{validated_host}:{port}"
+    service = MemoryProxyService(
+        agents_home,
+        bind_label=bind_label,
+        start_worker=start_worker,
+        start_p2p=start_p2p,
+        p2p_discovery_port=p2p_discovery_port,
+        p2p_sync_port=p2p_sync_port,
+        p2p_auto_interval=p2p_auto_interval,
+    )
+    try:
+        return MCPProxyHTTPServer(
+            (validated_host, port),
+            MCPProxyRequestHandler,
+            service=service,
+            bearer_token=token,
+            bind_host=validated_host,
+        )
+    except Exception:
+        service.close()
+        raise
+
+
+def run_stdio_loop(service: MemoryProxyService) -> int:
+    try:
+        for line in sys.stdin:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                err = {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": "Parse error"},
+                }
+                sys.stdout.write(json.dumps(err, ensure_ascii=False) + "\n")
+                sys.stdout.flush()
+                continue
+            resp = service.handle_jsonrpc_message(parsed)
+            if resp is not None:
+                sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+                sys.stdout.flush()
+    finally:
+        service.close()
+    return 0
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Pure-stdlib local Memory MCP Proxy")
+    parser.add_argument(
+        "--host",
+        default=DEFAULT_HOST,
+        help="Loopback bind host (127.0.0.1 or ::1)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Bind port (default: MEMORY_MCP_PROXY_PORT or 49210)",
+    )
+    parser.add_argument("--agents-home", default=None, help="Override ~/.agents directory")
+    parser.add_argument(
+        "--transport",
+        choices=("http", "stdio"),
+        default="http",
+        help="Transport mode",
+    )
+    parser.add_argument(
+        "--p2p-discovery-port",
+        type=int,
+        default=DEFAULT_P2P_DISCOVERY_PORT,
+        help="Passive LAN P2P UDP discovery port (default 49200)",
+    )
+    parser.add_argument(
+        "--p2p-sync-port",
+        type=int,
+        default=DEFAULT_P2P_SYNC_PORT,
+        help="Passive LAN P2P TCP sync port (default 49201)",
+    )
+    parser.add_argument(
+        "--p2p-auto-interval",
+        type=float,
+        default=DEFAULT_P2P_AUTO_INTERVAL,
+        help="Background P2P auto-sync interval seconds (default 120, 0 disables auto loop)",
+    )
+    parser.add_argument(
+        "--disable-p2p",
+        action="store_true",
+        help="Disable background P2P UDP/TCP listener",
+    )
+    parser.add_argument("--version", action="store_true", help="Print proxy version and exit")
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    if args.version:
+        print(PROXY_VERSION)
+        return 0
+
+    try:
+        host = validate_loopback_host(args.host)
+        port = resolve_port(args.port)
+        agents_home = resolve_agents_home(args.agents_home)
+    except Exception as exc:
+        print(f"[memory-mcp-proxy] Startup error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.transport == "stdio":
+        try:
+            service = MemoryProxyService(
+                agents_home,
+                bind_label="stdio",
+                start_worker=True,
+                start_p2p=False,
+                p2p_discovery_port=args.p2p_discovery_port,
+                p2p_sync_port=args.p2p_sync_port,
+                p2p_auto_interval=args.p2p_auto_interval,
+            )
+        except Exception as exc:
+            print(f"[memory-mcp-proxy] Startup error: {exc}", file=sys.stderr)
+            return 2
+        return run_stdio_loop(service)
+
+    try:
+        httpd = create_http_server(
+            host=host,
+            port=port,
+            agents_home=agents_home,
+            start_worker=True,
+            start_p2p=not args.disable_p2p,
+            p2p_discovery_port=args.p2p_discovery_port,
+            p2p_sync_port=args.p2p_sync_port,
+            p2p_auto_interval=args.p2p_auto_interval,
+        )
+    except Exception as exc:
+        print(f"[memory-mcp-proxy] Startup error: {exc}", file=sys.stderr)
+        return 2
+
+    def _handle_signal(signum: int, frame: Any) -> None:
+        del signum, frame
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _handle_signal)
+            except (ValueError, OSError):
+                pass
+
+    try:
+        httpd.serve_forever(poll_interval=0.25)
+    finally:
+        httpd.server_close()
+        httpd.service.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

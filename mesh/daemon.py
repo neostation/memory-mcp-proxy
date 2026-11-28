@@ -1,0 +1,1504 @@
+#!/usr/bin/env -S uv run
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""
+mesh/daemon.py - 原生局域網 P2P 多設備增量同步與 Syncthing 風格防衝突引擎
+整合：
+1. Multi-Key 群組隔離與同 Key 自動免配對加入（~/.agents/conf/*.key）
+2. UDP Broadcast / 指定 IP 單播探索與 HMAC 驗證
+3. 原生 TCP Socket 端對端加密傳輸
+4. memory.db 零衝突事件聯集合併 + 第 1 層憑證遮罩
+5. Vector Clock + Git 三方自動合併 + Syncthing .sync-conflict 副本防衝突
+6. 多機無先後順序對稱協商 (serve_once 支援多 Peer 收斂)
+"""
+
+from __future__ import annotations
+
+import base64
+import datetime as dt
+import hashlib
+import io
+import json
+import os
+import re
+import select
+import shutil
+import socket
+import sys
+import tempfile
+import threading
+import time
+import zipfile
+from pathlib import Path
+from typing import Any, Dict, Iterable, Mapping, Optional
+
+from memory.journal import JournalManager
+from memory.replay import ReplayEngine
+from mesh.discovery import (
+    DEFAULT_DISCOVERY_PORT,
+    DEFAULT_SYNC_PORT,
+    create_discovery_packet,
+    verify_discovery_packet,
+)
+from mesh.three_way_merge import three_way_merge_text
+from mesh.transport import SecureTransport
+from security.notify import prompt_desktop_approval
+from security.pairing import DevicePairingManager
+
+_PORTABLE_TOP_FILES = frozenset({"AGENTS.md", "AGENTS_zh-TW.md", "agentignore"})
+_PORTABLE_PREFIX_DIRS = ("rules", "scripts", "mesh", "hooks")
+_PORTABLE_MEMORY_FILES = frozenset({
+    "memory/__init__.py",
+    "memory/journal.py",
+    "memory/replay.py",
+    "memory/privacy_guard.py",
+    "memory/privacy_policy.json",
+})
+_PORTABLE_ALLOWED_SUFFIXES = frozenset({
+    ".py", ".md", ".json", ".sh", ".ps1", ".tsv", ".txt", ".yaml", ".yml", ".toml",
+})
+_TEXT_MERGE_SUFFIXES = _PORTABLE_ALLOWED_SUFFIXES
+_EXCLUDED_FILENAMES = frozenset({
+    ".DS_Store", "Thumbs.db", "desktop.ini",
+    "config.json", "sync_config.json", "trusted_devices.json",
+    "credentials.json", "secrets.json", "auth.json",
+})
+_EXCLUDED_REL_PATHS = frozenset({
+    "hooks/hindsight-hooks/config.json",
+    "rules/local_paths.md",
+    "LOCAL_PATHS.md",
+})
+_LOCAL_PATHS_BLOCK_RE = re.compile(
+    r"<!-- BEGIN LOCAL_DEVICE_PATHS -->[\s\S]*?<!-- END LOCAL_DEVICE_PATHS -->",
+    re.MULTILINE,
+)
+_LOCAL_PATHS_PLACEHOLDER = (
+    "<!-- BEGIN LOCAL_DEVICE_PATHS -->\n"
+    "<!-- MACHINE_LOCAL_PATHS_PRESERVED_BY_SYNC -->\n"
+    "<!-- END LOCAL_DEVICE_PATHS -->"
+)
+_FALLBACK_SECRET_PATTERNS = (
+    re.compile(r"AIza[0-9A-Za-z_-]{30,}"),
+    re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}"),
+    re.compile(r"\bgsk_[A-Za-z0-9_-]{16,}"),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"-----BEGIN\s+(?:[A-Z0-9 ]+\s+)?PRIVATE KEY-----"),
+    re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp|https?|ftp)://[^:\s/@]+:[^@\s]+@[^\s]+"),
+)
+
+
+def get_cluster_token(security_root: Path) -> bytes:
+    """取得或生成自組織集群共享 Token"""
+    token_file = security_root / "cluster.token"
+    if token_file.exists():
+        try:
+            return token_file.read_bytes()
+        except OSError:
+            pass
+    default_token = hashlib.sha256(b"agent_mesh_sovereign_cluster_v1").digest()
+    try:
+        token_file.write_bytes(default_token)
+    except OSError:
+        pass
+    return default_token
+
+
+def send_framed_msg(sock: socket.socket, data: bytes) -> None:
+    """發送長度前綴封包 (4 bytes big-endian + data)"""
+    sock.sendall(len(data).to_bytes(4, byteorder="big") + data)
+
+
+def recv_framed_msg(sock: socket.socket, timeout: float = 10.0) -> Optional[bytes]:
+    """接收長度前綴封包"""
+    sock.settimeout(timeout)
+    header = b""
+    while len(header) < 4:
+        chunk = sock.recv(4 - len(header))
+        if not chunk:
+            return None
+        header += chunk
+    length = int.from_bytes(header, byteorder="big")
+    if length > 20 * 1024 * 1024:
+        raise ValueError(f"封包過大: {length} bytes")
+    payload = b""
+    while len(payload) < length:
+        chunk = sock.recv(min(length - len(payload), 65536))
+        if not chunk:
+            return None
+        payload += chunk
+    return payload
+
+
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    if target.is_symlink():
+        raise RuntimeError(f"refuse symlink target: {target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd = -1
+    tmp_path: Optional[Path] = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(data)
+            handle.flush()
+        os.replace(str(tmp_path), str(target))
+        tmp_path = None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink()
+
+
+def _is_excluded_part(part: str) -> bool:
+    return (
+        part.startswith(".")
+        or part in {".git", "__pycache__", "node_modules", ".venv", "venv", "_backups", "open-design", "conf"}
+        or part in _EXCLUDED_FILENAMES
+        or part.endswith((".pyc", ".pyo", ".log", ".err", ".pid", ".key"))
+        or ".bak" in part
+        or ".sync-conflict-" in part
+    )
+
+
+def _is_portable_rel_path(rel_posix: str, *, include_skills: bool = False) -> bool:
+    if rel_posix in _EXCLUDED_REL_PATHS:
+        return False
+    parts = rel_posix.split("/")
+    if any(_is_excluded_part(p) for p in parts):
+        return False
+    if include_skills and parts[0] == "skills":
+        return len(parts) >= 3
+    if rel_posix in _PORTABLE_TOP_FILES or rel_posix in _PORTABLE_MEMORY_FILES:
+        return True
+    if parts[0] in _PORTABLE_PREFIX_DIRS:
+        return Path(rel_posix).suffix.casefold() in _PORTABLE_ALLOWED_SUFFIXES
+    return False
+
+
+def _normalize_portable_bytes_for_sync(rel_posix: str, raw: bytes) -> bytes:
+    """正規化跨裝置同步比較用位元組：剝除本機專屬路徑區塊，使內容合併與雜湊不受裝置路徑差異干擾。"""
+    if not rel_posix.lower().endswith(".md"):
+        return raw
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw
+    if not _LOCAL_PATHS_BLOCK_RE.search(text):
+        return raw
+    return _LOCAL_PATHS_BLOCK_RE.sub(_LOCAL_PATHS_PLACEHOLDER, text).encode("utf-8")
+
+
+def _restore_local_paths_block(
+    rel_posix: str,
+    merged_or_remote_bytes: bytes,
+    local_original_bytes: Optional[bytes],
+) -> bytes:
+    """寫入同步後的 Markdown 前，還原本機既有的 LOCAL_DEVICE_PATHS 區塊（若本機原無則保留空佔位以免覆寫）。"""
+    if not rel_posix.lower().endswith(".md"):
+        return merged_or_remote_bytes
+    try:
+        target_text = merged_or_remote_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return merged_or_remote_bytes
+
+    local_block: Optional[str] = None
+    if local_original_bytes is not None:
+        try:
+            m_local = _LOCAL_PATHS_BLOCK_RE.search(local_original_bytes.decode("utf-8"))
+            if m_local:
+                local_block = m_local.group(0)
+        except UnicodeDecodeError:
+            local_block = None
+
+    if local_block is not None:
+        if _LOCAL_PATHS_BLOCK_RE.search(target_text):
+            updated = _LOCAL_PATHS_BLOCK_RE.sub(lambda _m: local_block, target_text)
+        else:
+            sep = "" if (not target_text or target_text.endswith("\n\n")) else ("\n" if target_text.endswith("\n") else "\n\n")
+            updated = target_text + sep + local_block + "\n"
+        return updated.encode("utf-8")
+
+    if _LOCAL_PATHS_BLOCK_RE.search(target_text):
+        return _LOCAL_PATHS_BLOCK_RE.sub(_LOCAL_PATHS_PLACEHOLDER, target_text).encode("utf-8")
+    return merged_or_remote_bytes
+
+
+def _compare_vector_clocks(vc_local: Mapping[str, int], vc_remote: Mapping[str, int]) -> str:
+    """比較兩個 Vector Clock 因果順序：equal / local_newer / remote_newer / concurrent。"""
+    if not vc_local and not vc_remote:
+        return "concurrent"
+    all_keys = set(vc_local.keys()) | set(vc_remote.keys())
+    l_ge_r = all(int(vc_local.get(k, 0)) >= int(vc_remote.get(k, 0)) for k in all_keys)
+    r_ge_l = all(int(vc_remote.get(k, 0)) >= int(vc_local.get(k, 0)) for k in all_keys)
+    if l_ge_r and r_ge_l:
+        return "equal"
+    if l_ge_r:
+        return "local_newer"
+    if r_ge_l:
+        return "remote_newer"
+    return "concurrent"
+
+
+def _merge_vector_clocks(vc_a: Mapping[str, int], vc_b: Mapping[str, int], bump_fp: str) -> dict[str, int]:
+    merged: dict[str, int] = {}
+    for k in set(vc_a.keys()) | set(vc_b.keys()):
+        merged[k] = max(int(vc_a.get(k, 0)), int(vc_b.get(k, 0)))
+    merged[bump_fp] = int(merged.get(bump_fp, 0)) + 1
+    return merged
+
+
+class MeshDaemon:
+    EXCLUDED_SKILLS = {"open-design", "_backups", ".git", "__pycache__"}
+    IGNORE_FILE_PATTERNS = {".DS_Store", "Thumbs.db"}
+    MAX_SKILL_PACKAGE_BYTES = 15 * 1024 * 1024
+
+    def __init__(
+        self,
+        cluster_token=None,
+        security_root=None,
+        memory_root=None,
+        skills_root=None,
+        discovery_port=DEFAULT_DISCOVERY_PORT,
+        sync_port=DEFAULT_SYNC_PORT,
+        local_fingerprint=None,
+        pairing_mgr=None,
+        agents_root=None,
+        key_id: Optional[str] = None,
+        auto_approve_same_key: bool = False,
+    ):
+        self.security_root = security_root or (Path.home() / ".agents" / "security")
+        self.memory_root = memory_root or (Path.home() / ".agents" / "memory")
+        self.skills_root = skills_root or (Path.home() / ".agents" / "skills")
+        self.agents_root = Path(agents_root).resolve() if agents_root else self.memory_root.parent.resolve()
+        self.key_id = key_id
+        self.auto_approve_same_key = auto_approve_same_key
+
+        base_scope = key_id if key_id else "default"
+        self.sync_base_dir = self.memory_root / "sync_base" / base_scope
+        self.vector_clock_file = self.memory_root / f"sync_vectors_{base_scope}.json"
+
+        self.cluster_token = cluster_token or get_cluster_token(self.security_root)
+        self.discovery_port = discovery_port
+        self.sync_port = sync_port
+
+        if pairing_mgr is not None:
+            self.pairing_mgr = pairing_mgr
+        else:
+            self.pairing_mgr = DevicePairingManager(
+                security_root=self.security_root,
+                local_fingerprint=local_fingerprint,
+            )
+        self.journal_mgr = JournalManager(memory_root=self.memory_root, device_id=self.pairing_mgr.local_fingerprint)
+        self.replay_engine = ReplayEngine(memory_root=self.memory_root)
+        self.transport = SecureTransport(self.pairing_mgr, self.cluster_token)
+
+        self.seen_nonces = set()
+        self.is_running = False
+        self._serve_once_mode = False
+        self._server_sock = None
+        self._udp_sock = None
+        self._threads = []
+        self._last_sync_times = {}
+        self.last_sync_stats: Dict[str, Any] = self._empty_stats()
+
+    @staticmethod
+    def _empty_stats() -> Dict[str, Any]:
+        return {
+            "incoming_events": 0,
+            "outgoing_events": 0,
+            "incoming_skills": 0,
+            "outgoing_skills": 0,
+            "incoming_portable": 0,
+            "outgoing_portable": 0,
+            "merged_auto": 0,
+            "conflicts": [],
+            "conflict_copies": [],
+        }
+
+    def ensure_observations_exported(self) -> int:
+        db_file = self.memory_root / "memory.db"
+        if db_file.exists():
+            try:
+                return self.journal_mgr.export_observations_to_journal(db_file)
+            except Exception:
+                pass
+        return 0
+
+    def _contains_secret(self, raw_bytes: bytes) -> bool:
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+        try:
+            if str(self.agents_root) not in sys.path:
+                sys.path.insert(0, str(self.agents_root))
+            from memory.privacy_guard import contains_secret_pattern  # type: ignore
+
+            if contains_secret_pattern(text):
+                return True
+        except Exception:
+            pass
+        return any(p.search(text) for p in _FALLBACK_SECRET_PATTERNS)
+
+    def _redact_journal_line(self, line: str) -> str:
+        try:
+            if str(self.agents_root) not in sys.path:
+                sys.path.insert(0, str(self.agents_root))
+            from memory.privacy_guard import redact_sensitive_text  # type: ignore
+
+            sanitized, _ = redact_sensitive_text(line)
+            return sanitized
+        except Exception:
+            sanitized = line
+            for p in _FALLBACK_SECRET_PATTERNS:
+                sanitized = p.sub("[REDACTED:SECRET]", sanitized)
+            return sanitized
+
+    def _load_vector_clocks(self) -> dict[str, dict[str, Any]]:
+        if not self.vector_clock_file.is_file() or self.vector_clock_file.is_symlink():
+            return {}
+        try:
+            data = json.loads(self.vector_clock_file.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_vector_clocks(self, clocks: Mapping[str, Any]) -> None:
+        encoded = json.dumps(clocks, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
+        _atomic_write_bytes(self.vector_clock_file, encoded)
+
+    def _compute_skill_hash(self, skill_dir: Path) -> str:
+        files_meta = []
+        try:
+            for root, dirs, files in os.walk(skill_dir):
+                dirs[:] = [d for d in dirs if d not in ("node_modules", ".git", "__pycache__") and not d.startswith(".")]
+                for f in files:
+                    if f in self.IGNORE_FILE_PATTERNS or f.startswith("._") or f.endswith(".pyc") or ".sync-conflict-" in f:
+                        continue
+                    full_path = Path(root) / f
+                    rel_path = full_path.relative_to(skill_dir).as_posix()
+                    try:
+                        sz = full_path.stat().st_size
+                        if sz > 10 * 1024 * 1024:
+                            h = f"{sz}_{full_path.stat().st_mtime}"
+                        else:
+                            h = hashlib.sha256(full_path.read_bytes()).hexdigest()[:8]
+                        files_meta.append(f"{rel_path}:{h}")
+                    except OSError:
+                        pass
+        except Exception:
+            return "error"
+        if not files_meta:
+            return "empty"
+        files_meta.sort()
+        return hashlib.sha256("|".join(files_meta).encode()).hexdigest()[:12]
+
+    def _get_local_skills_manifest(self) -> dict[str, str]:
+        if not self.skills_root.exists():
+            return {}
+        manifest = {}
+        for d in self.skills_root.iterdir():
+            if (d.is_dir() or (d.is_symlink() and d.exists())) and d.name not in self.EXCLUDED_SKILLS:
+                manifest[d.name] = self._compute_skill_hash(d)
+        return manifest
+
+    def _get_local_portable_manifest(self, *, include_skills: bool = True) -> dict[str, dict[str, Any]]:
+        """收集可攜檔案清單並同步更新本地 Vector Clock。"""
+        if not self.agents_root.is_dir():
+            return {}
+        manifest: dict[str, dict[str, Any]] = {}
+        targets: list[Path] = []
+        for top in _PORTABLE_TOP_FILES:
+            p = self.agents_root / top
+            if p.is_file() and not p.is_symlink():
+                targets.append(p)
+        for mem_rel in _PORTABLE_MEMORY_FILES:
+            p = self.agents_root / mem_rel
+            if p.is_file() and not p.is_symlink():
+                targets.append(p)
+        prefixes = (("skills",) + _PORTABLE_PREFIX_DIRS) if include_skills else _PORTABLE_PREFIX_DIRS
+        for prefix in prefixes:
+            d = self.skills_root if prefix == "skills" else (self.agents_root / prefix)
+            if d.is_dir() and not d.is_symlink():
+                targets.append(d)
+
+        clocks = self._load_vector_clocks()
+        clocks_dirty = False
+        local_fp = self.pairing_mgr.local_fingerprint.upper()
+
+        def _record_entry(rel: str, fp: Path, raw: bytes) -> None:
+            nonlocal clocks_dirty
+            norm_raw = _normalize_portable_bytes_for_sync(rel, raw)
+            sha = hashlib.sha256(norm_raw).hexdigest()[:16]
+            rec = clocks.get(rel)
+            if not isinstance(rec, dict) or rec.get("sha256") != sha:
+                prev_vc = dict(rec.get("vc", {})) if isinstance(rec, dict) else {}
+                prev_vc[local_fp] = int(prev_vc.get(local_fp, 0)) + 1
+                clocks[rel] = {"sha256": sha, "vc": prev_vc}
+                clocks_dirty = True
+            manifest[rel] = {
+                "sha256": sha,
+                "mtime": int(fp.stat().st_mtime),
+                "vc": clocks[rel]["vc"],
+            }
+
+        for entry in targets:
+            if entry.is_file():
+                rel = entry.relative_to(self.agents_root).as_posix()
+                try:
+                    raw = entry.read_bytes()
+                except OSError:
+                    continue
+                if _is_portable_rel_path(rel, include_skills=include_skills) and not self._contains_secret(raw):
+                    _record_entry(rel, entry, raw)
+                continue
+            base_root = self.agents_root if entry != self.skills_root else self.skills_root.parent
+            for root, dirs, files in os.walk(entry):
+                dirs[:] = [d for d in dirs if not _is_excluded_part(d) and not (Path(root) / d).is_symlink()]
+                for fname in files:
+                    fp = Path(root) / fname
+                    if fp.is_symlink():
+                        continue
+                    rel = ("skills/" + fp.relative_to(self.skills_root).as_posix()) if entry == self.skills_root else fp.relative_to(base_root).as_posix()
+                    if not _is_portable_rel_path(rel, include_skills=include_skills):
+                        continue
+                    try:
+                        raw = fp.read_bytes()
+                    except OSError:
+                        continue
+                    if self._contains_secret(raw):
+                        continue
+                    _record_entry(rel, fp, raw)
+
+        if clocks_dirty:
+            self._save_vector_clocks(clocks)
+        return manifest
+
+    def _update_vector_clock_record(self, rel_posix: str, data: bytes, vc: Mapping[str, int]) -> None:
+        clocks = self._load_vector_clocks()
+        clocks[rel_posix] = {
+            "sha256": hashlib.sha256(data).hexdigest()[:16],
+            "vc": {str(k): int(v) for k, v in vc.items()},
+        }
+        self._save_vector_clocks(clocks)
+
+    def _resolve_local_portable_path(self, rel_posix: str) -> Path:
+        if rel_posix.startswith("skills/"):
+            return (self.skills_root / rel_posix.removeprefix("skills/")).resolve()
+        return (self.agents_root / rel_posix).resolve()
+
+    def _read_merge_base(self, rel_posix: str) -> Optional[str]:
+        base_file = self.sync_base_dir / rel_posix
+        if not base_file.is_file() or base_file.is_symlink():
+            return None
+        try:
+            return base_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+
+    def _write_merge_base(self, rel_posix: str, data: bytes) -> None:
+        self.sync_base_dir.mkdir(parents=True, exist_ok=True)
+        base_file = self.sync_base_dir / rel_posix
+        base_resolved = self.sync_base_dir.resolve()
+        dest = base_file.resolve()
+        if not str(dest).startswith(str(base_resolved)):
+            return
+        _atomic_write_bytes(dest, data)
+
+    def _seed_identical_bases(
+        self,
+        local_manifest: Mapping[str, Mapping[str, Any]],
+        peer_manifest: Optional[Mapping[str, Mapping[str, Any]]],
+    ) -> None:
+        if not peer_manifest:
+            return
+        for rel, l_meta in local_manifest.items():
+            p_meta = peer_manifest.get(rel)
+            if p_meta and l_meta["sha256"] == p_meta.get("sha256"):
+                if not (self.sync_base_dir / rel).is_file():
+                    local_path = self._resolve_local_portable_path(rel)
+                    if local_path.is_file():
+                        try:
+                            norm = _normalize_portable_bytes_for_sync(rel, local_path.read_bytes())
+                            self._write_merge_base(rel, norm)
+                        except OSError:
+                            pass
+
+    def _select_server_portable_paths(
+        self,
+        local_manifest: Mapping[str, Mapping[str, Any]],
+        peer_manifest: Optional[Mapping[str, Mapping[str, Any]]],
+    ) -> list[str]:
+        if peer_manifest is None:
+            return []
+        selected: list[str] = []
+        for rel, l_meta in local_manifest.items():
+            p_meta = peer_manifest.get(rel)
+            if p_meta is None or l_meta["sha256"] != p_meta.get("sha256"):
+                selected.append(rel)
+        return sorted(selected)
+
+    def _package_portable_files(self, rel_paths: Iterable[str]) -> Optional[str]:
+        paths = [r for r in rel_paths if _is_portable_rel_path(r, include_skills=True)]
+        if not paths:
+            return None
+        buf = io.BytesIO()
+        written = 0
+        try:
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                for rel in paths:
+                    full = self._resolve_local_portable_path(rel)
+                    if not full.is_file() or full.is_symlink():
+                        continue
+                    raw = full.read_bytes()
+                    if not self._contains_secret(raw):
+                        zf.writestr(rel, _normalize_portable_bytes_for_sync(rel, raw))
+                        written += 1
+            if written == 0:
+                return None
+            val = buf.getvalue()
+            if len(val) > self.MAX_SKILL_PACKAGE_BYTES:
+                return None
+            return base64.b64encode(val).decode("ascii")
+        except Exception:
+            return None
+
+    def _write_conflict_copy(self, dest_file: Path, remote_bytes: bytes, peer_fp: str, timestamp: str) -> Path:
+        """Syncthing 風格：主檔保持不壞，把對端衝突版本存成 .sync-conflict-... 副本（同對端同內容不重複寫檔）。"""
+        remote_sha = hashlib.sha256(remote_bytes).hexdigest()
+        prefix = f"{dest_file.stem}.sync-conflict-"
+        suffix = f"-{peer_fp}{dest_file.suffix}"
+        if dest_file.parent.is_dir():
+            for existing in sorted(dest_file.parent.iterdir()):
+                if (
+                    not existing.is_file()
+                    or existing.is_symlink()
+                    or not existing.name.startswith(prefix)
+                    or not existing.name.endswith(suffix)
+                ):
+                    continue
+                try:
+                    if hashlib.sha256(existing.read_bytes()).hexdigest() == remote_sha:
+                        return existing
+                except OSError:
+                    continue
+        ts_clean = timestamp.replace("T", "-").rstrip("Z")
+        conflict_name = f"{dest_file.stem}.sync-conflict-{ts_clean}-{peer_fp}{dest_file.suffix}"
+        conflict_path = dest_file.parent / conflict_name
+        _atomic_write_bytes(conflict_path, remote_bytes)
+        return conflict_path
+
+    def _reconcile_client_portable(
+        self,
+        b64_pkg: Optional[str],
+        local_manifest: Mapping[str, Mapping[str, Any]],
+        peer_manifest: Optional[Mapping[str, Mapping[str, Any]]],
+        peer_fp: str,
+    ) -> tuple[int, list[str], int, list[str], list[str], int, dict[str, dict[str, int]]]:
+        """Client 端結合 Vector Clock + Git 三方分析合併 + Syncthing .sync-conflict 處理差異檔。"""
+        peer_blobs: dict[str, bytes] = {}
+        if b64_pkg:
+            try:
+                raw_zip = base64.b64decode(b64_pkg)
+                with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+                    for member in zf.infolist():
+                        if member.is_dir():
+                            continue
+                        rel_posix = Path(member.filename).as_posix()
+                        if Path(member.filename).is_absolute() or ".." in Path(member.filename).parts:
+                            continue
+                        if _is_portable_rel_path(rel_posix, include_skills=True):
+                            peer_blobs[rel_posix] = zf.read(member)
+            except Exception:
+                peer_blobs = {}
+
+        timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        backup_dir = self.memory_root / "backups" / f"p2p_sync_{timestamp}"
+        local_fp = self.pairing_mgr.local_fingerprint.upper()
+
+        incoming_count = 0
+        incoming_skill_names: set[str] = set()
+        merged_auto_count = 0
+        conflicts: list[str] = []
+        conflict_copies: list[str] = []
+        push_back_paths: list[str] = []
+        updated_vcs: dict[str, dict[str, int]] = {}
+
+        for rel, remote_bytes in sorted(peer_blobs.items()):
+            if self._contains_secret(remote_bytes):
+                continue
+            dest_file = self._resolve_local_portable_path(rel)
+            root_guard = self.skills_root.resolve() if rel.startswith("skills/") else self.agents_root.resolve()
+            if not str(dest_file).startswith(str(root_guard)):
+                continue
+
+            l_vc = dict(local_manifest.get(rel, {}).get("vc", {}))
+            p_vc = dict((peer_manifest or {}).get(rel, {}).get("vc", {}))
+            remote_norm = _normalize_portable_bytes_for_sync(rel, remote_bytes)
+
+            if not dest_file.is_file():
+                final_bytes = _restore_local_paths_block(rel, remote_norm, None)
+                _atomic_write_bytes(dest_file, final_bytes)
+                self._write_merge_base(rel, remote_norm)
+                self._update_vector_clock_record(rel, remote_norm, p_vc or {peer_fp: 1})
+                incoming_count += 1
+                if rel.startswith("skills/") and len(rel.split("/")) >= 2:
+                    incoming_skill_names.add(rel.split("/")[1])
+                continue
+
+            local_bytes = dest_file.read_bytes()
+            local_norm = _normalize_portable_bytes_for_sync(rel, local_bytes)
+            if local_norm == remote_norm:
+                merged_vc = _merge_vector_clocks(l_vc, p_vc, local_fp) if l_vc != p_vc else (l_vc or p_vc)
+                self._write_merge_base(rel, local_norm)
+                if merged_vc:
+                    self._update_vector_clock_record(rel, local_norm, merged_vc)
+                continue
+
+            # 1. 先比對 Vector Clock（僅單方更新直接 Fast-Forward，無需三方合併也不怕時鐘誤差）
+            vc_order = _compare_vector_clocks(l_vc, p_vc)
+            if vc_order == "remote_newer":
+                final_bytes = _restore_local_paths_block(rel, remote_norm, local_bytes)
+                b_dst = backup_dir / rel
+                b_dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(str(dest_file), str(b_dst))
+                _atomic_write_bytes(dest_file, final_bytes)
+                self._write_merge_base(rel, remote_norm)
+                self._update_vector_clock_record(rel, remote_norm, p_vc)
+                incoming_count += 1
+                if rel.startswith("skills/") and len(rel.split("/")) >= 2:
+                    incoming_skill_names.add(rel.split("/")[1])
+                continue
+            if vc_order == "local_newer":
+                self._write_merge_base(rel, local_norm)
+                push_back_paths.append(rel)
+                updated_vcs[rel] = l_vc
+                continue
+
+            # 2. 雙邊併發分歧（concurrent）：嘗試 Git 式三方自動合併，失敗改以 Syncthing 衝突副本保底
+            is_text = Path(rel).suffix.casefold() in _TEXT_MERGE_SUFFIXES
+            if is_text:
+                try:
+                    local_text = local_norm.decode("utf-8")
+                    remote_text = remote_norm.decode("utf-8")
+                except UnicodeDecodeError:
+                    is_text = False
+
+            if is_text:
+                base_text = self._read_merge_base(rel)
+                if base_text is not None:
+                    base_text = _normalize_portable_bytes_for_sync(rel, base_text.encode("utf-8")).decode("utf-8")
+                res = three_way_merge_text(base_text, local_text, remote_text)
+                if not res.has_conflict:
+                    merged_norm_bytes = res.merged_text.encode("utf-8")
+                    merged_vc = _merge_vector_clocks(l_vc, p_vc, local_fp)
+                    if res.strategy == "ff_local":
+                        self._write_merge_base(rel, local_norm)
+                        self._update_vector_clock_record(rel, local_norm, merged_vc)
+                        push_back_paths.append(rel)
+                        updated_vcs[rel] = merged_vc
+                    elif res.strategy == "ff_remote":
+                        final_bytes = _restore_local_paths_block(rel, remote_norm, local_bytes)
+                        b_dst = backup_dir / rel
+                        b_dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(str(dest_file), str(b_dst))
+                        _atomic_write_bytes(dest_file, final_bytes)
+                        self._write_merge_base(rel, remote_norm)
+                        self._update_vector_clock_record(rel, remote_norm, merged_vc)
+                        incoming_count += 1
+                        if rel.startswith("skills/") and len(rel.split("/")) >= 2:
+                            incoming_skill_names.add(rel.split("/")[1])
+                        updated_vcs[rel] = merged_vc
+                    else:  # auto_merged
+                        final_bytes = _restore_local_paths_block(rel, merged_norm_bytes, local_bytes)
+                        b_dst = backup_dir / rel
+                        b_dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(str(dest_file), str(b_dst))
+                        _atomic_write_bytes(dest_file, final_bytes)
+                        self._write_merge_base(rel, merged_norm_bytes)
+                        self._update_vector_clock_record(rel, merged_norm_bytes, merged_vc)
+                        incoming_count += 1
+                        merged_auto_count += 1
+                        if rel.startswith("skills/") and len(rel.split("/")) >= 2:
+                            incoming_skill_names.add(rel.split("/")[1])
+                        push_back_paths.append(rel)
+                        updated_vcs[rel] = merged_vc
+                    continue
+
+            # 3. 真衝突（無法自動合併或二進位檔）：主檔保持本機完整可用，另存 Syncthing 衝突副本
+            c_path = self._write_conflict_copy(dest_file, remote_bytes, peer_fp, timestamp)
+            conflicts.append(rel)
+            conflict_copies.append(str(c_path))
+
+        # 4. 本機有但 Peer 完全沒有的檔案 -> 推送給 Peer
+        if peer_manifest is not None:
+            for rel in sorted(local_manifest.keys()):
+                if rel not in peer_manifest:
+                    push_back_paths.append(rel)
+                    lp = self._resolve_local_portable_path(rel)
+                    l_vc = dict(local_manifest.get(rel, {}).get("vc", {}))
+                    updated_vcs[rel] = l_vc
+                    if lp.is_file():
+                        try:
+                            self._write_merge_base(rel, lp.read_bytes())
+                        except OSError:
+                            pass
+
+        return (
+            incoming_count,
+            sorted(set(push_back_paths)),
+            merged_auto_count,
+            conflicts,
+            conflict_copies,
+            len(incoming_skill_names),
+            updated_vcs,
+        )
+
+    def _unpack_portable_files_server(
+        self,
+        b64_pkg: Optional[str],
+        updated_vcs: Optional[Mapping[str, Mapping[str, int]]] = None,
+    ) -> int:
+        if not b64_pkg:
+            return 0
+        timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        backup_dir = self.memory_root / "backups" / f"p2p_sync_{timestamp}"
+        count = 0
+        try:
+            raw_zip = base64.b64decode(b64_pkg)
+            with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+                for member in zf.infolist():
+                    if member.is_dir():
+                        continue
+                    rel_posix = Path(member.filename).as_posix()
+                    if Path(member.filename).is_absolute() or ".." in Path(member.filename).parts:
+                        continue
+                    if not _is_portable_rel_path(rel_posix, include_skills=True):
+                        continue
+                    dest_file = self._resolve_local_portable_path(rel_posix)
+                    root_guard = self.skills_root.resolve() if rel_posix.startswith("skills/") else self.agents_root.resolve()
+                    if not str(dest_file).startswith(str(root_guard)):
+                        continue
+                    data = zf.read(member)
+                    if self._contains_secret(data):
+                        continue
+                    remote_norm = _normalize_portable_bytes_for_sync(rel_posix, data)
+                    local_original: Optional[bytes] = None
+                    if dest_file.is_file() and not dest_file.is_symlink():
+                        local_original = dest_file.read_bytes()
+                        local_norm = _normalize_portable_bytes_for_sync(rel_posix, local_original)
+                        if local_norm == remote_norm:
+                            self._write_merge_base(rel_posix, local_norm)
+                            if updated_vcs and rel_posix in updated_vcs:
+                                self._update_vector_clock_record(rel_posix, local_norm, updated_vcs[rel_posix])
+                            continue
+                        b_dst = backup_dir / rel_posix
+                        b_dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(str(dest_file), str(b_dst))
+                    final_bytes = _restore_local_paths_block(rel_posix, remote_norm, local_original)
+                    _atomic_write_bytes(dest_file, final_bytes)
+                    self._write_merge_base(rel_posix, remote_norm)
+                    if updated_vcs and rel_posix in updated_vcs:
+                        self._update_vector_clock_record(rel_posix, remote_norm, updated_vcs[rel_posix])
+                    count += 1
+        except Exception:
+            return count
+        return count
+
+    def _package_skill(self, skill_name: str):
+        if not skill_name or skill_name in self.EXCLUDED_SKILLS:
+            return None
+        skill_dir = self.skills_root / skill_name
+        if not skill_dir.exists():
+            return None
+        buf = io.BytesIO()
+        try:
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                for root, dirs, files in os.walk(skill_dir):
+                    dirs[:] = [d for d in dirs if d not in ("node_modules", ".git", "__pycache__") and not d.startswith(".")]
+                    for f in files:
+                        if f in self.IGNORE_FILE_PATTERNS or f.startswith("._") or f.endswith(".pyc") or ".sync-conflict-" in f:
+                            continue
+                        full_path = Path(root) / f
+                        rel_path = full_path.relative_to(skill_dir).as_posix()
+                        zf.write(full_path, arcname=rel_path)
+            val = buf.getvalue()
+            if len(val) > self.MAX_SKILL_PACKAGE_BYTES:
+                return None
+            return base64.b64encode(val).decode("ascii")
+        except Exception:
+            return None
+
+    def _unpack_skill(self, skill_name: str, b64_pkg: str) -> bool:
+        if not skill_name or skill_name in self.EXCLUDED_SKILLS or "/" in skill_name or "\\" in skill_name or ".." in skill_name:
+            return False
+        target_dir = self.skills_root / skill_name
+        try:
+            raw_zip = base64.b64decode(b64_pkg)
+            target_dir.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+                for member in zf.infolist():
+                    member_path = Path(member.filename)
+                    if member_path.is_absolute() or ".." in member_path.parts:
+                        continue
+                    dest_file = (target_dir / member_path).resolve()
+                    if not str(dest_file).startswith(str(target_dir.resolve())):
+                        continue
+                    if member.is_dir():
+                        dest_file.mkdir(parents=True, exist_ok=True)
+                    else:
+                        dest_file.parent.mkdir(parents=True, exist_ok=True)
+                        with zf.open(member) as src:
+                            _atomic_write_bytes(dest_file, src.read())
+            return True
+        except Exception as e:
+            print(f"[DEBUG] _unpack_skill crashed: {e}")
+            return False
+
+    def _read_journal_event_ids(self, journal_name: str) -> set[str]:
+        p = self.journal_mgr.journals_dir / journal_name
+        if not p.is_file():
+            return set()
+        ids: set[str] = set()
+        try:
+            for raw in p.read_text(encoding="utf-8").splitlines():
+                s = raw.strip()
+                if not s:
+                    continue
+                try:
+                    eid = json.loads(s).get("event_id")
+                    if eid:
+                        ids.add(str(eid))
+                except Exception:
+                    pass
+        except OSError:
+            pass
+        return ids
+
+    def _get_all_journal_event_ids(self) -> dict[str, list[str]]:
+        return {p.name: sorted(self._read_journal_event_ids(p.name)) for p in self.journal_mgr.list_all_journals()}
+
+    def _read_journal_lines_for_peer(
+        self,
+        journal_name: str,
+        from_line: int,
+        peer_event_ids: Optional[set[str]] = None,
+    ) -> list[str]:
+        p = self.journal_mgr.journals_dir / journal_name
+        if not p.exists():
+            return []
+        try:
+            lines = p.read_text(encoding="utf-8").splitlines(keepends=True)
+        except Exception:
+            return []
+
+        if peer_event_ids is not None:
+            out: list[str] = []
+            for raw in lines:
+                s = raw.strip()
+                if not s:
+                    continue
+                try:
+                    eid = str(json.loads(s).get("event_id") or "")
+                except Exception:
+                    eid = ""
+                if not eid or eid not in peer_event_ids:
+                    out.append(self._redact_journal_line(s) + "\n")
+            return out
+
+        return [self._redact_journal_line(line.rstrip("\r\n")) + "\n" for line in lines[from_line:] if line.strip()]
+
+    def _append_journal_lines(self, journal_name: str, lines: list[str]) -> int:
+        if not lines:
+            return 0
+        p = self.journal_mgr.journals_dir / journal_name
+        existing_ids = self._read_journal_event_ids(journal_name)
+        added = 0
+        try:
+            with open(p, "a", encoding="utf-8", newline="\n") as f:
+                for raw in lines:
+                    s = raw.strip()
+                    if not s:
+                        continue
+                    try:
+                        eid = str(json.loads(s).get("event_id") or "")
+                    except Exception:
+                        eid = ""
+                    if eid and eid in existing_ids:
+                        continue
+                    if eid:
+                        existing_ids.add(eid)
+                    f.write(s + "\n")
+                    added += 1
+            return added
+        except Exception:
+            return added
+
+    def _get_local_journal_checkpoints(self) -> dict[str, int]:
+        result = {}
+        for p in self.journal_mgr.list_all_journals():
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    count = sum(1 for _ in f)
+                result[p.name] = count
+            except Exception:
+                result[p.name] = 0
+        return result
+
+    def _auto_trust_sender_if_same_key(self, raw_bytes: bytes, peer_ip: str) -> None:
+        """若為 Multi-Key 模式，只要對端持有相同 cluster_token（能通過解密驗簽即證明），自動核准加入。"""
+        if not self.auto_approve_same_key:
+            return
+        try:
+            envelope = json.loads(raw_bytes.decode("utf-8"))
+            sender_fp = str(envelope.get("from", "")).upper()
+            if not sender_fp or self.pairing_mgr.is_trusted(sender_fp):
+                return
+            # 只有當該封包實際能用本群組 cluster_token 驗證 HMAC 通過時才自動核准
+            session_key = self.transport.derive_session_key(sender_fp)
+            cipher_bytes = bytes.fromhex(str(envelope.get("cipher", "")))
+            auth_tag = str(envelope.get("tag", ""))
+            keystream = hashlib.sha256(session_key + auth_tag.encode()).digest()
+            plain_bytes = bytes(b ^ keystream[i % len(keystream)] for i, b in enumerate(cipher_bytes))
+            import hmac as _hmac
+            expected_tag = _hmac.new(session_key, plain_bytes, hashlib.sha256).hexdigest()
+            if _hmac.compare_digest(expected_tag, auth_tag):
+                label = f"Key_{self.key_id}_{sender_fp}" if self.key_id else f"Peer_{sender_fp}"
+                self.pairing_mgr.approve_device(sender_fp, label, ip=peer_ip)
+        except Exception:
+            pass
+
+    def _handle_sync_client(self, conn: socket.socket, addr: tuple[str, int]):
+        print(f"[DEBUG] Accepted connection from {addr}")
+        try:
+            self.ensure_observations_exported()
+            raw = recv_framed_msg(conn, timeout=10.0)
+            print(f"[DEBUG] received raw: {bool(raw)}")
+            if not raw:
+                return
+
+            self._auto_trust_sender_if_same_key(raw, addr[0])
+            sender_fp, query = self.transport.decrypt_payload(raw)
+            if query.get("type") != "watermark_query":
+                return
+            if self.key_id and query.get("key_id") != self.key_id:
+                return
+
+            peer_checkpoints = query.get("checkpoints", {})
+            peer_event_ids_map = query.get("journal_event_ids") or {}
+            peer_skills = query.get("skills_manifest", {})
+            peer_portable = query.get("portable_manifest")
+
+            deltas_for_peer = []
+            for j_file in self.journal_mgr.list_all_journals():
+                peer_line = peer_checkpoints.get(j_file.name, 0)
+                peer_ids = set(peer_event_ids_map[j_file.name]) if j_file.name in peer_event_ids_map else None
+                new_lines = self._read_journal_lines_for_peer(j_file.name, peer_line, peer_ids)
+                if new_lines:
+                    deltas_for_peer.append({"journal": j_file.name, "lines": new_lines})
+            self.last_sync_stats["outgoing_events"] += sum(len(d["lines"]) for d in deltas_for_peer)
+
+            my_skills = self._get_local_skills_manifest()
+            server_skills_packages = {}
+            skills_needed_from_peer = []
+            for s_name, s_hash in my_skills.items():
+                if peer_skills.get(s_name) != s_hash and peer_portable is None:
+                    pkg = self._package_skill(s_name)
+                    if pkg:
+                        server_skills_packages[s_name] = pkg
+            for s_name in peer_skills:
+                if s_name not in my_skills and s_name not in self.EXCLUDED_SKILLS and peer_portable is None:
+                    skills_needed_from_peer.append(s_name)
+
+            my_portable = self._get_local_portable_manifest(include_skills=True)
+            self._seed_identical_bases(my_portable, peer_portable)
+            to_send_portable = self._select_server_portable_paths(my_portable, peer_portable)
+            server_portable_pkg = self._package_portable_files(to_send_portable)
+
+            my_status = self._get_local_journal_checkpoints()
+            my_event_ids = self._get_all_journal_event_ids()
+            resp_payload: Dict[str, Any] = {
+                "type": "sync_response",
+                "key_id": self.key_id,
+                "deltas": deltas_for_peer,
+                "my_checkpoints": my_status,
+                "my_journal_event_ids": my_event_ids,
+                "skills_packages": server_skills_packages,
+                "skills_requested": skills_needed_from_peer,
+                "portable_manifest": my_portable,
+                "portable_packages": server_portable_pkg,
+            }
+            send_framed_msg(conn, self.transport.encrypt_payload(sender_fp, resp_payload))
+            self.last_sync_stats["outgoing_skills"] += len(server_skills_packages)
+
+            raw_push = recv_framed_msg(conn, timeout=20.0)
+            if raw_push:
+                _, push_payload = self.transport.decrypt_payload(raw_push)
+                if push_payload.get("type") == "delta_push":
+                    incoming_deltas = push_payload.get("deltas", [])
+                    total_incoming = 0
+                    for d in incoming_deltas:
+                        total_incoming += self._append_journal_lines(d.get("journal"), d.get("lines", []))
+
+                    if total_incoming > 0:
+                        self.replay_engine.replay_all_journals()
+                    self.last_sync_stats["incoming_events"] += total_incoming
+
+                    incoming_skills = push_payload.get("skills_packages", {})
+                    skills_unpacked = 0
+                    for s_name, s_b64 in incoming_skills.items():
+                        if self._unpack_skill(s_name, s_b64):
+                            skills_unpacked += 1
+                    self.last_sync_stats["incoming_skills"] += skills_unpacked
+
+                    portable_unpacked = self._unpack_portable_files_server(
+                        push_payload.get("portable_packages"),
+                        push_payload.get("updated_vcs"),
+                    )
+                    self.last_sync_stats["incoming_portable"] += portable_unpacked
+                    if push_payload.get("merged_auto"):
+                        self.last_sync_stats["merged_auto"] += int(push_payload["merged_auto"])
+                    if push_payload.get("conflicts"):
+                        self.last_sync_stats["conflicts"] = list(push_payload["conflicts"])
+
+            send_framed_msg(conn, self.transport.encrypt_payload(sender_fp, {"type": "ack"}))
+
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _run_sync_server(self):
+        self._server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            self._server_sock.bind(("0.0.0.0", self.sync_port))
+            self._server_sock.listen(5)
+            self._server_sock.settimeout(1.0)
+        except Exception as e:
+            print(f"❌ [MeshDaemon] TCP 同步伺服器綁定失敗 ({self.sync_port}): {e}")
+            return
+
+        while self.is_running:
+            try:
+                conn, addr = self._server_sock.accept()
+                t = threading.Thread(target=self._handle_sync_client, args=(conn, addr), daemon=True)
+                t.start()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+    def sync_with_peer(self, peer_ip: str, peer_port: int, peer_fp: str) -> bool:
+        """主動與指定 Peer 發起雙向增量與 Syncthing 風格防衝突合併"""
+        if not self.pairing_mgr.is_trusted(peer_fp):
+            return False
+
+        self.ensure_observations_exported()
+        self.last_sync_stats = self._empty_stats()
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(15.0)
+        try:
+            sock.connect((peer_ip, peer_port))
+
+            my_status = self._get_local_journal_checkpoints()
+            my_event_ids = self._get_all_journal_event_ids()
+            my_skills = self._get_local_skills_manifest()
+            my_portable = self._get_local_portable_manifest(include_skills=True)
+            query_payload = {
+                "type": "watermark_query",
+                "key_id": self.key_id,
+                "checkpoints": my_status,
+                "journal_event_ids": my_event_ids,
+                "skills_manifest": my_skills,
+                "portable_manifest": my_portable,
+            }
+            send_framed_msg(sock, self.transport.encrypt_payload(peer_fp, query_payload))
+
+            raw_resp = recv_framed_msg(sock, timeout=20.0)
+            if not raw_resp:
+                return False
+
+            _, resp = self.transport.decrypt_payload(raw_resp)
+            if self.key_id and resp.get("key_id") != self.key_id:
+                return False
+
+            peer_deltas = resp.get("deltas", [])
+            peer_checkpoints = resp.get("my_checkpoints", {})
+            peer_event_ids_map = resp.get("my_journal_event_ids") or {}
+            incoming_skills = resp.get("skills_packages", {})
+            skills_requested = resp.get("skills_requested", [])
+            peer_portable = resp.get("portable_manifest")
+            incoming_portable_pkg = resp.get("portable_packages")
+
+            total_incoming = 0
+            for d in peer_deltas:
+                total_incoming += self._append_journal_lines(d.get("journal"), d.get("lines", []))
+
+            if total_incoming > 0:
+                self.replay_engine.replay_all_journals()
+            self.last_sync_stats["incoming_events"] += total_incoming
+
+            skills_unpacked = 0
+            for s_name, s_b64 in incoming_skills.items():
+                if self._unpack_skill(s_name, s_b64):
+                    skills_unpacked += 1
+            self.last_sync_stats["incoming_skills"] += skills_unpacked
+
+            self._seed_identical_bases(my_portable, peer_portable)
+            (
+                inc_p,
+                push_back_paths,
+                merged_auto,
+                conflicts,
+                conflict_copies,
+                inc_skill_cnt,
+                updated_vcs,
+            ) = self._reconcile_client_portable(
+                incoming_portable_pkg, my_portable, peer_portable, peer_fp,
+            )
+            self.last_sync_stats["incoming_portable"] += inc_p
+            self.last_sync_stats["incoming_skills"] += inc_skill_cnt
+            self.last_sync_stats["merged_auto"] += merged_auto
+            self.last_sync_stats["conflicts"] = conflicts
+            self.last_sync_stats["conflict_copies"] = conflict_copies
+
+            deltas_for_peer = []
+            for j_file in self.journal_mgr.list_all_journals():
+                peer_line = peer_checkpoints.get(j_file.name, 0)
+                peer_ids = set(peer_event_ids_map[j_file.name]) if j_file.name in peer_event_ids_map else None
+                new_lines = self._read_journal_lines_for_peer(j_file.name, peer_line, peer_ids)
+                if new_lines:
+                    deltas_for_peer.append({"journal": j_file.name, "lines": new_lines})
+            self.last_sync_stats["outgoing_events"] += sum(len(d["lines"]) for d in deltas_for_peer)
+
+            client_skills_packages = {}
+            for s_name in skills_requested:
+                pkg = self._package_skill(s_name)
+                if pkg:
+                    client_skills_packages[s_name] = pkg
+            self.last_sync_stats["outgoing_skills"] += len(client_skills_packages)
+
+            client_portable_pkg = self._package_portable_files(push_back_paths)
+            if push_back_paths:
+                self.last_sync_stats["outgoing_portable"] += len(push_back_paths)
+                out_skill_names = {r.split("/")[1] for r in push_back_paths if r.startswith("skills/") and len(r.split("/")) >= 2}
+                self.last_sync_stats["outgoing_skills"] += len(out_skill_names)
+
+            push_payload = {
+                "type": "delta_push",
+                "deltas": deltas_for_peer,
+                "skills_packages": client_skills_packages,
+                "portable_packages": client_portable_pkg,
+                "updated_vcs": updated_vcs,
+                "merged_auto": merged_auto,
+                "conflicts": conflicts,
+            }
+            send_framed_msg(sock, self.transport.encrypt_payload(peer_fp, push_payload))
+
+            recv_framed_msg(sock, timeout=10.0)
+            self._last_sync_times[peer_fp] = time.time()
+            return True
+
+        except Exception as e:
+            print(f"[DEBUG] sync_with_peer crashed: {e}")
+            return False
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def serve_once(
+        self,
+        timeout: float = 120.0,
+        *,
+        active_probe_candidates: Optional[list[tuple[str, str, int]]] = None,
+        direct_probe_ips: Optional[list[str]] = None,
+        multi_peer_grace: float = 0.0,
+    ) -> tuple[bool, Optional[str]]:
+        """開立接收窗口（支援多台同 Key 設備與指紋防死鎖協商）。"""
+        self.last_sync_stats = self._empty_stats()
+        self.is_running = True
+        self._serve_once_mode = True
+        self._server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._server_sock.bind(("0.0.0.0", self.sync_port))
+        self._server_sock.listen(5)
+        self._server_sock.settimeout(0.5)
+
+        t_disc = threading.Thread(target=self._run_discovery_listener, daemon=True)
+        t_disc.start()
+        self.broadcast_hello()
+
+        local_fp = self.pairing_mgr.local_fingerprint.upper()
+        candidates = list(active_probe_candidates or [])
+        probe_ips = list(direct_probe_ips or [])
+        deadline = time.time() + timeout
+        last_probe = 0.0
+        handled_peers: set[str] = set()
+        handled = False
+        role: Optional[str] = None
+        grace_deadline: Optional[float] = None
+
+        try:
+            while self.is_running and time.time() < deadline:
+                if grace_deadline is not None and time.time() >= grace_deadline:
+                    break
+                try:
+                    conn, addr = self._server_sock.accept()
+                    self._handle_sync_client(conn, addr)
+                    handled = True
+                    role = "server"
+                    if multi_peer_grace <= 0:
+                        break
+                    grace_deadline = min(deadline, time.time() + multi_peer_grace)
+                    continue
+                except socket.timeout:
+                    pass
+
+                now = time.time()
+                if (candidates or probe_ips) and (now - last_probe) >= 1.5:
+                    last_probe = now
+                    discovered = self.discover_peers(
+                        timeout=0.6,
+                        direct_ips=probe_ips + [ip for _, ip, _ in candidates],
+                    )
+                    merged_targets: list[tuple[str, str, int]] = []
+                    for fp, info in discovered.items():
+                        if self.pairing_mgr.is_trusted(fp):
+                            merged_targets.append((fp.upper(), info["ip"], int(info["sync_port"])))
+                    for fp, ip, port in candidates:
+                        if all(item[0] != fp.upper() for item in merged_targets):
+                            merged_targets.append((fp.upper(), ip, port))
+
+                    for fp, ip, port in merged_targets:
+                        if fp in handled_peers:
+                            continue
+                        if local_fp > fp:
+                            if self.sync_with_peer(ip, port, fp):
+                                self.pairing_mgr.update_device_ip(fp, ip)
+                                handled_peers.add(fp)
+                                handled = True
+                                role = "client"
+                                if multi_peer_grace <= 0:
+                                    break
+                                grace_deadline = min(deadline, time.time() + multi_peer_grace)
+                    if handled and multi_peer_grace <= 0:
+                        break
+        finally:
+            self.stop()
+        return handled, role
+
+    def handle_discovered_peer(self, peer_ip: str, peer_port: int, peer_fp: str):
+        if not self.pairing_mgr.is_trusted(peer_fp):
+            if self.auto_approve_same_key:
+                label = f"Key_{self.key_id}_{peer_fp}" if self.key_id else f"Peer_{peer_fp}"
+                self.pairing_mgr.approve_device(peer_fp, label, ip=peer_ip)
+            else:
+                sas_code = DevicePairingManager.calculate_sas(self.pairing_mgr.local_fingerprint, peer_fp)
+                approved = prompt_desktop_approval(
+                    device_name=f"Peer_{peer_fp}",
+                    fingerprint=peer_fp,
+                    sas_code=sas_code,
+                )
+                if approved:
+                    self.pairing_mgr.approve_device(peer_fp, f"Peer_{peer_fp}", ip=peer_ip)
+                else:
+                    return
+        else:
+            self.pairing_mgr.update_device_ip(peer_fp, peer_ip)
+
+        now = time.time()
+        last_sync = self._last_sync_times.get(peer_fp, 0)
+        if now - last_sync > 15:
+            self.sync_with_peer(peer_ip, peer_port, peer_fp)
+
+    def broadcast_hello(self):
+        packet = create_discovery_packet(
+            device_id=self.pairing_mgr.local_fingerprint,
+            token=self.cluster_token,
+            sync_port=self.sync_port,
+            pkt_type="hello",
+            key_id=self.key_id,
+        )
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        try:
+            sock.sendto(packet, ("<broadcast>", self.discovery_port))
+        except Exception:
+            pass
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def discover_peers(self, timeout: float = 1.5, direct_ips: Optional[list[str]] = None) -> dict[str, dict[str, Any]]:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.settimeout(0.3)
+
+        found: dict[str, dict[str, Any]] = {}
+        probe_pkt = create_discovery_packet(
+            device_id=self.pairing_mgr.local_fingerprint,
+            token=self.cluster_token,
+            sync_port=self.sync_port,
+            pkt_type="probe",
+            key_id=self.key_id,
+        )
+
+        try:
+            sock.sendto(probe_pkt, ("<broadcast>", self.discovery_port))
+        except Exception:
+            pass
+
+        targets = set(direct_ips or [])
+        for fp, info in self.pairing_mgr.load_trusted_devices().items():
+            known_ip = info.get("ip")
+            if known_ip and known_ip not in ("127.0.0.1", "0.0.0.0", "localhost"):
+                targets.add(known_ip)
+
+        for tip in targets:
+            try:
+                sock.sendto(probe_pkt, (tip, self.discovery_port))
+            except Exception:
+                pass
+
+        start_time = time.time()
+        while time.time() - start_time < timeout:
+            remaining = max(0.05, timeout - (time.time() - start_time))
+            try:
+                r, _, _ = select.select([sock], [], [], remaining)
+                if not r:
+                    break
+                data, addr = sock.recvfrom(4096)
+                valid, pkt, _ = verify_discovery_packet(
+                    data, self.cluster_token, expected_key_id=self.key_id,
+                )
+                if valid and pkt:
+                    peer_fp = str(pkt.get("device_id", "")).upper()
+                    peer_port = pkt.get("sync_port", DEFAULT_SYNC_PORT)
+                    if peer_fp and peer_fp != self.pairing_mgr.local_fingerprint.upper():
+                        found[peer_fp] = {"ip": addr[0], "sync_port": peer_port}
+                        if self.auto_approve_same_key and not self.pairing_mgr.is_trusted(peer_fp):
+                            label = f"Key_{self.key_id}_{peer_fp}" if self.key_id else f"Peer_{peer_fp}"
+                            self.pairing_mgr.approve_device(peer_fp, label, ip=addr[0])
+                        elif self.pairing_mgr.is_trusted(peer_fp):
+                            self.pairing_mgr.update_device_ip(peer_fp, addr[0])
+            except (socket.timeout, OSError):
+                break
+
+        try:
+            sock.close()
+        except OSError:
+            pass
+        return found
+
+    def _run_discovery_listener(self):
+        self._udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            self._udp_sock.bind(("0.0.0.0", self.discovery_port))
+            self._udp_sock.settimeout(1.0)
+        except Exception as e:
+            print(f"❌ [MeshDaemon] UDP 探針監聽綁定失敗 ({self.discovery_port}): {e}")
+            return
+
+        while self.is_running:
+            try:
+                data, addr = self._udp_sock.recvfrom(4096)
+                valid, pkt, _ = verify_discovery_packet(
+                    data, self.cluster_token, seen_nonces=self.seen_nonces, expected_key_id=self.key_id,
+                )
+                if valid and pkt:
+                    peer_fp = str(pkt.get("device_id", "")).upper()
+                    peer_port = pkt.get("sync_port", DEFAULT_SYNC_PORT)
+                    pkt_type = pkt.get("type", "hello")
+                    peer_ip = addr[0]
+
+                    if peer_fp and peer_fp != self.pairing_mgr.local_fingerprint.upper():
+                        if self.auto_approve_same_key and not self.pairing_mgr.is_trusted(peer_fp):
+                            label = f"Key_{self.key_id}_{peer_fp}" if self.key_id else f"Peer_{peer_fp}"
+                            self.pairing_mgr.approve_device(peer_fp, label, ip=peer_ip)
+                        elif self.pairing_mgr.is_trusted(peer_fp):
+                            self.pairing_mgr.update_device_ip(peer_fp, peer_ip)
+
+                        if pkt_type in ("hello", "probe"):
+                            try:
+                                reply_pkt = create_discovery_packet(
+                                    device_id=self.pairing_mgr.local_fingerprint,
+                                    token=self.cluster_token,
+                                    sync_port=self.sync_port,
+                                    pkt_type="probe_reply",
+                                    key_id=self.key_id,
+                                )
+                                self._udp_sock.sendto(reply_pkt, addr)
+                            except Exception:
+                                pass
+
+                        if pkt_type != "probe_reply" and self.is_running and not self._serve_once_mode:
+                            threading.Thread(
+                                target=self.handle_discovered_peer,
+                                args=(peer_ip, peer_port, peer_fp),
+                                daemon=True,
+                            ).start()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+    def _run_heartbeat_loop(self):
+        while self.is_running:
+            self.broadcast_hello()
+            for _ in range(30):
+                if not self.is_running:
+                    break
+                time.sleep(1)
+
+    def start(self, background: bool = True):
+        if self.is_running:
+            return
+        self.is_running = True
+
+        t_server = threading.Thread(target=self._run_sync_server, daemon=True)
+        t_disc = threading.Thread(target=self._run_discovery_listener, daemon=True)
+        t_hb = threading.Thread(target=self._run_heartbeat_loop, daemon=True)
+
+        self._threads = [t_server, t_disc, t_hb]
+        for t in self._threads:
+            t.start()
+
+        self.broadcast_hello()
+        print(f"🌐 [MeshDaemon] 守護程序已就緒 (Fingerprint: {self.pairing_mgr.local_fingerprint}, Port: {self.sync_port})")
+
+        if not background:
+            try:
+                while self.is_running:
+                    time.sleep(1)
+            except KeyboardInterrupt:
+                self.stop()
+
+    def stop(self):
+        self.is_running = False
+        if self._server_sock:
+            try:
+                self._server_sock.close()
+            except OSError:
+                pass
+        if self._udp_sock:
+            try:
+                self._udp_sock.close()
+            except OSError:
+                pass
+        print("🛑 [MeshDaemon] 守護程序已安全停止。")
