@@ -960,44 +960,69 @@ class MeshDaemon:
         except Exception:
             return added
 
+    # BUG-04：讀取期間檔案持續變動時，最多重新計數的次數
+    _JOURNAL_COUNT_ATTEMPTS = 3
+
+    @staticmethod
+    def _journal_meta(p: Path) -> tuple[int, int, tuple[int, int]]:
+        """(size, mtime_ns, (st_dev, st_ino))：以 inode 辨識是否仍是同一個檔案。"""
+        st = p.stat()
+        return (st.st_size, st.st_mtime_ns, (st.st_dev, st.st_ino))
+
+    @staticmethod
+    def _count_journal_lines(p: Path) -> int:
+        count = 0
+        ends_nl = False
+        nonempty = False
+        with open(p, "rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                nonempty = True
+                count += chunk.count(b"\n")
+                ends_nl = chunk.endswith(b"\n")
+        if nonempty and not ends_nl:
+            count += 1
+        return count
+
     def _get_local_journal_checkpoints(self) -> dict[str, int]:
+        """回報本機各 journal 的行數，供對端決定要從哪一行開始傳送（mesh 協定 checkpoints）。
+
+        正確性原則（BUG-04）：對端只會傳送「我回報行數之後」的事件，
+        多報會讓對端少送而遺失資料；少報只會重送，接收端以 event_id 去重，因此安全。
+        - 檔案有任何變動（大小、mtime、inode 不同）就整份重新計數，不採可被原地改寫繞過的增量計數；
+          實測整份計數 5 萬行（約 24 MB）約 10 ms，且只在 journal 變動時發生。
+        - 讀取前後 metadata 不一致代表讀到的不是一致快照：重試；重試仍不穩定則保守回報 0。
+        - 已知限制：原地改寫後刻意還原大小與 mtime 時無法偵測（不重新讀取內容就無從得知）。
+        """
         result = {}
         for p in self.journal_mgr.list_all_journals():
             try:
-                st = p.stat()
-                size = st.st_size
-                mtime_ns = st.st_mtime_ns
-                # BUG-04：以 (st_dev, st_ino) 辨識是否仍是同一個檔案，避免被替換的新檔沿用舊行數
-                identity = (st.st_dev, st.st_ino)
                 key = str(p)
+                meta = self._journal_meta(p)
                 with self._cache_lock:
                     cached = self._journal_line_cache.get(key)
-                if cached is not None and cached[:3] == (size, mtime_ns, identity):
+                if cached is not None and cached[:3] == meta:
                     result[p.name] = cached[3]
                     continue
 
-                # 檔案有任何變動（大小、mtime 或 inode 不同）就整份重新計數。
-                # 不採「只數新增部分」的增量計數：同一檔案若被原地改寫（即使結尾不變），
-                # 增量計數會沿用錯誤的舊行數，而行數會經 mesh 協定交換、影響同步水位（BUG-04）。
-                # 實測整份計數 5 萬行（約 24 MB）約 10 ms，且只在 journal 變動時發生。
-                count = 0
-                ends_nl = False
-                with open(p, "rb") as f:
-                    while True:
-                        chunk = f.read(65536)
-                        if not chunk:
-                            break
-                        count += chunk.count(b"\n")
-                        ends_nl = chunk.endswith(b"\n")
-                if size > 0 and not ends_nl:
-                    count += 1
+                stable_count: Optional[int] = None
+                for _ in range(self._JOURNAL_COUNT_ATTEMPTS):
+                    count = self._count_journal_lines(p)
+                    after = self._journal_meta(p)
+                    if after == meta:
+                        stable_count = count
+                        break
+                    meta = after  # 讀取期間有變動：以最新狀態重試
 
-                # 讀取期間檔案若又變動，本次結果不寫入快取，下次重新計數
-                st_after = p.stat()
-                if (st_after.st_size, st_after.st_mtime_ns, (st_after.st_dev, st_after.st_ino)) == (size, mtime_ns, identity):
-                    with self._cache_lock:
-                        self._journal_line_cache[key] = (size, mtime_ns, identity, count)
-                result[p.name] = count
+                if stable_count is None:
+                    # 持續變動、取不到一致快照：保守回報 0（對端重送，接收端去重），且不寫入快取
+                    result[p.name] = 0
+                    continue
+                with self._cache_lock:
+                    self._journal_line_cache[key] = (*meta, stable_count)
+                result[p.name] = stable_count
             except Exception:
                 result[p.name] = 0
         return result

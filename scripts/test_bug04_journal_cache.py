@@ -113,5 +113,69 @@ class TestBug04JournalCache(unittest.TestCase):
             self.assertEqual(self._count(), 2)
         self.assertEqual(opened, [])
 
+    def _open_mutating(self, mutate, times: int):
+        """回傳會在讀到 EOF 時改寫 journal 的 open 替身；前 times 次開檔生效（模擬讀寫競態）。"""
+        real_open = open
+        state = {"left": times}
+        target = str(self.j_file)
+
+        class _Wrapper:
+            def __init__(self, fh, active):
+                self._fh, self._active = fh, active
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self._fh.close()
+
+            def read(self, *a):
+                data = self._fh.read(*a)
+                if not data and self._active:
+                    self._active = False
+                    mutate()
+                return data
+
+        def fake_open(file, *args, **kwargs):
+            fh = real_open(file, *args, **kwargs)
+            if str(file) == target and args and args[0] == "rb" and state["left"] > 0:
+                state["left"] -= 1
+                return _Wrapper(fh, True)
+            return fh
+
+        return fake_open
+
+    def _rewrite_shorter(self) -> None:
+        with open(self.j_file, "wb") as f:
+            f.write(b"only\n")
+        self._bump_mtime()
+
+    def test_rewrite_during_read_is_retried_not_overcounted(self) -> None:
+        """Codex 反例：讀到 EOF 後、第二次 stat 前檔案被改寫。須重試取得一致快照，不可回報舊的較大行數。"""
+        self.j_file.write_bytes(b"a\n" * 50)
+        with mock.patch("builtins.open", side_effect=self._open_mutating(self._rewrite_shorter, times=1)):
+            got = self._count()
+        self.assertEqual(got, 1)
+        self.assertEqual(self._count(), 1)
+
+    def test_journal_that_keeps_changing_reports_zero(self) -> None:
+        """每次讀取都遇到變動、取不到一致快照：保守回報 0（對端重送、接收端去重），且不寫入快取。"""
+        self.j_file.write_bytes(b"a\n" * 50)
+        counter = {"n": 0}
+
+        def grow():
+            counter["n"] += 1
+            with open(self.j_file, "ab") as f:
+                f.write(b"more\n")
+            self._bump_mtime()
+
+        attempts = MeshDaemon._JOURNAL_COUNT_ATTEMPTS
+        with mock.patch("builtins.open", side_effect=self._open_mutating(grow, times=attempts)):
+            got = self._count()
+        self.assertEqual(got, 0)
+        self.assertEqual(counter["n"], attempts)
+        self.assertEqual(self.daemon._journal_line_cache, {})
+        self.assertEqual(self._count(), 50 + attempts)
+
 if __name__ == "__main__":
     unittest.main()
