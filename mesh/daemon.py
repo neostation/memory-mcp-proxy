@@ -34,7 +34,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Dict, Iterable, Mapping, Optional
 
-from memory.journal import JournalManager
+from memory.journal import JournalManager, journal_append_lock
 from memory.replay import ReplayEngine
 from mesh.discovery import (
     DEFAULT_DISCOVERY_PORT,
@@ -938,6 +938,13 @@ class MeshDaemon:
         if not lines:
             return 0
         p = self.journal_mgr.journals_dir / journal_name
+        # 「讀已有 event_id → 去重 → 追加」須在同一把鎖內，否則並行同步會重複寫入；
+        # 鎖同時序列化 Windows 上非原子的 append（BUG-05）
+        with journal_append_lock(p):
+            return self._append_journal_lines_locked(p, journal_name, lines)
+
+    def _append_journal_lines_locked(self, p: Path, journal_name: str, lines: list[str]) -> int:
+        """_append_journal_lines 的本體；呼叫端須持有 p 的 journal_append_lock。"""
         existing_ids = self._read_journal_event_ids(journal_name)
         added = 0
         try:
