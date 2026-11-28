@@ -1641,6 +1641,8 @@ class MemoryProxyService:
                     error="blocked_secret_in_outbox",
                     permanent_fail=True,
                 )
+                # 本機政策擋下，不計入遠端失敗；仍須喚醒等待此事件的 retain（OPT-03）
+                self._notify_outbox_result(success=None)
                 continue
 
             try:
@@ -1715,14 +1717,18 @@ class MemoryProxyService:
             if self._remote_consecutive_failures > 0:
                 return
             self._outbox_cond.wait_for(
-                lambda: attempted() or self._stop_event.is_set(),
+                # 遠端在等待期間被判定離線（其他事件失敗）時也立即結束，不等滿上限
+                lambda: attempted() or self._remote_consecutive_failures > 0 or self._stop_event.is_set(),
                 timeout=wait_s,
             )
 
-    def _notify_outbox_result(self, *, success: bool) -> None:
-        """記錄遠端成功／失敗並喚醒等待中的 retain（OPT-03）。"""
+    def _notify_outbox_result(self, *, success: Optional[bool]) -> None:
+        """記錄遠端成功／失敗並喚醒等待中的 retain（OPT-03）。success=None 表示非遠端因素，只喚醒不計數。"""
         with self._outbox_cond:
-            self._remote_consecutive_failures = 0 if success else self._remote_consecutive_failures + 1
+            if success is True:
+                self._remote_consecutive_failures = 0
+            elif success is False:
+                self._remote_consecutive_failures += 1
             self._outbox_cond.notify_all()
 
     def _outbox_worker_loop(self) -> None:

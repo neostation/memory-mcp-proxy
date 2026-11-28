@@ -161,6 +161,57 @@ class TestRetainWait(_Service):
         self.assertEqual(sleeps, [], "retain 仍以 time.sleep 輪詢")
 
 
+class TestConcurrentWaiters(_Service):
+    def test_waiting_retain_released_when_another_event_detects_offline(self) -> None:
+        """Codex 反例：B 已在等待自己的嘗試（遠端卡住），A 的嘗試失敗後 B 須立即結束，不可等滿上限。"""
+        calls = {"n": 0}
+        lock = threading.Lock()
+        release = threading.Event()
+
+        def first_slow_fail_then_hang(*_a, **_k):
+            with lock:
+                calls["n"] += 1
+                n = calls["n"]
+            if n == 1:
+                time.sleep(0.2)
+                raise RuntimeError("connection refused")
+            release.wait(5)
+            raise RuntimeError("timed out")
+
+        svc = self._start(_client(first_slow_fail_then_hang), env={"MEMORY_MCP_PROXY_RETAIN_WAIT_S": "2.0"})
+        self.addCleanup(release.set)
+        results: dict[str, tuple[str, float]] = {}
+
+        def run(name: str) -> None:
+            results[name] = self._retain(svc, f"concurrent waiter opt03 {name}")
+
+        threads = [threading.Thread(target=run, args=(n,)) for n in ("A", "B")]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=10)
+        self.assertEqual(sorted(results), ["A", "B"])
+        for name, (text, elapsed) in results.items():
+            self.assertLess(elapsed, 1.0, f"{name} 等待 {elapsed:.2f} 秒")
+            self.assertIn("已排入背景重試佇列", text)
+
+    def test_secret_blocked_outbox_entry_wakes_waiter(self) -> None:
+        """outbox 中被機密檢查永久擋下的事件，也須喚醒等待者（不等到逾時）。"""
+        svc = self._start(_client(_online), env={"MEMORY_MCP_PROXY_RETAIN_WAIT_S": "2.0"})
+        woke: list[float] = []
+        real_notify = svc._notify_outbox_result
+
+        def spy(*, success):
+            woke.append(time.monotonic())
+            return real_notify(success=success)
+
+        with mock.patch.object(svc, "_notify_outbox_result", side_effect=spy), \
+             mock.patch.object(svc._privacy_guard, "contains_secret_pattern", side_effect=[False, True]):
+            text, elapsed = self._retain(svc, "secret path opt03 eta")
+        self.assertTrue(woke, "機密擋下路徑沒有通知等待者")
+        self.assertLess(elapsed, 1.0)
+
+
 class TestSharedReplayEngine(_Service):
     def test_replay_engine_reused_across_retains(self) -> None:
         svc = self._start(_client(_offline))
