@@ -285,16 +285,25 @@ class ReplayEngine:
                     pass
             os.close(fd)
 
-    def _advance_checkpoint(self, filename: str, entry: Mapping[str, Any]) -> None:
+    def _advance_checkpoint(
+        self,
+        filename: str,
+        entry: Mapping[str, Any],
+        regress_from: Optional[Mapping[str, Any]] = None,
+    ) -> None:
         """在鎖內以磁碟上最新的 checkpoints 為基礎，只更新指定 journal 的水位。
 
         - 其他 journal 的項目一律沿用磁碟上的最新值，不會被本行程的舊快照覆蓋。
         - 水位只前進：若磁碟上已有更大的 last_processed_line，保留較大者。
+        - regress_from（OPT-04）：已確認 journal 被替換或截短而從頭重讀時，允許水位回退，
+          但僅在磁碟上的項目仍等於本次重播開始時讀到的項目（比較後寫入）；
+          若期間已被其他行程更新，改依「只前進」規則，避免舊工作者把較新的水位蓋回去。
         """
         with self._checkpoints_lock():
             checkpoints = self.load_checkpoints()
             current = checkpoints.get(filename) or {}
-            if entry.get("last_processed_line", -1) < current.get("last_processed_line", -1):
+            can_regress = regress_from is not None and dict(current) == dict(regress_from)
+            if not can_regress and entry.get("last_processed_line", -1) < current.get("last_processed_line", -1):
                 return
             checkpoints[filename] = dict(entry)
             self.save_checkpoints(checkpoints)
@@ -309,8 +318,40 @@ class ReplayEngine:
         file_checkpoint = checkpoints.get(filename, {})
         start_line = file_checkpoint.get("last_processed_line", -1) + 1
         
-        # 讀取從 start_line 開始的增量
-        new_events = self.journal_manager.read_events(journal_path, start_line=start_line)
+        # OPT-04：優先從上次的 byte offset 增量讀取。
+        # - offset 可信：從該位置讀取。
+        # - 有 offset 但驗證失敗：檔案已不是原本那份的延續（替換、壓實、截短），新檔前段的事件也可能是新的，
+        #   必須從第 0 行重讀（事件寫入冪等），並允許水位回退；不可沿用舊行號而漏讀。
+        # - 舊格式（沒有 offset）：沿用行號讀取並補上 offset；若檔案行數已少於水位（截短）同樣從頭重讀。
+        # 契約：journal 只追加（所有寫入經 journal_append_lock 追加；壓實為改名搬移），offset 之前的內容不得原地改寫。
+        # 已知限制：同一 inode 原地改寫 offset 之前的內容、且保留 offset 前一行與其位置時無法偵測（不重讀前段即無從得知）。
+        new_events = None
+        reset = False
+        saved_offset = file_checkpoint.get("last_byte_offset")
+        # 檔案身分（st_dev, st_ino）不同代表已被替換（例如 os.replace），offset 一律不可信
+        try:
+            st = journal_path.stat()
+            identity = [st.st_dev, st.st_ino]
+        except OSError:
+            identity = None
+        saved_identity = file_checkpoint.get("journal_identity")
+        if isinstance(saved_offset, int) and saved_identity is not None and identity is not None and list(saved_identity) != identity:
+            new_events = None
+            reset = True
+            saved_offset = None
+        if isinstance(saved_offset, int):
+            new_events = self.journal_manager.read_events_from_offset(
+                journal_path, start_line, saved_offset, file_checkpoint.get("last_event_id")
+            )
+            if new_events is None:
+                reset = True
+        elif start_line > 0 and self.journal_manager.count_complete_lines(journal_path) < start_line:
+            reset = True
+        if reset:
+            start_line = 0
+            saved_offset = None
+        if new_events is None:
+            new_events = self.journal_manager.read_events_with_offsets(journal_path, start_line=start_line)
         if not new_events:
             return 0
 
@@ -321,7 +362,8 @@ class ReplayEngine:
 
         with closing(self._connect()) as conn, conn:
             cursor = conn.cursor()
-            for line_idx, event in new_events:
+            last_offset = saved_offset
+            for line_idx, event, end_offset in new_events:
                 event_id = event.get("event_id")
                 origin_device = event.get("origin_device", "unknown")
                 project_namespace = event.get("project_namespace", "")
@@ -408,13 +450,17 @@ class ReplayEngine:
 
                 last_line = line_idx
                 last_event_id = event_id
+                last_offset = end_offset
             
             conn.commit()
 
         # 更新該日誌的水位線：在跨行程鎖內重新讀取最新內容、只更新本檔、且只允許前進（BUG-03）
-        self._advance_checkpoint(filename, {
+        self._advance_checkpoint(filename, regress_from=file_checkpoint if reset else None, entry={
+            # mesh 協定以行號交換，last_processed_line 必須保留並持續更新（OPT-04）
             "last_processed_line": last_line,
             "last_event_id": last_event_id,
+            "last_byte_offset": last_offset,
+            "journal_identity": identity,
             "last_replayed_at": now_str
         })
 
