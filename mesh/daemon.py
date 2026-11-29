@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run
 # /// script
 # requires-python = ">=3.11"
-# dependencies = []
+# dependencies = ["cryptography>=42"]
 # ///
 """
 mesh/daemon.py - 原生局域網 P2P 多設備增量同步與 Syncthing 風格防衝突引擎
