@@ -1,0 +1,96 @@
+"""BUG-09：實際傳送與回報必須一致。"""
+import os
+import socket
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from mesh.daemon import MeshDaemon, _atomic_write_bytes
+from security.pairing import DevicePairingManager
+
+
+class TestSyncDelivery(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        env = mock.patch.dict(os.environ, {'HOME': self.temp.name, 'USERPROFILE': self.temp.name})
+        env.start()
+        self.addCleanup(env.stop)
+        self.roots = [Path(self.temp.name) / x for x in ('a', 'b')]
+        self.nodes = []
+        for root, fp, peer in zip(self.roots, ('AAAA1111', 'BBBB2222'), ('BBBB2222', 'AAAA1111')):
+            mgr = DevicePairingManager(root / 'security', local_fingerprint=fp)
+            mgr.approve_device(peer, 'peer')
+            self.nodes.append(MeshDaemon(cluster_token=b'x' * 32, security_root=root / 'security',
+                                         memory_root=root / 'memory', skills_root=root / 'skills',
+                                         agents_root=root, pairing_mgr=mgr, key_id='test'))
+
+    def sync(self):
+        listener = socket.socket()
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        listener.settimeout(10)
+        def serve():
+            try:
+                conn, addr = listener.accept()
+                self.nodes[1]._handle_sync_client(conn, addr)
+            finally:
+                listener.close()
+        thread = threading.Thread(target=serve)
+        thread.start()
+        result = self.nodes[0].sync_with_peer('127.0.0.1', listener.getsockname()[1], 'BBBB2222')
+        thread.join(15)
+        self.assertFalse(thread.is_alive())
+        return result
+
+    def test_successful_second_sync_transfers_nothing(self):
+        for rel in ('scripts/demo.py', 'skills/demo/SKILL.md'):
+            path = self.roots[0] / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('portable content', encoding='utf-8')
+        self.assertTrue(self.sync())
+        self.assertEqual(self.nodes[0].last_sync_stats['outgoing_portable'], 2)
+        self.assertTrue(self.sync())
+        self.assertEqual(self.nodes[0].last_sync_stats['outgoing_portable'], 0)
+        self.assertEqual(self.nodes[0].last_sync_stats['outgoing_skills'], 0)
+        for node in self.nodes:
+            self.assertEqual(len(node._get_local_portable_manifest()), 2)
+            self.assertTrue((node.sync_base_dir / 'scripts/demo.py').is_file())
+            self.assertTrue(node.vector_clock_file.is_file())
+
+    def test_package_failure_is_not_reported_as_successful_transfer(self):
+        path = self.roots[0] / 'skills/demo/SKILL.md'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('portable content', encoding='utf-8')
+        self.nodes[0].MAX_SKILL_PACKAGE_BYTES = 1
+        self.assertFalse(self.sync())
+        self.assertEqual(self.nodes[0].last_sync_stats['outgoing_portable'], 0)
+        self.assertEqual(self.nodes[0].last_sync_stats['outgoing_skills'], 0)
+        self.assertFalse((self.roots[1] / 'skills/demo/SKILL.md').exists())
+        self.assertFalse((self.nodes[0].sync_base_dir / 'skills/demo/SKILL.md').exists())
+
+    def test_receiver_write_failure_is_not_acknowledged_as_success(self):
+        path = self.roots[0] / 'skills/demo/SKILL.md'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('portable content', encoding='utf-8')
+        receiver_file = self.roots[1] / 'skills/demo/SKILL.md'
+        def fail_receiver(target, data):
+            if target.resolve() == receiver_file.resolve():
+                raise PermissionError('isolated simulated failure')
+            return _atomic_write_bytes(target, data)
+        with mock.patch('mesh.daemon._atomic_write_bytes', side_effect=fail_receiver):
+            self.assertFalse(self.sync())
+        self.assertFalse(receiver_file.exists())
+        self.assertTrue(self.sync())
+        self.assertTrue(receiver_file.exists())
+        self.assertTrue(self.sync())
+        self.assertEqual(self.nodes[0].last_sync_stats['outgoing_portable'], 0)
+
+    def test_receiver_rejecting_content_does_not_acknowledge_success(self):
+        path = self.roots[0] / 'skills/demo/SKILL.md'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('portable content', encoding='utf-8')
+        with mock.patch.object(self.nodes[1], '_contains_secret', return_value=True):
+            self.assertFalse(self.sync())

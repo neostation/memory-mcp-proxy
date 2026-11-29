@@ -550,14 +550,17 @@ class MeshDaemon:
         for rel, l_meta in local_manifest.items():
             p_meta = peer_manifest.get(rel)
             if p_meta and l_meta["sha256"] == p_meta.get("sha256"):
-                if not (self.sync_base_dir / rel).is_file():
-                    local_path = self._resolve_local_portable_path(rel)
-                    if local_path.is_file():
-                        try:
-                            norm = _normalize_portable_bytes_for_sync(rel, local_path.read_bytes())
+                local_path = self._resolve_local_portable_path(rel)
+                if local_path.is_file():
+                    try:
+                        norm = _normalize_portable_bytes_for_sync(rel, local_path.read_bytes())
+                        base_file = self.sync_base_dir / rel
+                        previous_norm = (_normalize_portable_bytes_for_sync(rel, base_file.read_bytes())
+                                         if base_file.is_file() and not base_file.is_symlink() else None)
+                        if previous_norm != norm:
                             self._write_merge_base(rel, norm)
-                        except OSError:
-                            pass
+                    except OSError:
+                        pass
 
     def _select_server_portable_paths(
         self,
@@ -705,7 +708,6 @@ class MeshDaemon:
                     incoming_skill_names.add(rel.split("/")[1])
                 continue
             if vc_order == "local_newer":
-                self._write_merge_base(rel, local_norm)
                 push_back_paths.append(rel)
                 updated_vcs[rel] = l_vc
                 continue
@@ -728,7 +730,6 @@ class MeshDaemon:
                     merged_norm_bytes = res.merged_text.encode("utf-8")
                     merged_vc = _merge_vector_clocks(l_vc, p_vc, local_fp)
                     if res.strategy == "ff_local":
-                        self._write_merge_base(rel, local_norm)
                         self._update_vector_clock_record(rel, local_norm, merged_vc)
                         push_back_paths.append(rel)
                         updated_vcs[rel] = merged_vc
@@ -750,7 +751,6 @@ class MeshDaemon:
                         b_dst.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(str(dest_file), str(b_dst))
                         _atomic_write_bytes(dest_file, final_bytes)
-                        self._write_merge_base(rel, merged_norm_bytes)
                         self._update_vector_clock_record(rel, merged_norm_bytes, merged_vc)
                         incoming_count += 1
                         merged_auto_count += 1
@@ -770,14 +770,8 @@ class MeshDaemon:
             for rel in sorted(local_manifest.keys()):
                 if rel not in peer_manifest:
                     push_back_paths.append(rel)
-                    lp = self._resolve_local_portable_path(rel)
                     l_vc = dict(local_manifest.get(rel, {}).get("vc", {}))
                     updated_vcs[rel] = l_vc
-                    if lp.is_file():
-                        try:
-                            self._write_merge_base(rel, lp.read_bytes())
-                        except OSError:
-                            pass
 
         return (
             incoming_count,
@@ -807,16 +801,16 @@ class MeshDaemon:
                         continue
                     rel_posix = Path(member.filename).as_posix()
                     if Path(member.filename).is_absolute() or ".." in Path(member.filename).parts:
-                        continue
+                        raise ValueError("同步封包包含無效路徑")
                     if not _is_portable_rel_path(rel_posix, include_skills=True):
-                        continue
+                        raise ValueError("同步封包包含不允許的路徑")
                     dest_file = self._resolve_local_portable_path(rel_posix)
                     root_guard = self.skills_root.resolve() if rel_posix.startswith("skills/") else self.agents_root.resolve()
                     if not str(dest_file).startswith(str(root_guard)):
-                        continue
+                        raise ValueError("同步封包路徑超出根目錄")
                     data = zf.read(member)
                     if self._contains_secret(data):
-                        continue
+                        raise ValueError("同步封包含受保護內容")
                     remote_norm = _normalize_portable_bytes_for_sync(rel_posix, data)
                     local_original: Optional[bytes] = None
                     if dest_file.is_file() and not dest_file.is_symlink():
@@ -837,7 +831,8 @@ class MeshDaemon:
                         self._update_vector_clock_record(rel_posix, remote_norm, updated_vcs[rel_posix])
                     count += 1
         except Exception:
-            return count
+            # 接收端未能完整套用封包時不可回覆成功；讓呼叫端關閉連線供對端重試。
+            raise
         return count
 
     def _package_skill(self, skill_name: str):
@@ -1276,10 +1271,14 @@ class MeshDaemon:
             self.last_sync_stats["outgoing_skills"] += len(client_skills_packages)
 
             client_portable_pkg = self._package_portable_files(push_back_paths)
-            if push_back_paths:
-                self.last_sync_stats["outgoing_portable"] += len(push_back_paths)
-                out_skill_names = {r.split("/")[1] for r in push_back_paths if r.startswith("skills/") and len(r.split("/")) >= 2}
-                self.last_sync_stats["outgoing_skills"] += len(out_skill_names)
+            # 清單只是候選；打包失敗時沒有傳送任何檔案，不得宣稱同步成功。
+            if push_back_paths and not client_portable_pkg:
+                return False
+            if client_portable_pkg:
+                with zipfile.ZipFile(io.BytesIO(base64.b64decode(client_portable_pkg))) as zf:
+                    packaged_paths = set(zf.namelist())
+                if packaged_paths != set(push_back_paths):
+                    return False
 
             push_payload = {
                 "type": "delta_push",
@@ -1291,8 +1290,17 @@ class MeshDaemon:
                 "conflicts": conflicts,
             }
             send_framed_msg(sock, self.transport.encrypt_payload(peer_fp, push_payload))
+            if client_portable_pkg:
+                self.last_sync_stats["outgoing_portable"] += len(packaged_paths)
+                out_skill_names = {r.split("/")[1] for r in packaged_paths if r.startswith("skills/") and len(r.split("/")) >= 2}
+                self.last_sync_stats["outgoing_skills"] += len(out_skill_names)
 
-            recv_framed_msg(sock, timeout=10.0)
+            raw_ack = recv_framed_msg(sock, timeout=10.0)
+            if not raw_ack:
+                return False
+            ack_sender, ack = self.transport.decrypt_payload(raw_ack)
+            if ack_sender.upper() != peer_fp.upper() or ack.get("type") != "ack":
+                return False
             self._last_sync_times[peer_fp] = time.time()
             return True
 
