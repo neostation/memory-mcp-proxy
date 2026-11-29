@@ -15,7 +15,8 @@ class TestAuthenticatedTransport(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        p = mock.patch.dict(os.environ, {'HOME': self.temp.name, 'USERPROFILE': self.temp.name})
+        # 固定舊協定接收為程式預設值（1），測試不受主機 MEMORY_MCP_ALLOW_LEGACY 設定影響
+        p = mock.patch.dict(os.environ, {'HOME': self.temp.name, 'USERPROFILE': self.temp.name, 'MEMORY_MCP_ALLOW_LEGACY': '1'})
         p.start(); self.addCleanup(p.stop)
         def manager(fp):
             from pathlib import Path
