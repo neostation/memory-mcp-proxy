@@ -88,6 +88,22 @@ class TestSyncDelivery(unittest.TestCase):
         self.assertTrue(self.sync())
         self.assertEqual(self.nodes[0].last_sync_stats['outgoing_portable'], 0)
 
+    def test_secret_file_skipped_does_not_block_other_files(self):
+        """Claude 審查回歸防護：含機密的檔案在建立清單時即被排除，不可卡住其他檔案的同步。"""
+        normal = self.roots[0] / 'scripts/demo.py'
+        secret = self.roots[0] / 'rules/leak.md'
+        for path, text in ((normal, 'portable content'), (secret, 'SECRET-MARKER')):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding='utf-8')
+        real = self.nodes[0]._contains_secret
+        with mock.patch.object(self.nodes[0], '_contains_secret', side_effect=lambda b: b'SECRET-MARKER' in b or real(b)):
+            self.assertTrue(self.sync())
+            self.assertTrue((self.roots[1] / 'scripts/demo.py').is_file())
+            self.assertFalse((self.roots[1] / 'rules/leak.md').exists())
+            self.assertEqual(self.nodes[0].last_sync_stats['outgoing_portable'], 1)
+            self.assertTrue(self.sync())
+            self.assertEqual(self.nodes[0].last_sync_stats['outgoing_portable'], 0)
+
     def test_receiver_rejecting_content_does_not_acknowledge_success(self):
         path = self.roots[0] / 'skills/demo/SKILL.md'
         path.parent.mkdir(parents=True, exist_ok=True)
