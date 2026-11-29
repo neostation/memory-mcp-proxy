@@ -849,6 +849,13 @@ class TestDualNodeSingleSidedP2PSync(unittest.TestCase):
                 (home / "security").mkdir(parents=True, exist_ok=True)
                 (home / "security" / "identity.pub").write_text(f"ED25519_PUB_{fp}\n", encoding="utf-8")
 
+            # 同金鑰不再自動信任；同步前由測試明確建立雙向配對。
+            from security.pairing import DevicePairingManager
+            pair_a = DevicePairingManager(security_root=home_a / "security")
+            pair_b = DevicePairingManager(security_root=home_b / "security")
+            pair_a.approve_device(pair_b.local_fingerprint, "test-b", ip="127.0.0.1")
+            pair_b.approve_device(pair_a.local_fingerprint, "test-a", ip="127.0.0.1")
+
             disc_port_b = _free_port(_sock.SOCK_DGRAM)
             sync_port_b = _free_port(_sock.SOCK_STREAM)
 

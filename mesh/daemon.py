@@ -92,19 +92,25 @@ _FALLBACK_SECRET_PATTERNS = (
 
 
 def get_cluster_token(security_root: Path) -> bytes:
-    """取得或生成自組織集群共享 Token"""
+    """取得或以隨機數生成本機集群 Token；舊預設值需人工遷移。"""
+    import secrets
+    import sys
     token_file = security_root / "cluster.token"
-    if token_file.exists():
-        try:
-            return token_file.read_bytes()
-        except OSError:
-            pass
-    default_token = hashlib.sha256(b"agent_mesh_sovereign_cluster_v1").digest()
     try:
-        token_file.write_bytes(default_token)
-    except OSError:
-        pass
-    return default_token
+        value = token_file.read_bytes()
+    except FileNotFoundError:
+        security_root.mkdir(parents=True, exist_ok=True)
+        value = secrets.token_bytes(32)
+        try:
+            fd = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            value = token_file.read_bytes()
+        else:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(value)
+    if value == hashlib.sha256(b"agent_mesh_sovereign_cluster_v1").digest():
+        print("警告：仍使用舊版預設集群金鑰，請在各裝置安全遷移並重新配對。", file=sys.stderr)
+    return value
 
 
 def send_framed_msg(sock: socket.socket, data: bytes) -> None:
@@ -277,13 +283,16 @@ class MeshDaemon:
         self.skills_root = skills_root or (Path.home() / ".agents" / "skills")
         self.agents_root = Path(agents_root).resolve() if agents_root else self.memory_root.parent.resolve()
         self.key_id = key_id
-        self.auto_approve_same_key = auto_approve_same_key
+        # 舊參數保留介面相容，但不能繞過人工配對。
+        self.auto_approve_same_key = False
 
         base_scope = key_id if key_id else "default"
         self.sync_base_dir = self.memory_root / "sync_base" / base_scope
         self.vector_clock_file = self.memory_root / f"sync_vectors_{base_scope}.json"
 
         self.cluster_token = cluster_token or get_cluster_token(self.security_root)
+        if cluster_token is not None and self.cluster_token == hashlib.sha256(b"agent_mesh_sovereign_cluster_v1").digest():
+            print("警告：仍使用舊版預設集群金鑰，請在各裝置安全遷移並重新配對。", file=sys.stderr)
         self.discovery_port = discovery_port
         self.sync_port = sync_port
 
@@ -1048,27 +1057,8 @@ class MeshDaemon:
         return result
 
     def _auto_trust_sender_if_same_key(self, raw_bytes: bytes, peer_ip: str) -> None:
-        """若為 Multi-Key 模式，只要對端持有相同 cluster_token（能通過解密驗簽即證明），自動核准加入。"""
-        if not self.auto_approve_same_key:
-            return
-        try:
-            envelope = json.loads(raw_bytes.decode("utf-8"))
-            sender_fp = str(envelope.get("from", "")).upper()
-            if not sender_fp or self.pairing_mgr.is_trusted(sender_fp):
-                return
-            # 只有當該封包實際能用本群組 cluster_token 驗證 HMAC 通過時才自動核准
-            session_key = self.transport.derive_session_key(sender_fp)
-            cipher_bytes = bytes.fromhex(str(envelope.get("cipher", "")))
-            auth_tag = str(envelope.get("tag", ""))
-            keystream = hashlib.sha256(session_key + auth_tag.encode()).digest()
-            plain_bytes = bytes(b ^ keystream[i % len(keystream)] for i, b in enumerate(cipher_bytes))
-            import hmac as _hmac
-            expected_tag = _hmac.new(session_key, plain_bytes, hashlib.sha256).hexdigest()
-            if _hmac.compare_digest(expected_tag, auth_tag):
-                label = f"Key_{self.key_id}_{sender_fp}" if self.key_id else f"Peer_{sender_fp}"
-                self.pairing_mgr.approve_device(sender_fp, label, ip=peer_ip)
-        except Exception:
-            pass
+        """保留舊介面；持有相同金鑰不再構成配對授權。"""
+        return
 
     def _handle_sync_client(self, conn: socket.socket, addr: tuple[str, int]):
         print(f"[DEBUG] Accepted connection from {addr}")
@@ -1398,20 +1388,14 @@ class MeshDaemon:
 
     def handle_discovered_peer(self, peer_ip: str, peer_port: int, peer_fp: str):
         if not self.pairing_mgr.is_trusted(peer_fp):
-            if self.auto_approve_same_key:
-                label = f"Key_{self.key_id}_{peer_fp}" if self.key_id else f"Peer_{peer_fp}"
-                self.pairing_mgr.approve_device(peer_fp, label, ip=peer_ip)
+            sas_code = DevicePairingManager.calculate_sas(self.pairing_mgr.local_fingerprint, peer_fp)
+            approved = prompt_desktop_approval(
+                device_name=f"Peer_{peer_fp}", fingerprint=peer_fp, sas_code=sas_code,
+            )
+            if approved:
+                self.pairing_mgr.approve_device(peer_fp, f"Peer_{peer_fp}", ip=peer_ip)
             else:
-                sas_code = DevicePairingManager.calculate_sas(self.pairing_mgr.local_fingerprint, peer_fp)
-                approved = prompt_desktop_approval(
-                    device_name=f"Peer_{peer_fp}",
-                    fingerprint=peer_fp,
-                    sas_code=sas_code,
-                )
-                if approved:
-                    self.pairing_mgr.approve_device(peer_fp, f"Peer_{peer_fp}", ip=peer_ip)
-                else:
-                    return
+                return
         else:
             self.pairing_mgr.update_device_ip(peer_fp, peer_ip)
 
@@ -1487,10 +1471,7 @@ class MeshDaemon:
                     peer_port = pkt.get("sync_port", DEFAULT_SYNC_PORT)
                     if peer_fp and peer_fp != self.pairing_mgr.local_fingerprint.upper():
                         found[peer_fp] = {"ip": addr[0], "sync_port": peer_port}
-                        if self.auto_approve_same_key and not self.pairing_mgr.is_trusted(peer_fp):
-                            label = f"Key_{self.key_id}_{peer_fp}" if self.key_id else f"Peer_{peer_fp}"
-                            self.pairing_mgr.approve_device(peer_fp, label, ip=addr[0])
-                        elif self.pairing_mgr.is_trusted(peer_fp):
+                        if self.pairing_mgr.is_trusted(peer_fp):
                             self.pairing_mgr.update_device_ip(peer_fp, addr[0])
             except (socket.timeout, OSError):
                 break
@@ -1524,10 +1505,7 @@ class MeshDaemon:
                     peer_ip = addr[0]
 
                     if peer_fp and peer_fp != self.pairing_mgr.local_fingerprint.upper():
-                        if self.auto_approve_same_key and not self.pairing_mgr.is_trusted(peer_fp):
-                            label = f"Key_{self.key_id}_{peer_fp}" if self.key_id else f"Peer_{peer_fp}"
-                            self.pairing_mgr.approve_device(peer_fp, label, ip=peer_ip)
-                        elif self.pairing_mgr.is_trusted(peer_fp):
+                        if self.pairing_mgr.is_trusted(peer_fp):
                             self.pairing_mgr.update_device_ip(peer_fp, peer_ip)
 
                         if pkt_type in ("hello", "probe"):

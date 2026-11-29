@@ -896,7 +896,8 @@ class BackgroundP2PSyncManager:
                 "cluster_token": g.cluster_token,
                 "key_id": g.key_id,
                 "hosts": tuple(g.hosts),
-                "auto_approve_same_key": True,
+                # 同金鑰只代表能驗證封包，不代表使用者已核准配對。
+                "auto_approve_same_key": False,
             }
             for g in groups
         ], None
@@ -1064,11 +1065,7 @@ class BackgroundP2PSyncManager:
                         continue
                     pkt_type = str(verified_pkt.get("type") or "hello")
                     peer_ip = addr[0]
-                    if matched_spec.get("auto_approve_same_key") and not pm.is_trusted(peer_fp):
-                        kid = matched_spec.get("key_id")
-                        label = f"Key_{kid}_{peer_fp}" if kid else f"Peer_{peer_fp}"
-                        pm.approve_device(peer_fp, label, ip=peer_ip)
-                    elif pm.is_trusted(peer_fp):
+                    if pm.is_trusted(peer_fp):
                         pm.update_device_ip(peer_fp, peer_ip)
 
                     if pkt_type in ("hello", "probe") and self._udp_sock is not None:
