@@ -309,8 +309,8 @@ class MeshDaemon:
         # OPT-05: 記憶體內清單雜湊與 journal 行數快取（不寫入同步目錄）
         self._cache_lock = threading.Lock()
         self._manifest_hash_cache: dict[str, tuple[int, int, str, bool]] = {}
-        # (size, mtime_ns, (st_dev, st_ino), 行數)；任何一項不同即整份重新計數
-        self._journal_line_cache: dict[str, tuple[int, int, tuple[int, int], int]] = {}
+        # (size, mtime_ns, (st_dev, st_ino), 行數, 快取命中次數)
+        self._journal_line_cache: dict[str, tuple[int, int, tuple[int, int], int, int]] = {}
 
     @staticmethod
     def _empty_stats() -> Dict[str, Any]:
@@ -971,6 +971,14 @@ class MeshDaemon:
     _JOURNAL_COUNT_ATTEMPTS = 3
 
     @staticmethod
+    def _journal_cache_max_hits() -> int:
+        """快取最多連續命中次數；0 表示每次重新計數。"""
+        try:
+            return max(0, int(os.environ.get("MEMORY_MCP_JOURNAL_CACHE_MAX_HITS", "100")))
+        except ValueError:
+            return 100
+
+    @staticmethod
     def _journal_meta(p: Path) -> tuple[int, int, tuple[int, int]]:
         """(size, mtime_ns, (st_dev, st_ino))：以 inode 辨識是否仍是同一個檔案。"""
         st = p.stat()
@@ -1005,7 +1013,7 @@ class MeshDaemon:
         - 檔案有任何變動（大小、mtime、inode 不同）就整份重新計數，不採可被原地改寫繞過的增量計數；
           實測整份計數 5 萬行（約 24 MB）約 10 ms，且只在 journal 變動時發生。
         - 讀取前後 metadata 不一致代表讀到的不是一致快照：重試；重試仍不穩定則保守回報 0。
-        - 已知限制：同 inode 原地改寫後刻意還原大小與 mtime 時無法偵測（快取命中時不重讀內容）。
+        - 同 inode 原地改寫後還原中繼資料，最遲在設定的命中次數後重新計數；無法即時偵測。
         """
         result = {}
         for p in self.journal_mgr.list_all_journals():
@@ -1014,9 +1022,10 @@ class MeshDaemon:
                 meta = self._journal_meta(p)
                 with self._cache_lock:
                     cached = self._journal_line_cache.get(key)
-                if cached is not None and cached[:3] == meta:
-                    result[p.name] = cached[3]
-                    continue
+                    if cached is not None and cached[:3] == meta and cached[4] < self._journal_cache_max_hits():
+                        self._journal_line_cache[key] = (*cached[:4], cached[4] + 1)
+                        result[p.name] = cached[3]
+                        continue
 
                 stable_count: Optional[int] = None
                 for _ in range(self._JOURNAL_COUNT_ATTEMPTS):
@@ -1032,7 +1041,7 @@ class MeshDaemon:
                     result[p.name] = 0
                     continue
                 with self._cache_lock:
-                    self._journal_line_cache[key] = (*meta, stable_count)
+                    self._journal_line_cache[key] = (*meta, stable_count, 0)
                 result[p.name] = stable_count
             except Exception:
                 result[p.name] = 0
