@@ -34,17 +34,29 @@ except ImportError as exc:
     raise ImportError("P2P 無法啟動：缺少 cryptography>=42") from exc
 from security.pairing import DevicePairingManager
 
+def _env_setting(name: str, default: str) -> str:
+    """讀取環境變數；未設定或只有空白時採用預設值。
+
+    Windows 以 [Environment]::SetEnvironmentVariable(name, $null, "User") 移除變數時，
+    可能在登錄檔留下空字串；若不視為未設定，空字串會讓協定設定解析失敗或意外開關功能。
+    """
+    value = os.environ.get(name)
+    if value is None or not value.strip():
+        return default
+    return value.strip()
+
+
 class SecureTransport:
     def __init__(self, pairing_mgr: DevicePairingManager, cluster_token: bytes):
         self.pairing_mgr = pairing_mgr
         self.cluster_token = cluster_token
-        self.allow_legacy_receive = os.environ.get("MEMORY_MCP_ALLOW_LEGACY", "1").strip().lower() not in ("0", "false", "no", "off")
-        self.allow_untimed = os.environ.get("MEMORY_MCP_ALLOW_UNTIMED_V2", "0").strip().lower() in ("1", "true", "yes", "on")
-        self.send_version = os.environ.get("MEMORY_MCP_MESH_SEND_VERSION", "3").strip()
+        self.allow_legacy_receive = _env_setting("MEMORY_MCP_ALLOW_LEGACY", "1").lower() not in ("0", "false", "no", "off")
+        self.allow_untimed = _env_setting("MEMORY_MCP_ALLOW_UNTIMED_V2", "0").lower() in ("1", "true", "yes", "on")
+        self.send_version = _env_setting("MEMORY_MCP_MESH_SEND_VERSION", "3")
         if self.send_version not in ("2", "3"):
             raise ValueError("不支援的發送協定版本")
         try:
-            self.replay_window_s = max(1, min(86400, int(os.environ.get("MEMORY_MCP_REPLAY_WINDOW_S", "300"))))
+            self.replay_window_s = max(1, min(86400, int(_env_setting("MEMORY_MCP_REPLAY_WINDOW_S", "300"))))
         except ValueError as exc:
             raise ValueError("MEMORY_MCP_REPLAY_WINDOW_S 必須為整數") from exc
 

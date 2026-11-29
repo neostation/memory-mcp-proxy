@@ -76,6 +76,19 @@ class TestAuthenticatedTransport(unittest.TestCase):
             transport = SecureTransport(self.b.pairing_mgr, b'test cluster token')
             self.assertFalse(transport.allow_legacy_receive)
 
+    def test_blank_environment_values_fall_back_to_defaults(self):
+        """Windows 移除使用者環境變數時可能留下空字串：空白值須視為未設定，採用預設值而非拋出例外。"""
+        blanks = {k: '' for k in ('MEMORY_MCP_MESH_SEND_VERSION', 'MEMORY_MCP_ALLOW_UNTIMED_V2',
+                                  'MEMORY_MCP_ALLOW_LEGACY', 'MEMORY_MCP_REPLAY_WINDOW_S')}
+        with mock.patch.dict(os.environ, blanks):
+            transport = SecureTransport(self.a.pairing_mgr, b'test cluster token')
+        self.assertEqual(transport.send_version, '3')
+        self.assertFalse(transport.allow_untimed)
+        self.assertTrue(transport.allow_legacy_receive)
+        self.assertEqual(transport.replay_window_s, 300)
+        with mock.patch.dict(os.environ, {'MEMORY_MCP_MESH_SEND_VERSION': '  '}):
+            self.assertEqual(SecureTransport(self.a.pairing_mgr, b'test cluster token').send_version, '3')
+
     def test_missing_cryptography_reports_clear_error(self):
         code = ("import sys; from pathlib import Path; sys.path.insert(0, 'scripts'); "
                 "from memory_mcp_proxy import _load_mesh_support; "
