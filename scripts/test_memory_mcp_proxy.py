@@ -312,6 +312,7 @@ class TestIsolatedHTTPE2E(unittest.TestCase):
             {t["name"] for t in tools},
             {
                 "memory_retain",
+                "memory_forget",
                 "memory_recall",
                 "memory_reflect",
                 "memory_status",

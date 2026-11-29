@@ -121,6 +121,17 @@ class ReplayEngine:
             cursor.execute("""
             CREATE INDEX IF NOT EXISTS idx_origin_device ON memory_events(origin_device);
             """)
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS memory_tombstones (
+                target_event_id TEXT NOT NULL,
+                project_namespace TEXT NOT NULL,
+                tombstone_event_id TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                timestamp TEXT NOT NULL,
+                PRIMARY KEY (target_event_id, project_namespace)
+            );
+            """)
             # observations 表格
             cursor.execute("""
             CREATE TABLE IF NOT EXISTS observations (
@@ -361,6 +372,8 @@ class ReplayEngine:
         last_event_id = file_checkpoint.get("last_event_id")
 
         with closing(self._connect()) as conn, conn:
+            # 序列化 tombstone 與原事件，避免不同 journal 的並行重播復活資料。
+            conn.execute("BEGIN IMMEDIATE")
             cursor = conn.cursor()
             last_offset = saved_offset
             for line_idx, event, end_offset in new_events:
@@ -374,6 +387,45 @@ class ReplayEngine:
                 signature = event.get("signature", "")
 
                 try:
+                    if action == "memory_forget":
+                        target = payload.get("target_event_id") if isinstance(payload, dict) else None
+                        actor = payload.get("actor") if isinstance(payload, dict) else None
+                        reason = payload.get("reason") if isinstance(payload, dict) else None
+                        if not all(isinstance(v, str) and v.strip() for v in (target, actor, reason)):
+                            raise ValueError("invalid tombstone")
+                        cursor.execute("INSERT OR IGNORE INTO memory_tombstones VALUES (?, ?, ?, ?, ?, ?)",
+                                       (target, project_namespace, event_id, actor, reason, timestamp))
+                        prior = cursor.execute("SELECT action, payload_json FROM memory_events WHERE event_id = ? AND project_namespace = ?", (target, project_namespace)).fetchone()
+                        if prior:
+                            prior_payload = json.loads(prior[1])
+                            obs = prior_payload.get("observation_id")
+                            if prior[0] == "observation_upsert" or obs:
+                                obs = obs or target
+                                cursor.execute("DELETE FROM observations WHERE observation_id = ?", (obs,))
+                                cursor.execute("DELETE FROM observations_fts WHERE observation_id = ?", (obs,))
+                                # 同一 observation 可能由多個事件更新；回復其他事件的最新內容，
+                                # 避免刪除此 event_id 時連帶刪除另一事件。
+                                candidates = cursor.execute("SELECT event_id, project_namespace, action, timestamp, payload_json FROM memory_events WHERE event_id != ? ORDER BY rowid DESC", (target,)).fetchall()
+                                for other_id, other_project, other_action, other_time, other_json in candidates:
+                                    other = json.loads(other_json)
+                                    other_obs = other.get("observation_id") or (other_id if other_action == "observation_upsert" else None)
+                                    if other_obs != obs:
+                                        continue
+                                    proj = other.get("project_id", other_project)
+                                    cursor.execute("""INSERT OR REPLACE INTO observations
+                                        (observation_id, project_id, session_id, created_at, kind, title, summary, decision, importance, tags_json, evidence_json, supersedes_json, fingerprint, hindsight_status, last_error)
+                                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                        (obs, proj, other.get("session_id", ""), other.get("created_at", other_time), other.get("kind", "note"), other.get("title", ""), other.get("summary", ""), other.get("decision", ""), other.get("importance", 1), other.get("tags_json", "[]"), other.get("evidence_json", "[]"), other.get("supersedes_json", "[]"), other.get("fingerprint", other_id), other.get("hindsight_status", "synced"), other.get("last_error")))
+                                    cursor.execute("INSERT INTO observations_fts(observation_id, project_id, title, summary, decision, tags) VALUES (?, ?, ?, ?, ?, ?)",
+                                        (obs, proj, other.get("title", ""), other.get("summary", ""), other.get("decision", ""), other.get("tags_json", "")))
+                                    break
+                            cursor.execute("DELETE FROM memory_events_fts WHERE event_id = ?", (target,))
+                            cursor.execute("DELETE FROM memory_events WHERE event_id = ? AND project_namespace = ?", (target, project_namespace))
+                        last_line, last_event_id, last_offset = line_idx, event_id, end_offset
+                        continue
+                    if cursor.execute("SELECT 1 FROM memory_tombstones WHERE target_event_id = ? AND project_namespace = ?", (event_id, project_namespace)).fetchone():
+                        last_line, last_event_id, last_offset = line_idx, event_id, end_offset
+                        continue
                     # 1. 寫入通用 memory_events (INSERT OR IGNORE 確保冪等性)
                     cursor.execute("""
                     INSERT OR IGNORE INTO memory_events 
@@ -446,6 +498,8 @@ class ReplayEngine:
                             pass
 
                 except Exception as e:
+                    if action == "memory_forget":
+                        raise
                     print(f"⚠️ [ReplayEngine] 寫入事件失敗 {event_id}: {e}")
 
                 last_line = line_idx

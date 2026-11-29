@@ -71,6 +71,7 @@ ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
 
 ALLOWED_TOOLS = frozenset({
     "memory_retain",
+    "memory_forget",
     "memory_recall",
     "memory_reflect",
     "memory_status",
@@ -535,6 +536,21 @@ class JSONRPCError(Exception):
 
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "memory_forget",
+        "description": "Forget one event in a specified project via a synchronized tombstone; does not delete remote Hindsight data.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "event_id": {"type": "string"},
+                "project_id": {"type": "string"},
+                "actor": {"type": "string"},
+                "reason": {"type": "string"},
+            },
+            "required": ["event_id", "project_id", "actor", "reason"],
+            "additionalProperties": False,
+        },
+    },
     {
         "name": "memory_retain",
         "description": (
@@ -1747,6 +1763,36 @@ class MemoryProxyService:
 
     # --- MCP Tool Implementations ---
 
+    def _tool_memory_forget(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        if set(args) != {"event_id", "project_id", "actor", "reason"}:
+            raise JSONRPCError(-32602, "event_id, project_id, actor and reason are required")
+        if any(not isinstance(args[k], str) or not args[k].strip() or len(args[k]) > 512 for k in args):
+            raise JSONRPCError(-32602, "forget arguments must be non-empty strings of at most 512 characters")
+        target, project, actor, reason = (args[k].strip() for k in ("event_id", "project_id", "actor", "reason"))
+        with self._layer1_lock:
+            if self._replay_engine is None or self._replay_engine_cls is not self._replay_cls:
+                self._replay_engine = self._replay_cls(memory_root=self.memory_root)
+                self._replay_engine_cls = self._replay_cls
+            self._replay_engine.replay_all_journals()
+            with closing(sqlite3.connect(str(self.memory_db_path), timeout=5.0)) as conn:
+                exists = conn.execute("SELECT 1 FROM memory_events WHERE event_id = ? AND project_namespace = ?", (target, project)).fetchone()
+                forgotten = conn.execute("SELECT 1 FROM memory_tombstones WHERE target_event_id = ? AND project_namespace = ?", (target, project)).fetchone()
+            if not exists and not forgotten:
+                raise JSONRPCError(-32602, "event_id not found in specified project")
+            event = self._journal_cls(memory_root=self.memory_root).append_event(
+                project_namespace=project, action="memory_forget",
+                payload={"target_event_id": target, "actor": actor, "reason": reason})
+            self._replay_engine.replay_all_journals()
+            with closing(sqlite3.connect(str(self.memory_db_path), timeout=5.0)) as conn:
+                done = conn.execute("SELECT 1 FROM memory_tombstones WHERE target_event_id = ? AND project_namespace = ?", (target, project)).fetchone()
+                remaining = conn.execute("SELECT 1 FROM memory_events WHERE event_id = ? AND project_namespace = ?", (target, project)).fetchone()
+                if not done or remaining:
+                    raise RuntimeError("tombstone replay verification failed")
+        receipt = ("```text\n🧠 [Memory Gateway Receipt]\n"
+                   f"├─ 💾 Layer 1 (Machine Core) : 已標記刪除 {target}，標記事件 {event['event_id']}，將經 journal 同步\n"
+                   "└─ 🌐 Layer 2 (Hindsight Index): 未執行遠端刪除；既有及待傳送資料可能仍存在\n```")
+        return {"content": [{"type": "text", "text": receipt}], "isError": False}
+
     def _tool_memory_retain(self, args: Mapping[str, Any]) -> dict[str, Any]:
         raw_content = args.get("content")
         if not isinstance(raw_content, str) or not raw_content.strip():
@@ -2545,6 +2591,8 @@ class MemoryProxyService:
 
                 if tool_name == "memory_retain":
                     result = self._tool_memory_retain(tool_args)
+                elif tool_name == "memory_forget":
+                    result = self._tool_memory_forget(tool_args)
                 elif tool_name == "memory_recall":
                     result = self._tool_memory_recall(tool_args)
                 elif tool_name == "memory_reflect":
