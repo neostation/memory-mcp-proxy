@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = []
+# dependencies = ["cryptography>=42"]
 # ///
 """Cross-platform lifecycle manager for the local Memory MCP Proxy (macOS LaunchAgent & Windows Scheduled Task)."""
 
@@ -12,6 +12,10 @@ import datetime as dt
 import json
 import os
 import plistlib
+import re
+import hmac
+import io
+from contextlib import redirect_stdout
 import secrets
 import shutil
 import signal
@@ -735,6 +739,52 @@ def cmd_status(
     }
 
 
+def _pairing_manager(agents_home: Path):
+    root = agents_home / "security"
+    if not (root / "identity.pub").is_file():
+        raise ValueError("請先啟動服務以建立本機身分 identity.pub")
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from security.pairing import DevicePairingManager
+    return DevicePairingManager(root)
+
+
+def _peer_fingerprint(peer: str) -> str:
+    if not re.fullmatch(r"[0-9A-Fa-f]{8}", peer):
+        raise ValueError("設備指紋必須是 8 位十六進位字元")
+    return peer.upper()
+
+
+def cmd_pair_info(agents_home: Path, group: str, peer: Optional[str] = None) -> Dict[str, Any]:
+    if peer is not None:
+        peer = _peer_fingerprint(peer)
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from mesh.key_conf import load_key_groups
+    groups = load_key_groups(agents_home / "conf", only_group=group)
+    if len(groups) != 1:
+        raise ValueError("找不到有效的群組金鑰")
+    manager = _pairing_manager(agents_home)
+    result = {"ok": True, "fingerprint": manager.local_fingerprint, "group": group, "key_id": groups[0].key_id}
+    if peer:
+        result["peer"] = peer
+        result["sas"] = manager.calculate_sas(manager.local_fingerprint, peer)
+    return result
+
+
+def cmd_pair_approve(agents_home: Path, peer: str, sas: str, name: str, *, dry_run: bool = False) -> Dict[str, Any]:
+    peer = _peer_fingerprint(peer)
+    manager = _pairing_manager(agents_home)
+    if peer == manager.local_fingerprint:
+        raise ValueError("不能核准本機指紋")
+    supplied = sas.replace(" ", "")
+    expected = manager.calculate_sas(manager.local_fingerprint, peer).replace(" ", "")
+    if not re.fullmatch(r"[0-9]{6}", supplied) or not hmac.compare_digest(supplied, expected):
+        raise ValueError("SAS 不符；請勿核准")
+    if not dry_run:
+        with redirect_stdout(io.StringIO()):
+            manager.approve_device(peer, name)
+    return {"ok": True, "peer": peer, "status": "would_approve" if dry_run else "approved"}
+
+
 def _build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--agents-home", type=Path, default=None, help="Override .agents home directory (default ~/.agents)")
@@ -752,6 +802,13 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("ensure-token", "install", "uninstall", "start", "stop", "restart", "status", "health"):
         sub.add_parser(name, parents=[common])
+    pair_info = sub.add_parser("pair-info", parents=[common])
+    pair_info.add_argument("--group", required=True)
+    pair_info.add_argument("--peer")
+    pair_approve = sub.add_parser("pair-approve", parents=[common])
+    pair_approve.add_argument("--peer", required=True)
+    pair_approve.add_argument("--sas", required=True)
+    pair_approve.add_argument("--name", required=True)
     return parser
 
 
@@ -773,7 +830,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     wait_seconds = float(args.wait_seconds)
 
     cmd = args.command
-    if cmd == "ensure-token":
+    if cmd == "pair-info":
+        res = cmd_pair_info(agents_home, args.group, args.peer)
+    elif cmd == "pair-approve":
+        res = cmd_pair_approve(agents_home, args.peer, args.sas, args.name, dry_run=dry_run)
+    elif cmd == "ensure-token":
         res = ensure_token(agents_home, dry_run=dry_run)
     elif cmd == "install":
         res = cmd_install(

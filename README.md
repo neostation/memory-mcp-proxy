@@ -22,9 +22,20 @@ C:\path\to\memory-proxy-venv\Scripts\python.exe scripts\memory_mcp_proxy.py --he
 
 Proxy 的 `uv run --script` 入口亦宣告此依賴；首次執行需要 uv 能取得套件。若直接以 Python 啟動，必須使用已安裝依賴的環境。缺少依賴時會在標準錯誤明確報告 P2P 無法啟動。
 
-新版只傳送 v2 AES-GCM 封包；過渡期預設可接收舊版封包，但舊版節點無法讀取 v2 封包。所有裝置升級後設定 `MEMORY_MCP_ALLOW_LEGACY=0` 關閉舊版接收。舊格式具有已知加密弱點且不提供可靠防重放，不應視為安全通道。
+新版預設傳送帶時間戳的 v3 AES-GCM 封包，預設拒絕無時間戳的 v2 與舊版。已部署的 v2 裝置須先全部升級，過渡時各裝置同時設定 `MEMORY_MCP_MESH_SEND_VERSION=2` 與 `MEMORY_MCP_ALLOW_UNTIMED_V2=1`；確認所有裝置已升級後，再在所有裝置移除兩項設定並重新啟動，改用 v3。舊版 v1 另需 `MEMORY_MCP_ALLOW_LEGACY=1`，且有加密及重放弱點，不應啟用。切換時可能短暫無法同步，請確認兩端都已切到 v3。嚴格模式首次接受 v3 後會永久停用該資料庫的無時間戳相容模式，不能靠重新設定啟用回退；若確需回退，須從事先保全的安全資料備份恢復並評估重放風險。
 
-v2 的已接收 nonce 摘要記錄在本機 security 目錄的 `mesh_replay_guard.db`，供多行程與重啟後共用。此資料庫會持續成長，刪除或還原成舊版本會降低重放防護；應與其他安全控制資料一起備份並規劃容量。舊格式無 nonce，無此防重放保證。
+v3 的時間窗以 `MEMORY_MCP_REPLAY_WINDOW_S` 設定，預設 300 秒、範圍 1 至 86400 秒；請讓裝置時鐘保持同步。nonce 記錄在本機 security 目錄的 `mesh_replay_guard.db`，多行程與重啟共用；過期紀錄清理後 SQLite 可重用空間，但檔案未必立即縮小。刪除或還原資料庫會降低重放防護。
+
+## 新裝置配對
+
+正式 Proxy 的背景 UDP 監聽器不會呼叫 `MeshDaemon` 的桌面 SAS 視窗；LaunchAgent 或 Windows 排程工作的可見桌面也取決於登入工作階段。請使用下列終端機配對，不要等待彈窗。先在每台安裝 Python 3.11 以上及 [uv](https://docs.astral.sh/uv/getting-started/installation/)，並依本機維運流程設定 LaunchAgent 或 Windows 排程工作，確認服務啟動與 P2P 健康狀態。啟動服務會建立裝置身分。
+
+1. 透過經核准的 SSH 包裝腳本或離線方式，把同一份 `conf/<群組>.key` 安全交給新裝置；不要透過聊天或記憶系統傳遞金鑰。限制檔案權限，並保留既有設定備份。
+2. 在兩台各自執行 `uv run --script scripts/manage_memory_mcp_proxy.py pair-info --group <群組>`。確認兩端 `key_id` 相同，並透過獨立可信管道確認彼此的 `fingerprint`。
+3. 在兩端分別執行 `uv run --script scripts/manage_memory_mcp_proxy.py pair-info --group <群組> --peer <對端指紋>`，比較兩端 `sas`。SAS 僅由公開指紋計算，不能代替獨立核實指紋及 key_id。
+4. 僅在以上資料均吻合時，兩端各自執行 `uv run --script scripts/manage_memory_mcp_proxy.py pair-approve --peer <對端指紋> --sas '<六位數>' --name '<設備名稱>'`。拒絕時不執行核准；先前已核准的設備須用既有信任管理機制撤銷。加 `--dry-run` 可預覽而不寫入。兩端均須核准，然後檢查同步狀態。
+
+Windows PowerShell 可使用相同 `uv run --script` 命令與路徑分隔符。輸出只包含指紋、key_id 及 SAS，不包含金鑰內容。
 
 ## 驗證
 
