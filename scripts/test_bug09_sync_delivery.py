@@ -104,6 +104,52 @@ class TestSyncDelivery(unittest.TestCase):
             self.assertTrue(self.sync())
             self.assertEqual(self.nodes[0].last_sync_stats['outgoing_portable'], 0)
 
+    def test_slow_receiver_within_ack_timeout_is_success(self):
+        """Windows 實測：接收端套用數百個檔案需 12～23 秒，ACK 等待時間不足會被誤判為失敗並每次重送。"""
+        path = self.roots[0] / 'scripts/demo.py'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('portable content', encoding='utf-8')
+        real = self.nodes[1]._unpack_portable_files_server
+        def slow(*a, **k):
+            import time
+            time.sleep(1.0)
+            return real(*a, **k)
+        with mock.patch.object(self.nodes[1], '_unpack_portable_files_server', side_effect=slow):
+            with mock.patch.dict(os.environ, {'MEMORY_MCP_SYNC_ACK_TIMEOUT_S': '0.3'}):
+                self.assertFalse(self.sync())
+            with mock.patch.dict(os.environ, {'MEMORY_MCP_SYNC_ACK_TIMEOUT_S': '5'}):
+                self.assertTrue(self.sync())
+        self.assertTrue(self.sync())
+        self.assertEqual(self.nodes[0].last_sync_stats['outgoing_portable'], 0)
+
+    def test_ack_timeout_default_is_generous_and_blank_uses_default(self):
+        from mesh.daemon import _sync_ack_timeout_s
+        with mock.patch.dict(os.environ, {'MEMORY_MCP_SYNC_ACK_TIMEOUT_S': ''}):
+            self.assertGreaterEqual(_sync_ack_timeout_s(), 120)
+        with mock.patch.dict(os.environ, {'MEMORY_MCP_SYNC_ACK_TIMEOUT_S': '45'}):
+            self.assertEqual(_sync_ack_timeout_s(), 45)
+        with mock.patch.dict(os.environ, {'MEMORY_MCP_SYNC_ACK_TIMEOUT_S': 'abc'}):
+            self.assertGreaterEqual(_sync_ack_timeout_s(), 120)
+
+    def test_slow_sender_packaging_is_not_dropped_by_receiver(self):
+        """Windows 實測根因：發送端打包數百個檔案超過 20 秒，接收端等待推送逾時即默默關閉連線，
+        發送端收不到 ACK；舊程式不檢查 ACK 而誤報成功並每次重送。接收端等待推送須使用可設定的寬裕時間。"""
+        path = self.roots[0] / 'scripts/demo.py'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('portable content', encoding='utf-8')
+        real = self.nodes[0]._package_portable_files
+        def slow(*a, **k):
+            import time
+            time.sleep(1.0)
+            return real(*a, **k)
+        with mock.patch.object(self.nodes[0], '_package_portable_files', side_effect=slow):
+            with mock.patch.dict(os.environ, {'MEMORY_MCP_SYNC_ACK_TIMEOUT_S': '0.3'}):
+                self.assertFalse(self.sync())
+            with mock.patch.dict(os.environ, {'MEMORY_MCP_SYNC_ACK_TIMEOUT_S': '5'}):
+                self.assertTrue(self.sync())
+        self.assertTrue(self.sync())
+        self.assertEqual(self.nodes[0].last_sync_stats['outgoing_portable'], 0)
+
     def test_receiver_rejecting_content_does_not_acknowledge_success(self):
         path = self.roots[0] / 'skills/demo/SKILL.md'
         path.parent.mkdir(parents=True, exist_ok=True)

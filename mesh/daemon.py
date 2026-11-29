@@ -113,6 +113,26 @@ def get_cluster_token(security_root: Path) -> bytes:
     return value
 
 
+DEFAULT_SYNC_ACK_TIMEOUT_S = 120.0
+
+
+def _sync_ack_timeout_s() -> float:
+    """同步交握中等待對端的秒數：發送端等 ACK、接收端等推送封包（BUG-09）。
+
+    Windows 實測接收端套用數百個可攜檔案需 12～23 秒（每檔原子寫入與備份），
+    原本固定 10 秒會把仍在處理中的對端誤判為失敗而每次重送。
+    以 MEMORY_MCP_SYNC_ACK_TIMEOUT_S 設定，預設 120 秒；未設定、空白或無效值採用預設，範圍 1～3600。
+    """
+    raw = os.environ.get("MEMORY_MCP_SYNC_ACK_TIMEOUT_S", "")
+    try:
+        value = float(raw) if raw.strip() else DEFAULT_SYNC_ACK_TIMEOUT_S
+    except ValueError:
+        return DEFAULT_SYNC_ACK_TIMEOUT_S
+    if value != value:
+        return DEFAULT_SYNC_ACK_TIMEOUT_S
+    return max(0.1, min(3600.0, value))
+
+
 def send_framed_msg(sock: socket.socket, data: bytes) -> None:
     """發送長度前綴封包 (4 bytes big-endian + data)"""
     sock.sendall(len(data).to_bytes(4, byteorder="big") + data)
@@ -1117,7 +1137,7 @@ class MeshDaemon:
             send_framed_msg(conn, self.transport.encrypt_payload(sender_fp, resp_payload))
             self.last_sync_stats["outgoing_skills"] += len(server_skills_packages)
 
-            raw_push = recv_framed_msg(conn, timeout=20.0)
+            raw_push = recv_framed_msg(conn, timeout=_sync_ack_timeout_s())  # 發送端打包可能很慢（Windows 實測逾 20 秒），等待推送不可過短（BUG-09）
             if raw_push:
                 _, push_payload = self.transport.decrypt_payload(raw_push)
                 if push_payload.get("type") == "delta_push":
@@ -1294,7 +1314,7 @@ class MeshDaemon:
                 out_skill_names = {r.split("/")[1] for r in packaged_paths if r.startswith("skills/") and len(r.split("/")) >= 2}
                 self.last_sync_stats["outgoing_skills"] += len(out_skill_names)
 
-            raw_ack = recv_framed_msg(sock, timeout=10.0)
+            raw_ack = recv_framed_msg(sock, timeout=_sync_ack_timeout_s())
             if not raw_ack:
                 return False
             ack_sender, ack = self.transport.decrypt_payload(raw_ack)
