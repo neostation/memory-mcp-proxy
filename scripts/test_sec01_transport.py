@@ -29,7 +29,7 @@ class TestAuthenticatedTransport(unittest.TestCase):
         one = self.a.encrypt_payload('BBBB2222', {'message': 'hello'})
         two = self.a.encrypt_payload('BBBB2222', {'message': 'hello'})
         self.assertNotEqual(one, two)
-        self.assertEqual(json.loads(one)['version'], 2)
+        self.assertEqual(json.loads(one)['version'], 3)
         self.assertEqual(self.b.decrypt_payload(one), ('AAAA1111', {'message': 'hello'}))
 
     def test_tampering_and_replay_rejected(self):
@@ -64,7 +64,7 @@ class TestAuthenticatedTransport(unittest.TestCase):
 
     def test_header_and_nonce_tampering_rejected(self):
         raw = self.a.encrypt_payload('BBBB2222', {'message': 'headers'})
-        for field, value in (('from', 'CCCC3333'), ('to', 'CCCC3333'), ('version', 3), ('nonce', '00' * 12)):
+        for field, value in (('from', 'CCCC3333'), ('to', 'CCCC3333'), ('version', 4), ('nonce', '00' * 12), ('timestamp', 1)):
             with self.subTest(field=field):
                 env = json.loads(raw); env[field] = value
                 with self.assertRaises((ValueError, PermissionError)):
@@ -93,6 +93,7 @@ class TestAuthenticatedTransport(unittest.TestCase):
         stream = hashlib.sha256(key + tag.encode()).digest()
         cipher = bytes(x ^ stream[i % len(stream)] for i, x in enumerate(data))
         legacy = json.dumps({'from':'AAAA1111','to':'BBBB2222','tag':tag,'cipher':cipher.hex()}).encode()
+        self.b.allow_untimed = True
         self.assertEqual(self.b.decrypt_payload(legacy)[1], {'legacy': True})
         self.b.allow_legacy_receive = False
         with self.assertRaises(ValueError): self.b.decrypt_payload(legacy)
