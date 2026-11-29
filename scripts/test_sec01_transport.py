@@ -75,6 +75,17 @@ class TestAuthenticatedTransport(unittest.TestCase):
             transport = SecureTransport(self.b.pairing_mgr, b'test cluster token')
             self.assertFalse(transport.allow_legacy_receive)
 
+    def test_missing_cryptography_reports_clear_error(self):
+        code = ("import sys; from pathlib import Path; sys.path.insert(0, 'scripts'); "
+                "from memory_mcp_proxy import _load_mesh_support; "
+                "print(_load_mesh_support(Path(sys.argv[1])) is None)")
+        result = subprocess.run([sys.executable, '-S', '-c', code, self.temp.name],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn('True', result.stdout)
+        self.assertIn('P2P 無法啟動', result.stderr)
+        self.assertIn('cryptography', result.stderr)
+
     def test_legacy_receive_can_be_disabled(self):
         data = json.dumps({'legacy': True}).encode()
         key = self.a.derive_session_key('BBBB2222')

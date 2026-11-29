@@ -24,10 +24,14 @@ import sqlite3
 from contextlib import closing
 from typing import Any, Mapping, Optional
 
-from cryptography.exceptions import InvalidTag
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+try:
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+except ImportError as exc:
+    print("錯誤：P2P 無法啟動；缺少 cryptography，請在執行環境安裝 cryptography>=42。", file=sys.stderr)
+    raise ImportError("P2P 無法啟動：缺少 cryptography>=42") from exc
 from security.pairing import DevicePairingManager
 
 class SecureTransport:

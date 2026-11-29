@@ -20,7 +20,7 @@ C:\path\to\memory-proxy-venv\Scripts\python.exe -m pip install 'cryptography>=42
 C:\path\to\memory-proxy-venv\Scripts\python.exe scripts\memory_mcp_proxy.py --help
 ```
 
-Proxy 入口目前的 `uv run --script` 宣告尚未包含此依賴；不可假設虛擬環境的套件會自動進入 uv 隔離環境。部署時須選用已安裝依賴的 Python，並先確認 mesh 可載入。
+Proxy 的 `uv run --script` 入口亦宣告此依賴；首次執行需要 uv 能取得套件。若直接以 Python 啟動，必須使用已安裝依賴的環境。缺少依賴時會在標準錯誤明確報告 P2P 無法啟動。
 
 新版只傳送 v2 AES-GCM 封包；過渡期預設可接收舊版封包，但舊版節點無法讀取 v2 封包。所有裝置升級後設定 `MEMORY_MCP_ALLOW_LEGACY=0` 關閉舊版接收。舊格式具有已知加密弱點且不提供可靠防重放，不應視為安全通道。
 
