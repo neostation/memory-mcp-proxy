@@ -188,15 +188,14 @@ def _is_portable_rel_path(rel_posix: str, *, include_skills: bool = False) -> bo
 
 
 def _normalize_portable_bytes_for_sync(rel_posix: str, raw: bytes) -> bytes:
-    """正規化跨裝置同步比較用位元組：剝除本機專屬路徑區塊，使內容合併與雜湊不受裝置路徑差異干擾。"""
+    """以 LF 及本機區塊佔位符統一 Markdown 的雜湊、基準與三方合併輸入。"""
     if not rel_posix.lower().endswith(".md"):
         return raw
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         return raw
-    if not _LOCAL_PATHS_BLOCK_RE.search(text):
-        return raw
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     return _LOCAL_PATHS_BLOCK_RE.sub(_LOCAL_PATHS_PLACEHOLDER, text).encode("utf-8")
 
 
