@@ -685,8 +685,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "project_scaffold",
         "description": (
-            "Initialize missing Harness foundation files (init.sh, init.py, feature_list.json, progress.md, .herdr/handoff.md) "
-            "in a project directory without overwriting existing files, and add .herdr/ to .gitignore."
+            "Initialize missing Harness foundation files (init.sh, init.py, feature_list.json, progress.md) "
+            "in a project directory without overwriting existing files. With herdr=true also creates .herdr/handoff.md and ignores .herdr/."
         ),
         "inputSchema": {
             "type": "object",
@@ -698,6 +698,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "dry_run": {
                     "type": "boolean",
                     "description": "If true, report missing vs existing files without writing.",
+                },
+                "herdr": {
+                    "type": "boolean",
+                    "description": "Set true only when the caller runs inside Herdr (HERDR_ENV=1); enables .herdr/handoff.md and .gitignore handling.",
                 },
             },
             "required": ["project_root"],
@@ -713,6 +717,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "project_root": {
                     "type": "string",
                     "description": "Project directory path to inspect.",
+                },
+                "herdr": {
+                    "type": "boolean",
+                    "description": "Set true only when the caller runs inside Herdr (HERDR_ENV=1); also requires .herdr/handoff.md.",
                 },
             },
             "required": ["project_root"],
@@ -2442,7 +2450,9 @@ class MemoryProxyService:
 
     def _tool_project_health(self, args: Mapping[str, Any]) -> dict[str, Any]:
         project_dir = self._resolve_project_dir(args.get("project_root"))
-        required = ("init.sh", "init.py", "feature_list.json", "progress.md", HERDR_HANDOFF_REL)
+        required = ("init.sh", "init.py", "feature_list.json", "progress.md")
+        if args.get("herdr") is True:
+            required += (HERDR_HANDOFF_REL,)
         present = [name for name in required if (project_dir / name).exists()]
         missing = [name for name in required if not (project_dir / name).exists()]
         matcher = AgentIgnoreMatcher(self.agents_home, project_root=project_dir)
@@ -2508,9 +2518,13 @@ class MemoryProxyService:
                 if is_exec and os.name != "nt":
                     os.chmod(target, 0o755)
         # .herdr/handoff.md：目錄為符號連結時拒絕建立，避免寫到專案外。
+        # 僅在 Herdr 內（呼叫端傳 herdr=true）才處理；proxy 為常駐服務，無法自行判斷呼叫端環境。
+        use_herdr = args.get("herdr") is True
         herdr_dir = project_dir / ".herdr"
         handoff = project_dir / HERDR_HANDOFF_REL
-        if handoff.exists() or handoff.is_symlink():
+        if not use_herdr:
+            pass
+        elif handoff.exists() or handoff.is_symlink():
             existing.append(HERDR_HANDOFF_REL)
         elif herdr_dir.is_symlink():
             raise JSONRPCError(-32602, f"Refusing symlink directory: {herdr_dir}")
@@ -2524,7 +2538,7 @@ class MemoryProxyService:
         # .gitignore：只附加缺少的 .herdr/ 條目，不改動既有內容；符號連結則略過。
         gitignore = project_dir / ".gitignore"
         gitignore_updated = False
-        if not gitignore.is_symlink():
+        if use_herdr and not gitignore.is_symlink():
             current = gitignore.read_text(encoding="utf-8") if gitignore.is_file() else ""
             lines = {ln.strip() for ln in current.splitlines()}
             if not lines & {".herdr", ".herdr/", "/.herdr", "/.herdr/"}:

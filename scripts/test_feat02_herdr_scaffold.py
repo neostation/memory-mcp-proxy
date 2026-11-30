@@ -22,6 +22,7 @@ class TestHerdrScaffold(unittest.TestCase):
         self.svc.agents_home.mkdir()
 
     def scaffold(self, **args):
+        args.setdefault("herdr", True)
         r = MemoryProxyService._tool_project_scaffold(self.svc, {"project_root": str(self.proj), **args})
         return json.loads(r["content"][0]["text"])
 
@@ -61,11 +62,20 @@ class TestHerdrScaffold(unittest.TestCase):
             self.scaffold()
         self.assertEqual(list(outside.iterdir()), [])
 
-    def test_health_reports_missing_handoff(self):
+    def test_without_herdr_flag_nothing_is_created(self):
+        out = self.scaffold(herdr=False)
+        self.assertNotIn(".herdr/handoff.md", out["created"])
+        self.assertFalse(out["gitignore_updated"])
+        self.assertFalse((self.proj / ".herdr").exists())
+        self.assertFalse((self.proj / ".gitignore").exists())
         r = MemoryProxyService._tool_project_health(self.svc, {"project_root": str(self.proj)})
+        self.assertNotIn(".herdr/handoff.md", json.loads(r["content"][0]["text"])["missing"])
+
+    def test_health_reports_missing_handoff(self):
+        r = MemoryProxyService._tool_project_health(self.svc, {"project_root": str(self.proj), "herdr": True})
         self.assertIn(".herdr/handoff.md", json.loads(r["content"][0]["text"])["missing"])
         self.scaffold()
-        r = MemoryProxyService._tool_project_health(self.svc, {"project_root": str(self.proj)})
+        r = MemoryProxyService._tool_project_health(self.svc, {"project_root": str(self.proj), "herdr": True})
         self.assertIn(".herdr/handoff.md", json.loads(r["content"][0]["text"])["present"])
 
 
