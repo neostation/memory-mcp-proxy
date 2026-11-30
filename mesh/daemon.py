@@ -26,6 +26,7 @@ import re
 import select
 import shutil
 import socket
+import stat
 import sys
 import tempfile
 import threading
@@ -349,10 +350,52 @@ class MeshDaemon:
             "outgoing_skills": 0,
             "incoming_portable": 0,
             "outgoing_portable": 0,
+            "outgoing_portable_applied": 0,
+            "outgoing_portable_failed": 0,
+            "outgoing_portable_deferred": 0,
+            "outgoing_portable_unverified": 0,
             "merged_auto": 0,
             "conflicts": [],
             "conflict_copies": [],
         }
+
+    def _retry_file(self) -> Path:
+        scope = hashlib.sha256(str(self.key_id or "default").encode()).hexdigest()[:16]
+        return self.memory_root / f".sync_retry_{scope}.json"
+
+    def _read_retry_state(self) -> dict[str, Any]:
+        path = self._retry_file()
+        with journal_append_lock(path):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else {}
+            except FileNotFoundError:
+                return {}
+
+    def _record_retry_result(self, peer: str, paths: Mapping[str, str], failures: list[dict[str, str]]) -> None:
+        """只保存路徑雜湊與公開狀態；檔案鎖避免多行程覆蓋彼此的重試資料。"""
+        path = self._retry_file()
+        failure_by_hash = {f["path_hash"]: f for f in failures}
+        with journal_append_lock(path):
+            try:
+                state = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(state, dict):
+                    raise ValueError("invalid retry state")
+            except FileNotFoundError:
+                state = {}
+            records = state.setdefault(peer.upper(), {})
+            now = time.time()
+            for path_hash, content_hash in paths.items():
+                failure = failure_by_hash.get(path_hash)
+                if failure is None:
+                    records.pop(path_hash, None)
+                    continue
+                previous = records.get(path_hash, {})
+                attempt = min(int(previous.get("attempt", 0)) + 1, 8) if previous.get("sha256") == content_hash else 1
+                records[path_hash] = {"sha256": content_hash, "attempt": attempt,
+                                      "retry_after": now + min(3600, 60 * (2 ** (attempt - 1))),
+                                      "stage": failure["stage"], "error_type": failure["error_type"]}
+            _atomic_write_bytes(path, json.dumps(state, ensure_ascii=True, sort_keys=True).encode())
 
     def ensure_observations_exported(self) -> int:
         db_file = self.memory_root / "memory.db"
@@ -651,7 +694,7 @@ class MeshDaemon:
         local_manifest: Mapping[str, Mapping[str, Any]],
         peer_manifest: Optional[Mapping[str, Mapping[str, Any]]],
         peer_fp: str,
-    ) -> tuple[int, list[str], int, list[str], list[str], int, dict[str, dict[str, int]]]:
+    ) -> tuple[int, list[str], int, list[str], list[str], int, dict[str, dict[str, int]], list[dict[str, str]]]:
         """Client 端結合 Vector Clock + Git 三方分析合併 + Syncthing .sync-conflict 處理差異檔。"""
         peer_blobs: dict[str, bytes] = {}
         if b64_pkg:
@@ -667,7 +710,8 @@ class MeshDaemon:
                         if _is_portable_rel_path(rel_posix, include_skills=True):
                             peer_blobs[rel_posix] = zf.read(member)
             except Exception:
-                peer_blobs = {}
+                # 整份封包毀損時不能宣稱成功同步。
+                raise
 
         timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         backup_dir = self.memory_root / "backups" / f"p2p_sync_{timestamp}"
@@ -681,108 +725,120 @@ class MeshDaemon:
         push_back_paths: list[str] = []
         updated_vcs: dict[str, dict[str, int]] = {}
 
+        incoming_failures: list[dict[str, str]] = []
         for rel, remote_bytes in sorted(peer_blobs.items()):
-            if self._contains_secret(remote_bytes):
-                continue
-            dest_file = self._resolve_local_portable_path(rel)
-            root_guard = self.skills_root.resolve() if rel.startswith("skills/") else self.agents_root.resolve()
-            if not str(dest_file).startswith(str(root_guard)):
-                continue
-
-            l_vc = dict(local_manifest.get(rel, {}).get("vc", {}))
-            p_vc = dict((peer_manifest or {}).get(rel, {}).get("vc", {}))
-            remote_norm = _normalize_portable_bytes_for_sync(rel, remote_bytes)
-
-            if not dest_file.is_file():
-                final_bytes = _restore_local_paths_block(rel, remote_norm, None)
-                _atomic_write_bytes(dest_file, final_bytes)
-                self._write_merge_base(rel, remote_norm)
-                self._update_vector_clock_record(rel, remote_norm, p_vc or {peer_fp: 1})
-                incoming_count += 1
-                if rel.startswith("skills/") and len(rel.split("/")) >= 2:
-                    incoming_skill_names.add(rel.split("/")[1])
-                continue
-
-            local_bytes = dest_file.read_bytes()
-            local_norm = _normalize_portable_bytes_for_sync(rel, local_bytes)
-            if local_norm == remote_norm:
-                merged_vc = _merge_vector_clocks(l_vc, p_vc, local_fp) if l_vc != p_vc else (l_vc or p_vc)
-                self._write_merge_base(rel, local_norm)
-                if merged_vc:
-                    self._update_vector_clock_record(rel, local_norm, merged_vc)
-                continue
-
-            # 1. 先比對 Vector Clock（僅單方更新直接 Fast-Forward，無需三方合併也不怕時鐘誤差）
-            vc_order = _compare_vector_clocks(l_vc, p_vc)
-            if vc_order == "remote_newer":
-                final_bytes = _restore_local_paths_block(rel, remote_norm, local_bytes)
-                b_dst = backup_dir / rel
-                b_dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(str(dest_file), str(b_dst))
-                _atomic_write_bytes(dest_file, final_bytes)
-                self._write_merge_base(rel, remote_norm)
-                self._update_vector_clock_record(rel, remote_norm, p_vc)
-                incoming_count += 1
-                if rel.startswith("skills/") and len(rel.split("/")) >= 2:
-                    incoming_skill_names.add(rel.split("/")[1])
-                continue
-            if vc_order == "local_newer":
-                push_back_paths.append(rel)
-                updated_vcs[rel] = l_vc
-                continue
-
-            # 2. 雙邊併發分歧（concurrent）：嘗試 Git 式三方自動合併，失敗改以 Syncthing 衝突副本保底
-            is_text = Path(rel).suffix.casefold() in _TEXT_MERGE_SUFFIXES
-            if is_text:
-                try:
-                    local_text = local_norm.decode("utf-8")
-                    remote_text = remote_norm.decode("utf-8")
-                except UnicodeDecodeError:
-                    is_text = False
-
-            if is_text:
-                base_text = self._read_merge_base(rel)
-                if base_text is not None:
-                    base_text = _normalize_portable_bytes_for_sync(rel, base_text.encode("utf-8")).decode("utf-8")
-                res = three_way_merge_text(base_text, local_text, remote_text)
-                if not res.has_conflict:
-                    merged_norm_bytes = res.merged_text.encode("utf-8")
-                    merged_vc = _merge_vector_clocks(l_vc, p_vc, local_fp)
-                    if res.strategy == "ff_local":
-                        self._update_vector_clock_record(rel, local_norm, merged_vc)
-                        push_back_paths.append(rel)
-                        updated_vcs[rel] = merged_vc
-                    elif res.strategy == "ff_remote":
-                        final_bytes = _restore_local_paths_block(rel, remote_norm, local_bytes)
-                        b_dst = backup_dir / rel
-                        b_dst.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(str(dest_file), str(b_dst))
-                        _atomic_write_bytes(dest_file, final_bytes)
-                        self._write_merge_base(rel, remote_norm)
-                        self._update_vector_clock_record(rel, remote_norm, merged_vc)
-                        incoming_count += 1
-                        if rel.startswith("skills/") and len(rel.split("/")) >= 2:
-                            incoming_skill_names.add(rel.split("/")[1])
-                        updated_vcs[rel] = merged_vc
-                    else:  # auto_merged
-                        final_bytes = _restore_local_paths_block(rel, merged_norm_bytes, local_bytes)
-                        b_dst = backup_dir / rel
-                        b_dst.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(str(dest_file), str(b_dst))
-                        _atomic_write_bytes(dest_file, final_bytes)
-                        self._update_vector_clock_record(rel, merged_norm_bytes, merged_vc)
-                        incoming_count += 1
-                        merged_auto_count += 1
-                        if rel.startswith("skills/") and len(rel.split("/")) >= 2:
-                            incoming_skill_names.add(rel.split("/")[1])
-                        push_back_paths.append(rel)
-                        updated_vcs[rel] = merged_vc
+            try:
+                if self._contains_secret(remote_bytes):
+                    raise ValueError("protected content")
+                dest_file = self._resolve_local_portable_path(rel)
+                root_guard = self.skills_root.resolve() if rel.startswith("skills/") else self.agents_root.resolve()
+                if not str(dest_file).startswith(str(root_guard)):
                     continue
 
-            # 3. 真衝突（無法自動合併或二進位檔）：主檔保持本機完整可用，另存 Syncthing 衝突副本
-            c_path = self._write_conflict_copy(dest_file, remote_bytes, peer_fp, timestamp)
-            conflicts.append(rel)
-            conflict_copies.append(str(c_path))
+                l_vc = dict(local_manifest.get(rel, {}).get("vc", {}))
+                p_vc = dict((peer_manifest or {}).get(rel, {}).get("vc", {}))
+                remote_norm = _normalize_portable_bytes_for_sync(rel, remote_bytes)
+
+                try:
+                    local_stat = dest_file.stat()
+                except FileNotFoundError:
+                    local_stat = None
+                if local_stat is not None and not stat.S_ISREG(local_stat.st_mode):
+                    raise ValueError("target is not a regular file")
+                if local_stat is None:
+                    final_bytes = _restore_local_paths_block(rel, remote_norm, None)
+                    _atomic_write_bytes(dest_file, final_bytes)
+                    self._update_vector_clock_record(rel, remote_norm, p_vc or {peer_fp: 1})
+                    self._write_merge_base(rel, remote_norm)
+                    incoming_count += 1
+                    if rel.startswith("skills/") and len(rel.split("/")) >= 2:
+                        incoming_skill_names.add(rel.split("/")[1])
+                    continue
+
+                local_bytes = dest_file.read_bytes()
+                local_norm = _normalize_portable_bytes_for_sync(rel, local_bytes)
+                if local_norm == remote_norm:
+                    merged_vc = _merge_vector_clocks(l_vc, p_vc, local_fp) if l_vc != p_vc else (l_vc or p_vc)
+                    if merged_vc:
+                        self._update_vector_clock_record(rel, local_norm, merged_vc)
+                    self._write_merge_base(rel, local_norm)
+                    continue
+
+                # 1. 先比對 Vector Clock（僅單方更新直接 Fast-Forward，無需三方合併也不怕時鐘誤差）
+                vc_order = _compare_vector_clocks(l_vc, p_vc)
+                if vc_order == "remote_newer":
+                    final_bytes = _restore_local_paths_block(rel, remote_norm, local_bytes)
+                    b_dst = backup_dir / rel
+                    b_dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(str(dest_file), str(b_dst))
+                    _atomic_write_bytes(dest_file, final_bytes)
+                    self._update_vector_clock_record(rel, remote_norm, p_vc)
+                    self._write_merge_base(rel, remote_norm)
+                    incoming_count += 1
+                    if rel.startswith("skills/") and len(rel.split("/")) >= 2:
+                        incoming_skill_names.add(rel.split("/")[1])
+                    continue
+                if vc_order == "local_newer":
+                    push_back_paths.append(rel)
+                    updated_vcs[rel] = l_vc
+                    continue
+
+                # 2. 雙邊併發分歧（concurrent）：嘗試 Git 式三方自動合併，失敗改以 Syncthing 衝突副本保底
+                is_text = Path(rel).suffix.casefold() in _TEXT_MERGE_SUFFIXES
+                if is_text:
+                    try:
+                        local_text = local_norm.decode("utf-8")
+                        remote_text = remote_norm.decode("utf-8")
+                    except UnicodeDecodeError:
+                        is_text = False
+
+                if is_text:
+                    base_text = self._read_merge_base(rel)
+                    if base_text is not None:
+                        base_text = _normalize_portable_bytes_for_sync(rel, base_text.encode("utf-8")).decode("utf-8")
+                    res = three_way_merge_text(base_text, local_text, remote_text)
+                    if not res.has_conflict:
+                        merged_norm_bytes = res.merged_text.encode("utf-8")
+                        merged_vc = _merge_vector_clocks(l_vc, p_vc, local_fp)
+                        if res.strategy == "ff_local":
+                            self._update_vector_clock_record(rel, local_norm, merged_vc)
+                            push_back_paths.append(rel)
+                            updated_vcs[rel] = merged_vc
+                        elif res.strategy == "ff_remote":
+                            final_bytes = _restore_local_paths_block(rel, remote_norm, local_bytes)
+                            b_dst = backup_dir / rel
+                            b_dst.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(str(dest_file), str(b_dst))
+                            _atomic_write_bytes(dest_file, final_bytes)
+                            self._update_vector_clock_record(rel, remote_norm, merged_vc)
+                            self._write_merge_base(rel, remote_norm)
+                            incoming_count += 1
+                            if rel.startswith("skills/") and len(rel.split("/")) >= 2:
+                                incoming_skill_names.add(rel.split("/")[1])
+                            updated_vcs[rel] = merged_vc
+                        else:  # auto_merged
+                            final_bytes = _restore_local_paths_block(rel, merged_norm_bytes, local_bytes)
+                            b_dst = backup_dir / rel
+                            b_dst.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(str(dest_file), str(b_dst))
+                            _atomic_write_bytes(dest_file, final_bytes)
+                            self._update_vector_clock_record(rel, merged_norm_bytes, merged_vc)
+                            incoming_count += 1
+                            merged_auto_count += 1
+                            if rel.startswith("skills/") and len(rel.split("/")) >= 2:
+                                incoming_skill_names.add(rel.split("/")[1])
+                            push_back_paths.append(rel)
+                            updated_vcs[rel] = merged_vc
+                        continue
+
+                # 3. 真衝突（無法自動合併或二進位檔）：主檔保持本機完整可用，另存 Syncthing 衝突副本
+                c_path = self._write_conflict_copy(dest_file, remote_bytes, peer_fp, timestamp)
+                conflicts.append(rel)
+                conflict_copies.append(str(c_path))
+
+            except Exception as exc:
+                incoming_failures.append({"path_hash": hashlib.sha256(rel.encode("utf-8", errors="surrogatepass")).hexdigest(),
+                                          "stage": "client_reconcile", "error_type": type(exc).__name__})
 
         # 4. 本機有但 Peer 完全沒有的檔案 -> 推送給 Peer
         if peer_manifest is not None:
@@ -800,58 +856,66 @@ class MeshDaemon:
             conflict_copies,
             len(incoming_skill_names),
             updated_vcs,
+            incoming_failures,
         )
 
     def _unpack_portable_files_server(
         self,
         b64_pkg: Optional[str],
         updated_vcs: Optional[Mapping[str, Mapping[str, int]]] = None,
-    ) -> int:
+        *, return_details: bool = False,
+    ) -> Any:
+        """逐檔套用；任何單檔失敗只回報去敏識別，不影響其他檔案。"""
+        report: dict[str, Any] = {"applied": 0, "skipped": 0, "failed_count": 0, "failed": []}
         if not b64_pkg:
-            return 0
+            return report if return_details else 0
         timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         backup_dir = self.memory_root / "backups" / f"p2p_sync_{timestamp}"
-        count = 0
-        stage = "archive_decode"
-        rel_hash = None
-        path_length = None
-        try:
-            raw_zip = base64.b64decode(b64_pkg)
-            with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
-                for member in zf.infolist():
-                    if member.is_dir():
-                        continue
-                    rel_posix = Path(member.filename).as_posix()
-                    rel_hash = hashlib.sha256(rel_posix.encode("utf-8", errors="surrogatepass")).hexdigest()
-                    path_length = None
-                    stage = "path_validation"
+        # 整份封包無法解碼時不能給出成功 ACK。
+        raw_zip = base64.b64decode(b64_pkg, validate=True)
+        with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+            for member in zf.infolist():
+                if member.is_dir():
+                    continue
+                rel_posix = Path(member.filename).as_posix()
+                rel_hash = hashlib.sha256(rel_posix.encode("utf-8", errors="surrogatepass")).hexdigest()
+                path_length = None
+                stage = "path_validation"
+                try:
                     if Path(member.filename).is_absolute() or ".." in Path(member.filename).parts:
-                        raise ValueError("同步封包包含無效路徑")
+                        raise ValueError("invalid path")
                     if not _is_portable_rel_path(rel_posix, include_skills=True):
-                        raise ValueError("同步封包包含不允許的路徑")
+                        raise ValueError("unsupported path")
                     stage = "path_resolution"
                     dest_file = self._resolve_local_portable_path(rel_posix)
                     path_length = len(str(dest_file))
                     root_guard = self.skills_root.resolve() if rel_posix.startswith("skills/") else self.agents_root.resolve()
-                    if not str(dest_file).startswith(str(root_guard)):
-                        raise ValueError("同步封包路徑超出根目錄")
+                    if not dest_file.is_relative_to(root_guard):
+                        raise ValueError("path outside sync root")
                     stage = "archive_read"
                     data = zf.read(member)
                     stage = "secret_check"
                     if self._contains_secret(data):
-                        raise ValueError("同步封包含受保護內容")
+                        raise ValueError("protected content")
                     remote_norm = _normalize_portable_bytes_for_sync(rel_posix, data)
                     local_original: Optional[bytes] = None
                     stage = "existing_file"
-                    if dest_file.is_file() and not dest_file.is_symlink():
+                    try:
+                        current_stat = dest_file.stat()
+                    except FileNotFoundError:
+                        current_stat = None
+                    if current_stat is not None:
+                        if not stat.S_ISREG(current_stat.st_mode) or dest_file.is_symlink():
+                            raise ValueError("target is not a regular file")
                         local_original = dest_file.read_bytes()
                         local_norm = _normalize_portable_bytes_for_sync(rel_posix, local_original)
                         if local_norm == remote_norm:
-                            stage = "base_write"
-                            self._write_merge_base(rel_posix, local_norm)
                             if updated_vcs and rel_posix in updated_vcs:
                                 stage = "vector_write"
                                 self._update_vector_clock_record(rel_posix, local_norm, updated_vcs[rel_posix])
+                            stage = "base_write"
+                            self._write_merge_base(rel_posix, local_norm)
+                            report["skipped"] += 1
                             continue
                         stage = "backup"
                         b_dst = backup_dir / rel_posix
@@ -860,21 +924,23 @@ class MeshDaemon:
                     final_bytes = _restore_local_paths_block(rel_posix, remote_norm, local_original)
                     stage = "destination_write"
                     _atomic_write_bytes(dest_file, final_bytes)
-                    stage = "base_write"
-                    self._write_merge_base(rel_posix, remote_norm)
                     if updated_vcs and rel_posix in updated_vcs:
                         stage = "vector_write"
                         self._update_vector_clock_record(rel_posix, remote_norm, updated_vcs[rel_posix])
-                    count += 1
-        except Exception as exc:
-            if os.environ.get("MEMORY_MCP_SYNC_DIAGNOSTICS", "").strip().lower() in ("1", "true", "yes", "on"):
-                print(json.dumps({"event": "mesh_sync_receive_error", "stage": stage,
-                                  "relative_path_sha256": rel_hash, "target_path_length": path_length,
-                                  "error_type": type(exc).__name__, "winerror": getattr(exc, "winerror", None)}),
-                      file=sys.stderr, flush=True)
-            # 接收端未能完整套用封包時不可回覆成功；讓呼叫端關閉連線供對端重試。
-            raise
-        return count
+                    stage = "base_write"
+                    self._write_merge_base(rel_posix, remote_norm)
+                    report["applied"] += 1
+                except Exception as exc:
+                    failure = {"path_hash": rel_hash, "stage": stage,
+                               "error_type": type(exc).__name__}
+                    report["failed"].append(failure)
+                    report["failed_count"] += 1
+                    if os.environ.get("MEMORY_MCP_SYNC_DIAGNOSTICS", "").strip().lower() in ("1", "true", "yes", "on"):
+                        print(json.dumps({"event": "mesh_sync_receive_error", "stage": stage,
+                                          "relative_path_sha256": rel_hash, "target_path_length": path_length,
+                                          "error_type": type(exc).__name__, "winerror": getattr(exc, "winerror", None)}),
+                              file=sys.stderr, flush=True)
+        return report if return_details else report["applied"]
 
     def _package_skill(self, skill_name: str):
         if not skill_name or skill_name in self.EXCLUDED_SKILLS:
@@ -1159,6 +1225,7 @@ class MeshDaemon:
             send_framed_msg(conn, self.transport.encrypt_payload(sender_fp, resp_payload))
             self.last_sync_stats["outgoing_skills"] += len(server_skills_packages)
 
+            portable_result = {"applied": 0, "skipped": 0, "failed_count": 0, "failed": []}
             raw_push = recv_framed_msg(conn, timeout=_sync_ack_timeout_s())  # 發送端打包可能很慢（Windows 實測逾 20 秒），等待推送不可過短（BUG-09）
             if raw_push:
                 _, push_payload = self.transport.decrypt_payload(raw_push)
@@ -1179,17 +1246,18 @@ class MeshDaemon:
                             skills_unpacked += 1
                     self.last_sync_stats["incoming_skills"] += skills_unpacked
 
-                    portable_unpacked = self._unpack_portable_files_server(
+                    portable_result = self._unpack_portable_files_server(
                         push_payload.get("portable_packages"),
                         push_payload.get("updated_vcs"),
+                        return_details=True,
                     )
-                    self.last_sync_stats["incoming_portable"] += portable_unpacked
+                    self.last_sync_stats["incoming_portable"] += portable_result["applied"]
                     if push_payload.get("merged_auto"):
                         self.last_sync_stats["merged_auto"] += int(push_payload["merged_auto"])
                     if push_payload.get("conflicts"):
                         self.last_sync_stats["conflicts"] = list(push_payload["conflicts"])
 
-            send_framed_msg(conn, self.transport.encrypt_payload(sender_fp, {"type": "ack"}))
+            send_framed_msg(conn, self.transport.encrypt_payload(sender_fp, {"type": "ack", "portable_result": portable_result}))
 
         except Exception:
             pass
@@ -1237,6 +1305,12 @@ class MeshDaemon:
             my_event_ids = self._get_all_journal_event_ids()
             my_skills = self._get_local_skills_manifest()
             my_portable = self._get_local_portable_manifest(include_skills=True)
+            retry_state = self._read_retry_state().get(peer_fp.upper(), {})
+            if not isinstance(retry_state, dict):
+                raise ValueError("invalid retry state")
+            local_hashes = {hashlib.sha256(rel.encode("utf-8", errors="surrogatepass")).hexdigest(): rel for rel in my_portable}
+            active_retries = {h: rec for h, rec in retry_state.items() if h in local_hashes and isinstance(rec, dict)
+                              and rec.get("sha256") == my_portable[local_hashes[h]]["sha256"]}
             query_payload = {
                 "type": "watermark_query",
                 "key_id": self.key_id,
@@ -1277,7 +1351,8 @@ class MeshDaemon:
                     skills_unpacked += 1
             self.last_sync_stats["incoming_skills"] += skills_unpacked
 
-            self._seed_identical_bases(my_portable, peer_portable)
+            self._seed_identical_bases({rel: meta for rel, meta in my_portable.items()
+                                       if hashlib.sha256(rel.encode("utf-8", errors="surrogatepass")).hexdigest() not in active_retries}, peer_portable)
             (
                 inc_p,
                 push_back_paths,
@@ -1286,11 +1361,26 @@ class MeshDaemon:
                 conflict_copies,
                 inc_skill_cnt,
                 updated_vcs,
+                incoming_failures,
             ) = self._reconcile_client_portable(
                 incoming_portable_pkg, my_portable, peer_portable, peer_fp,
             )
+            now = time.time()
+            for path_hash, record in active_retries.items():
+                if float(record.get("retry_after", 0)) <= now:
+                    rel = local_hashes[path_hash]
+                    push_back_paths.append(rel)
+                    updated_vcs.setdefault(rel, dict(my_portable[rel].get("vc", {})))
+            push_back_paths = sorted(set(push_back_paths))
+            deferred = {h for h, rec in active_retries.items() if float(rec.get("retry_after", 0)) > now}
+            push_back_paths = [rel for rel in push_back_paths
+                               if hashlib.sha256(rel.encode("utf-8", errors="surrogatepass")).hexdigest() not in deferred]
+            self.last_sync_stats["outgoing_portable_deferred"] = len(deferred)
             self.last_sync_stats["incoming_portable"] += inc_p
             self.last_sync_stats["incoming_skills"] += inc_skill_cnt
+            self.last_sync_stats["incoming_portable_failed"] = len(incoming_failures)
+            self.last_sync_stats["incoming_access_denied"] = sum(f["error_type"] == "PermissionError" for f in incoming_failures)
+            self.last_sync_stats["incoming_portable_failures"] = incoming_failures
             self.last_sync_stats["merged_auto"] += merged_auto
             self.last_sync_stats["conflicts"] = conflicts
             self.last_sync_stats["conflict_copies"] = conflict_copies
@@ -1331,10 +1421,6 @@ class MeshDaemon:
                 "conflicts": conflicts,
             }
             send_framed_msg(sock, self.transport.encrypt_payload(peer_fp, push_payload))
-            if client_portable_pkg:
-                self.last_sync_stats["outgoing_portable"] += len(packaged_paths)
-                out_skill_names = {r.split("/")[1] for r in packaged_paths if r.startswith("skills/") and len(r.split("/")) >= 2}
-                self.last_sync_stats["outgoing_skills"] += len(out_skill_names)
 
             raw_ack = recv_framed_msg(sock, timeout=_sync_ack_timeout_s())
             if not raw_ack:
@@ -1342,6 +1428,47 @@ class MeshDaemon:
             ack_sender, ack = self.transport.decrypt_payload(raw_ack)
             if ack_sender.upper() != peer_fp.upper() or ack.get("type") != "ack":
                 return False
+            paths = packaged_paths if client_portable_pkg else set()
+            path_map = {hashlib.sha256(rel.encode("utf-8", errors="surrogatepass")).hexdigest(): rel for rel in paths}
+            result = ack.get("portable_result")
+            if result is None:
+                # 舊版 ACK 沒有逐檔結果；接受連線，但不能聲稱任何檔案已落地。
+                self.last_sync_stats["outgoing_portable_unverified"] = len(paths)
+            else:
+                if not isinstance(result, dict):
+                    return False
+                applied, skipped, failed_count = (result.get(k) for k in ("applied", "skipped", "failed_count"))
+                failures = result.get("failed")
+                if (any(type(v) is not int or v < 0 for v in (applied, skipped, failed_count))
+                    or not isinstance(failures, list) or len(failures) != failed_count
+                    or applied + skipped + failed_count != len(paths)):
+                    return False
+                failure_hashes = set()
+                for item in failures:
+                    if (not isinstance(item, dict) or item.get("path_hash") not in path_map
+                        or not isinstance(item.get("stage"), str) or not re.fullmatch(r"[a-z_]{1,40}", item["stage"])
+                        or not isinstance(item.get("error_type"), str) or not re.fullmatch(r"[A-Za-z_]{1,60}", item["error_type"])):
+                        return False
+                    failure_hashes.add(item["path_hash"])
+                if len(failure_hashes) != failed_count:
+                    return False
+                if path_map:
+                    self._record_retry_result(peer_fp, {h: my_portable[rel]["sha256"] for h, rel in path_map.items()}, failures)
+                self.last_sync_stats["outgoing_portable"] = applied
+                self.last_sync_stats["outgoing_portable_applied"] = applied
+                self.last_sync_stats["outgoing_portable_skipped"] = skipped
+                self.last_sync_stats["outgoing_portable_failures"] = failures
+                if not skipped:
+                    self.last_sync_stats["outgoing_skills"] += len({rel.split("/")[1] for h, rel in path_map.items() if h not in failure_hashes and rel.startswith("skills/") and len(rel.split("/")) >= 3})
+            current = self._read_retry_state().get(peer_fp.upper(), {})
+            current = {h: rec for h, rec in current.items() if h in local_hashes and isinstance(rec, dict)
+                       and rec.get("sha256") == my_portable[local_hashes[h]]["sha256"]}
+            self.last_sync_stats["outgoing_portable_failed"] = len(current)
+            self.last_sync_stats["outgoing_access_denied"] = sum(rec.get("error_type") == "PermissionError" for rec in current.values())
+            self.last_sync_stats["outgoing_portable_failures"] = [
+                {"path_hash": h, "stage": rec.get("stage"), "error_type": rec.get("error_type")}
+                for h, rec in sorted(current.items())
+            ]
             self._last_sync_times[peer_fp] = time.time()
             return True
 

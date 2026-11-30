@@ -1204,6 +1204,7 @@ class BackgroundP2PSyncManager:
                 }
                 send_framed_msg(conn, daemon.transport.encrypt_payload(sender_fp, resp_payload))
 
+                portable_result = {"applied": 0, "skipped": 0, "failed_count": 0, "failed": []}
                 raw_push = recv_framed_msg(conn, timeout=20.0)
                 if raw_push:
                     _, push_payload = daemon.transport.decrypt_payload(raw_push)
@@ -1221,12 +1222,13 @@ class BackgroundP2PSyncManager:
                         for s_name, s_b64 in incoming_skills.items():
                             daemon._unpack_skill(s_name, s_b64)
 
-                        daemon._unpack_portable_files_server(
+                        portable_result = daemon._unpack_portable_files_server(
                             push_payload.get("portable_packages"),
                             push_payload.get("updated_vcs"),
+                            return_details=True,
                         )
 
-                send_framed_msg(conn, daemon.transport.encrypt_payload(sender_fp, {"type": "ack"}))
+                send_framed_msg(conn, daemon.transport.encrypt_payload(sender_fp, {"type": "ack", "portable_result": portable_result}))
                 self.last_sync_at = _utc_now()
                 self._last_sync_times[f"{daemon.key_id or 'default'}:{sender_fp}"] = time.time()
         except Exception:
@@ -1419,13 +1421,23 @@ class BackgroundP2PSyncManager:
                         cache_key = f"{key_id or 'default'}:{fp}"
                         self._last_sync_times[cache_key] = time.time()
                         self.last_sync_at = _utc_now()
-                        synced_peers.append({
+                        stats = dict(daemon.last_sync_stats)
+                        peer_result = {
                             "fingerprint": fp,
                             "ip": ip,
                             "port": port,
                             "replayed_total": replayed,
-                            "stats": dict(daemon.last_sync_stats),
-                        })
+                            "stats": stats,
+                        }
+                        denied = int(stats.get("outgoing_access_denied", 0)) + int(stats.get("incoming_access_denied", 0))
+                        failed = int(stats.get("outgoing_portable_failed", 0)) + int(stats.get("incoming_portable_failed", 0))
+                        if denied:
+                            peer_result["warning"] = f"{denied} 個檔案因存取被拒未同步，將稍後重試"
+                        elif failed:
+                            peer_result["warning"] = f"{failed} 個檔案尚未同步，將稍後重試"
+                        elif stats.get("outgoing_portable_unverified"):
+                            peer_result["warning"] = f"舊版對端未確認 {stats['outgoing_portable_unverified']} 個檔案是否落地"
+                        synced_peers.append(peer_result)
                     else:
                         failed_peers.append({"fingerprint": fp, "ip": ip, "port": port})
 

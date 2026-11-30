@@ -1,5 +1,6 @@
 """BUG-09：實際傳送與回報必須一致。"""
 import os
+import json
 import socket
 import tempfile
 import threading
@@ -81,8 +82,13 @@ class TestSyncDelivery(unittest.TestCase):
                 raise PermissionError('isolated simulated failure')
             return _atomic_write_bytes(target, data)
         with mock.patch('mesh.daemon._atomic_write_bytes', side_effect=fail_receiver):
-            self.assertFalse(self.sync())
+            self.assertTrue(self.sync())
+            self.assertEqual(self.nodes[0].last_sync_stats['outgoing_portable_failed'], 1)
         self.assertFalse(receiver_file.exists())
+        retry_file = self.nodes[0]._retry_file()
+        state = json.loads(retry_file.read_text(encoding='utf-8'))
+        for record in state['BBBB2222'].values(): record['retry_after'] = 0
+        retry_file.write_text(json.dumps(state), encoding='utf-8')
         self.assertTrue(self.sync())
         self.assertTrue(receiver_file.exists())
         self.assertTrue(self.sync())
@@ -155,4 +161,5 @@ class TestSyncDelivery(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('portable content', encoding='utf-8')
         with mock.patch.object(self.nodes[1], '_contains_secret', return_value=True):
-            self.assertFalse(self.sync())
+            self.assertTrue(self.sync())
+            self.assertEqual(self.nodes[0].last_sync_stats['outgoing_portable_failed'], 1)

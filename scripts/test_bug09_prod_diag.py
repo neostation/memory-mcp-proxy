@@ -38,8 +38,8 @@ class TestSyncDiagnostics(unittest.TestCase):
         with mock.patch.dict(os.environ, {'MEMORY_MCP_SYNC_DIAGNOSTICS': '1'}), \
              mock.patch('mesh.daemon._atomic_write_bytes', side_effect=PermissionError('PRIVATE EXCEPTION TEXT')), \
              redirect_stderr(stream):
-            with self.assertRaises(PermissionError):
-                self.node._unpack_portable_files_server(self.pkg)
+            result = self.node._unpack_portable_files_server(self.pkg, return_details=True)
+            self.assertEqual(result['failed_count'], 1)
         output = stream.getvalue()
         self.assertIn('destination_write', output)
         self.assertIn(hashlib.sha256(self.rel.encode()).hexdigest(), output)
@@ -53,6 +53,6 @@ class TestSyncDiagnostics(unittest.TestCase):
         with mock.patch.dict(os.environ, {'MEMORY_MCP_SYNC_DIAGNOSTICS': '0'}), \
              mock.patch('mesh.daemon._atomic_write_bytes', side_effect=PermissionError('PRIVATE')), \
              redirect_stderr(stream):
-            with self.assertRaises(PermissionError):
-                self.node._unpack_portable_files_server(self.pkg)
+            result = self.node._unpack_portable_files_server(self.pkg, return_details=True)
+            self.assertEqual(result['failed_count'], 1)
         self.assertEqual(stream.getvalue(), '')
