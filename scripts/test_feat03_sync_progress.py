@@ -57,6 +57,17 @@ class TestSyncProgress(unittest.TestCase):
         self.assertEqual(data["ok"], True)
         self.assertIn("progress", data)
 
+    def test_failed_and_unverified_overlap_is_not_double_counted(self):
+        text = render_sync_progress({"group": "home", "failed_peers": [],
+            "synced_peers": [peer(outgoing_portable_failed=1, outgoing_portable_unverified=1)]})
+        self.assertIn("0/1", text)
+        self.assertIn("可能重疊", text)
+
+    def test_dry_run_is_preview_not_offline(self):
+        text = render_sync_progress({"ok": True, "group": "home", "mode": "dry-run", "trusted_devices": {}})
+        self.assertIn("預覽", text)
+        self.assertNotIn("沒有在線對端", text)
+
 
 if __name__ == "__main__":
     unittest.main()

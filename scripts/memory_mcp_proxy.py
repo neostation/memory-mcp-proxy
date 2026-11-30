@@ -463,6 +463,9 @@ def _render_group_progress(report: Mapping[str, Any], lines: list[str]) -> None:
     failed = report.get("failed_peers") if isinstance(report.get("failed_peers"), list) else []
     peers = [x for x in peers if isinstance(x, dict)]
     failed = [x for x in failed if isinstance(x, dict)]
+    if report.get("mode") == "dry-run":
+        lines.append("預覽（dry-run）：未執行任何同步，也未探測對端是否在線")
+        return
     if not peers and not failed:
         lines.append(f"{_progress_bar(0, 1)}  沒有在線對端（{report.get('error') or '無資料'}）")
         return
@@ -471,9 +474,17 @@ def _render_group_progress(report: Mapping[str, Any], lines: list[str]) -> None:
         lines.append(f"{_progress_bar(1, 1)}  對端 {item.get('fingerprint', '?')} ({item.get('ip', '?')}) 完成")
         # outgoing_portable_failed 已包含尚未到期的 deferred，不可再加一次；
         # 舊版對端無法確認落地的檔案（unverified）要計入總數，避免誤報 100%。
+        # failed 與 unverified 是兩個彙總數，同一檔可能同時被計入（先失敗、重試時遇舊版 ACK），
+        # 無逐檔資訊無法分辨，所以兩者並存時取較大者當總數下限並明講，不宣稱精確。
         unverified = _as_int(st.get("outgoing_portable_unverified"))
+        failed_out = _as_int(st.get("outgoing_portable_failed"))
         out_ok = _as_int(st.get("outgoing_portable_applied"))
-        out_total = out_ok + _as_int(st.get("outgoing_portable_failed")) + unverified
+        out_total = out_ok + max(failed_out, unverified)
+        out_note = ""
+        if failed_out and unverified:
+            out_note = f"（失敗 {failed_out}、未確認 {unverified}，可能重疊，總數為下限）"
+        elif unverified:
+            out_note = f"（{unverified} 個未確認）"
         in_ok = _as_int(st.get("incoming_portable"))
         in_total = in_ok + _as_int(st.get("incoming_portable_failed"))
         rows = (
@@ -482,7 +493,7 @@ def _render_group_progress(report: Mapping[str, Any], lines: list[str]) -> None:
             ("Skills 傳入", _as_int(st.get("incoming_skills")), _as_int(st.get("incoming_skills")), ""),
             ("Skills 傳出", _as_int(st.get("outgoing_skills")), _as_int(st.get("outgoing_skills")), ""),
             ("檔案   傳入", in_ok, in_total, ""),
-            ("檔案   傳出", out_ok, out_total, f"（{unverified} 個未確認）" if unverified else ""),
+            ("檔案   傳出", out_ok, out_total, out_note),
         )
         for label, done, total, note in rows:
             lines.append(f"  {label} {_progress_bar(done, total)}  {done}/{total}{note}")
