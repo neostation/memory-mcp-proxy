@@ -812,6 +812,9 @@ class MeshDaemon:
         timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         backup_dir = self.memory_root / "backups" / f"p2p_sync_{timestamp}"
         count = 0
+        stage = "archive_decode"
+        rel_hash = None
+        path_length = None
         try:
             raw_zip = base64.b64decode(b64_pkg)
             with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
@@ -819,37 +822,56 @@ class MeshDaemon:
                     if member.is_dir():
                         continue
                     rel_posix = Path(member.filename).as_posix()
+                    rel_hash = hashlib.sha256(rel_posix.encode("utf-8", errors="surrogatepass")).hexdigest()
+                    path_length = None
+                    stage = "path_validation"
                     if Path(member.filename).is_absolute() or ".." in Path(member.filename).parts:
                         raise ValueError("同步封包包含無效路徑")
                     if not _is_portable_rel_path(rel_posix, include_skills=True):
                         raise ValueError("同步封包包含不允許的路徑")
+                    stage = "path_resolution"
                     dest_file = self._resolve_local_portable_path(rel_posix)
+                    path_length = len(str(dest_file))
                     root_guard = self.skills_root.resolve() if rel_posix.startswith("skills/") else self.agents_root.resolve()
                     if not str(dest_file).startswith(str(root_guard)):
                         raise ValueError("同步封包路徑超出根目錄")
+                    stage = "archive_read"
                     data = zf.read(member)
+                    stage = "secret_check"
                     if self._contains_secret(data):
                         raise ValueError("同步封包含受保護內容")
                     remote_norm = _normalize_portable_bytes_for_sync(rel_posix, data)
                     local_original: Optional[bytes] = None
+                    stage = "existing_file"
                     if dest_file.is_file() and not dest_file.is_symlink():
                         local_original = dest_file.read_bytes()
                         local_norm = _normalize_portable_bytes_for_sync(rel_posix, local_original)
                         if local_norm == remote_norm:
+                            stage = "base_write"
                             self._write_merge_base(rel_posix, local_norm)
                             if updated_vcs and rel_posix in updated_vcs:
+                                stage = "vector_write"
                                 self._update_vector_clock_record(rel_posix, local_norm, updated_vcs[rel_posix])
                             continue
+                        stage = "backup"
                         b_dst = backup_dir / rel_posix
                         b_dst.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(str(dest_file), str(b_dst))
                     final_bytes = _restore_local_paths_block(rel_posix, remote_norm, local_original)
+                    stage = "destination_write"
                     _atomic_write_bytes(dest_file, final_bytes)
+                    stage = "base_write"
                     self._write_merge_base(rel_posix, remote_norm)
                     if updated_vcs and rel_posix in updated_vcs:
+                        stage = "vector_write"
                         self._update_vector_clock_record(rel_posix, remote_norm, updated_vcs[rel_posix])
                     count += 1
-        except Exception:
+        except Exception as exc:
+            if os.environ.get("MEMORY_MCP_SYNC_DIAGNOSTICS", "").strip().lower() in ("1", "true", "yes", "on"):
+                print(json.dumps({"event": "mesh_sync_receive_error", "stage": stage,
+                                  "relative_path_sha256": rel_hash, "target_path_length": path_length,
+                                  "error_type": type(exc).__name__, "winerror": getattr(exc, "winerror", None)}),
+                      file=sys.stderr, flush=True)
             # 接收端未能完整套用封包時不可回覆成功；讓呼叫端關閉連線供對端重試。
             raise
         return count
