@@ -54,7 +54,7 @@ python3 -I scripts/bench_memory.py
 - 測試和基準測試一律使用 `tempfile` 隔離；需要時把 `HOME` 指到暫存目錄。
 - 不得新增外部依賴（SEC-01 經人類核准後除外）。
 - 不得修改 mesh 協定欄位和加密流程，除非是在已核准的 SEC 任務中。
-- 持久記憶依全域政策，透過 `memory-mcp-proxy` 的 `memory_retain` 寫入；不要把記憶寫成 `.md` 檔。
+- 持久記憶依全域政策，透過 `memory-mcp-proxy` 的 `memory_retain` 寫入；不要自行把記憶寫成 `.md` 檔（含專案目錄與 `~/.agents/`）。例外：各 Agent 自己的 CLI／Desktop app 管理、位於其自有目錄的內建獨立記憶檔可由該 app 讀寫，但要跨 Agent、跨裝置保留的內容仍走 `memory_retain`。
 
 ## 5. 慣例
 
