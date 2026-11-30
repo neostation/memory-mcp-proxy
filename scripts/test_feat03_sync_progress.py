@@ -26,9 +26,9 @@ class TestSyncProgress(unittest.TestCase):
         self.assertIn("[###############-----]  75%", text)
         self.assertIn("3/4", text)
 
-    def test_deferred_counts_as_not_done(self):
+    def test_deferred_is_not_double_counted(self):
         text = render_sync_progress({"ok": True, "group": "home", "failed_peers": [],
-            "synced_peers": [peer(outgoing_portable_applied=1, outgoing_portable_deferred=1)]})
+            "synced_peers": [peer(outgoing_portable_applied=1, outgoing_portable_failed=1, outgoing_portable_deferred=1)]})
         self.assertIn("1/2", text)
 
     def test_failed_peer_is_zero_bar(self):

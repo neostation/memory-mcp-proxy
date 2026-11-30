@@ -449,45 +449,69 @@ def _progress_bar(done: int, total: int) -> str:
 
 
 def _as_int(value: Any) -> int:
+    """不可信資料轉非負整數；無法轉換（含 inf、nan、布林）一律視為 0。"""
+    if isinstance(value, bool):
+        return 0
     try:
-        return int(value)
-    except (TypeError, ValueError):
+        return max(0, int(value))
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
-def render_sync_progress(report: Mapping[str, Any]) -> str:
-    """把 memory_sync 的結果轉成 ASCII 進度摘要（純函式，不做任何 I/O）。
-
-    - 每個對端一條總進度：同步成功 100%，失敗 0%。
-    - 事件／Skills 沒有失敗概念，成功即 100%；檔案以「已落地 / (已落地+失敗+延後)」計算。
-    """
-    lines = [f"記憶同步進度（群組 {report.get('group', '-')}）"]
+def _render_group_progress(report: Mapping[str, Any], lines: list[str]) -> None:
     peers = report.get("synced_peers") if isinstance(report.get("synced_peers"), list) else []
     failed = report.get("failed_peers") if isinstance(report.get("failed_peers"), list) else []
+    peers = [x for x in peers if isinstance(x, dict)]
+    failed = [x for x in failed if isinstance(x, dict)]
     if not peers and not failed:
         lines.append(f"{_progress_bar(0, 1)}  沒有在線對端（{report.get('error') or '無資料'}）")
-        return "\n".join(lines)
+        return
     for item in peers:
         st = item.get("stats") if isinstance(item.get("stats"), dict) else {}
         lines.append(f"{_progress_bar(1, 1)}  對端 {item.get('fingerprint', '?')} ({item.get('ip', '?')}) 完成")
+        # outgoing_portable_failed 已包含尚未到期的 deferred，不可再加一次；
+        # 舊版對端無法確認落地的檔案（unverified）要計入總數，避免誤報 100%。
+        unverified = _as_int(st.get("outgoing_portable_unverified"))
         out_ok = _as_int(st.get("outgoing_portable_applied"))
-        out_total = out_ok + _as_int(st.get("outgoing_portable_failed")) + _as_int(st.get("outgoing_portable_deferred"))
+        out_total = out_ok + _as_int(st.get("outgoing_portable_failed")) + unverified
         in_ok = _as_int(st.get("incoming_portable"))
         in_total = in_ok + _as_int(st.get("incoming_portable_failed"))
         rows = (
-            ("事件   傳入", _as_int(st.get("incoming_events")), _as_int(st.get("incoming_events"))),
-            ("事件   傳出", _as_int(st.get("outgoing_events")), _as_int(st.get("outgoing_events"))),
-            ("Skills 傳入", _as_int(st.get("incoming_skills")), _as_int(st.get("incoming_skills"))),
-            ("Skills 傳出", _as_int(st.get("outgoing_skills")), _as_int(st.get("outgoing_skills"))),
-            ("檔案   傳入", in_ok, in_total),
-            ("檔案   傳出", out_ok, out_total),
+            ("事件   傳入", _as_int(st.get("incoming_events")), _as_int(st.get("incoming_events")), ""),
+            ("事件   傳出", _as_int(st.get("outgoing_events")), _as_int(st.get("outgoing_events")), ""),
+            ("Skills 傳入", _as_int(st.get("incoming_skills")), _as_int(st.get("incoming_skills")), ""),
+            ("Skills 傳出", _as_int(st.get("outgoing_skills")), _as_int(st.get("outgoing_skills")), ""),
+            ("檔案   傳入", in_ok, in_total, ""),
+            ("檔案   傳出", out_ok, out_total, f"（{unverified} 個未確認）" if unverified else ""),
         )
-        for label, done, total in rows:
-            lines.append(f"  {label} {_progress_bar(done, total)}  {done}/{total}")
+        for label, done, total, note in rows:
+            lines.append(f"  {label} {_progress_bar(done, total)}  {done}/{total}{note}")
         if item.get("warning"):
             lines.append(f"  注意：{item['warning']}")
     for item in failed:
         lines.append(f"{_progress_bar(0, 1)}  對端 {item.get('fingerprint', '?')} ({item.get('ip', '?')}) 失敗")
+
+
+def render_sync_progress(report: Mapping[str, Any]) -> str:
+    """把 memory_sync 的結果轉成 ASCII 進度摘要（純函式，不做任何 I/O，壞資料不拋例外）。
+
+    - 每個對端一條總進度：同步成功 100%，失敗 0%。
+    - 事件／Skills 沒有失敗概念，成功即 100%；檔案以「已落地 / (已落地+失敗+未確認)」計算。
+    - multi_key 回報（含 groups 清單）會逐群組各顯示一段。
+    """
+    if not isinstance(report, Mapping):
+        return "記憶同步進度：無資料"
+    groups = report.get("groups")
+    if isinstance(groups, list) and groups:
+        lines: list[str] = []
+        for g in groups:
+            if not isinstance(g, Mapping):
+                continue
+            lines.append(f"記憶同步進度（群組 {g.get('group', '-')}）")
+            _render_group_progress(g, lines)
+        return "\n".join(lines) if lines else "記憶同步進度：無資料"
+    lines = [f"記憶同步進度（群組 {report.get('group', '-')}）"]
+    _render_group_progress(report, lines)
     return "\n".join(lines)
 
 
