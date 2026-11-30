@@ -375,6 +375,26 @@ def _retain_wait_seconds() -> float:
     return min(value, 30.0)
 
 
+# Herdr 多代理交接檔範本（空白）；project_scaffold 僅在檔案不存在時建立，絕不覆寫。
+HERDR_HANDOFF_REL = ".herdr/handoff.md"
+HERDR_GITIGNORE_ENTRY = ".herdr/"
+HERDR_HANDOFF_TEMPLATE = (
+    "# Handoff State\n"
+    "- **Current Owner**: claude\n"
+    "- **Quota Exhausted**: none\n"
+    "- **Task Goal**: <one-line objective>\n\n"
+    "## 1. Context & Target Files\n"
+    "<!-- Owner: gemini | Max 15 lines | Overwrite in place -->\n"
+    "- `<path/to/file>`: <key logic / target lines>\n\n"
+    "## 2. Execution & Diff Summary\n"
+    "<!-- Owner: claude | Max 10 lines | Overwrite in place -->\n"
+    "- <completed changes / notes>\n\n"
+    "## 3. Review & Next Action\n"
+    "<!-- Owner: codex | Max 10 lines | Overwrite in place -->\n"
+    "- <PASS or file:line + issue to fix>\n"
+)
+
+
 class OutboxStore:
     """Durable SQLite outbox for Layer 2 Hindsight sync retries."""
 
@@ -665,8 +685,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "project_scaffold",
         "description": (
-            "Initialize missing Harness foundation files (init.sh, init.py, feature_list.json, progress.md) "
-            "in a project directory without overwriting existing files."
+            "Initialize missing Harness foundation files (init.sh, init.py, feature_list.json, progress.md, .herdr/handoff.md) "
+            "in a project directory without overwriting existing files, and add .herdr/ to .gitignore."
         ),
         "inputSchema": {
             "type": "object",
@@ -2422,7 +2442,7 @@ class MemoryProxyService:
 
     def _tool_project_health(self, args: Mapping[str, Any]) -> dict[str, Any]:
         project_dir = self._resolve_project_dir(args.get("project_root"))
-        required = ("init.sh", "init.py", "feature_list.json", "progress.md")
+        required = ("init.sh", "init.py", "feature_list.json", "progress.md", HERDR_HANDOFF_REL)
         present = [name for name in required if (project_dir / name).exists()]
         missing = [name for name in required if not (project_dir / name).exists()]
         matcher = AgentIgnoreMatcher(self.agents_home, project_root=project_dir)
@@ -2487,12 +2507,40 @@ class MemoryProxyService:
                 os.replace(tmp, target)
                 if is_exec and os.name != "nt":
                     os.chmod(target, 0o755)
+        # .herdr/handoff.md：目錄為符號連結時拒絕建立，避免寫到專案外。
+        herdr_dir = project_dir / ".herdr"
+        handoff = project_dir / HERDR_HANDOFF_REL
+        if handoff.exists() or handoff.is_symlink():
+            existing.append(HERDR_HANDOFF_REL)
+        elif herdr_dir.is_symlink():
+            raise JSONRPCError(-32602, f"Refusing symlink directory: {herdr_dir}")
+        else:
+            created.append(HERDR_HANDOFF_REL)
+            if not dry_run:
+                herdr_dir.mkdir(exist_ok=True)
+                tmp = handoff.with_name(".handoff.md.tmp")
+                tmp.write_text(HERDR_HANDOFF_TEMPLATE, encoding="utf-8")
+                os.replace(tmp, handoff)
+        # .gitignore：只附加缺少的 .herdr/ 條目，不改動既有內容；符號連結則略過。
+        gitignore = project_dir / ".gitignore"
+        gitignore_updated = False
+        if not gitignore.is_symlink():
+            current = gitignore.read_text(encoding="utf-8") if gitignore.is_file() else ""
+            lines = {ln.strip() for ln in current.splitlines()}
+            if not lines & {".herdr", ".herdr/", "/.herdr", "/.herdr/"}:
+                gitignore_updated = True
+                if not dry_run:
+                    sep = "" if (not current or current.endswith("\n")) else "\n"
+                    tmp = gitignore.with_name(".gitignore.tmp")
+                    tmp.write_text(current + sep + HERDR_GITIGNORE_ENTRY + "\n", encoding="utf-8")
+                    os.replace(tmp, gitignore)
         payload = {
             "ok": True,
             "project_root": str(project_dir),
             "dry_run": dry_run,
             "created": created,
             "existing": existing,
+            "gitignore_updated": gitignore_updated,
         }
         return {
             "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}],

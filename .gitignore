@@ -9,3 +9,4 @@ __pycache__/
 .omc/
 *.bak
 .agent-claims/
+.herdr/
