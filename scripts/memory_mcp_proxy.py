@@ -701,7 +701,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "herdr": {
                     "type": "boolean",
-                    "description": "Set true only when the caller runs inside Herdr (HERDR_ENV=1); enables .herdr/handoff.md and .gitignore handling.",
+                    "description": "Set true only when the caller runs inside a Herdr pane (HC_TERMINAL_ID set, or HERDR_ENV=1); enables .herdr/handoff.md and .gitignore handling.",
                 },
             },
             "required": ["project_root"],
@@ -720,7 +720,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "herdr": {
                     "type": "boolean",
-                    "description": "Set true only when the caller runs inside Herdr (HERDR_ENV=1); also requires .herdr/handoff.md.",
+                    "description": "Set true only when the caller runs inside a Herdr pane (HC_TERMINAL_ID set, or HERDR_ENV=1); also requires .herdr/handoff.md.",
                 },
             },
             "required": ["project_root"],
@@ -2518,7 +2518,7 @@ class MemoryProxyService:
                 if is_exec and os.name != "nt":
                     os.chmod(target, 0o755)
         # .herdr/handoff.md：目錄為符號連結時拒絕建立，避免寫到專案外。
-        # 僅在 Herdr 內（呼叫端傳 herdr=true）才處理；proxy 為常駐服務，無法自行判斷呼叫端環境。
+        # 僅在 Herdr 內（呼叫端傳 herdr=true（Herdr pane 內 HC_TERMINAL_ID 有值））才處理；proxy 為常駐服務，無法自行判斷呼叫端環境。
         use_herdr = args.get("herdr") is True
         herdr_dir = project_dir / ".herdr"
         handoff = project_dir / HERDR_HANDOFF_REL
