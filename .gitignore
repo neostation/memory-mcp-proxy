@@ -9,4 +9,5 @@ __pycache__/
 .omc/
 *.bak
 .agent-claims/
-.herdr/
+# Herdr 多代理交接檔（本機工作狀態，僅此檔案，不是整個 docs/）
+docs/handoff.md

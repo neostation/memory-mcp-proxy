@@ -1,4 +1,8 @@
-"""project_scaffold / project_health 的 Herdr 交接檔行為測試（全程使用暫存目錄）。"""
+"""project_scaffold / project_health 的 Herdr 交接檔行為測試（全程使用暫存目錄）。
+
+規則：交接檔固定為專案的 docs/handoff.md；只有呼叫端傳 herdr=true（Herdr pane 內 HC_TERMINAL_ID 有值）時才建立、
+檢查並寫入 .gitignore；從不覆寫既有檔案。
+"""
 import json
 import os
 import tempfile
@@ -6,7 +10,15 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from scripts.memory_mcp_proxy import HERDR_HANDOFF_TEMPLATE, MemoryProxyService
+from scripts.memory_mcp_proxy import (
+    HERDR_GITIGNORE_ENTRY,
+    HERDR_HANDOFF_REL,
+    HERDR_HANDOFF_TEMPLATE,
+    JSONRPCError,
+    MemoryProxyService,
+)
+
+REL = "docs/handoff.md"
 
 
 class TestHerdrScaffold(unittest.TestCase):
@@ -26,57 +38,120 @@ class TestHerdrScaffold(unittest.TestCase):
         r = MemoryProxyService._tool_project_scaffold(self.svc, {"project_root": str(self.proj), **args})
         return json.loads(r["content"][0]["text"])
 
-    def test_creates_handoff_and_gitignore(self):
+    def health(self, **args):
+        r = MemoryProxyService._tool_project_health(self.svc, {"project_root": str(self.proj), **args})
+        return json.loads(r["content"][0]["text"])
+
+    def gitignore(self) -> str:
+        return (self.proj / ".gitignore").read_text(encoding="utf-8")
+
+    def test_constants_use_docs_handoff(self):
+        self.assertEqual(HERDR_HANDOFF_REL, REL)
+        self.assertEqual(HERDR_GITIGNORE_ENTRY, REL)
+
+    def test_creates_docs_handoff_and_gitignore(self):
         out = self.scaffold()
-        self.assertIn(".herdr/handoff.md", out["created"])
+        self.assertIn(REL, out["created"])
         self.assertTrue(out["gitignore_updated"])
-        self.assertEqual((self.proj / ".herdr/handoff.md").read_text(encoding="utf-8"), HERDR_HANDOFF_TEMPLATE)
-        self.assertEqual((self.proj / ".gitignore").read_text(encoding="utf-8"), ".herdr/\n")
+        self.assertEqual((self.proj / REL).read_text(encoding="utf-8"), HERDR_HANDOFF_TEMPLATE)
+        self.assertEqual(self.gitignore(), REL + "\n")
+        self.assertFalse((self.proj / ".herdr").exists(), "不得再建立舊的 .herdr 目錄")
 
     def test_idempotent_and_never_overwrites(self):
         self.scaffold()
-        (self.proj / ".herdr/handoff.md").write_text("custom", encoding="utf-8")
+        (self.proj / REL).write_text("custom", encoding="utf-8")
         out = self.scaffold()
-        self.assertIn(".herdr/handoff.md", out["existing"])
+        self.assertIn(REL, out["existing"])
         self.assertFalse(out["gitignore_updated"])
-        self.assertEqual((self.proj / ".herdr/handoff.md").read_text(encoding="utf-8"), "custom")
-        self.assertEqual((self.proj / ".gitignore").read_text(encoding="utf-8").count(".herdr/"), 1)
+        self.assertEqual((self.proj / REL).read_text(encoding="utf-8"), "custom")
+        self.assertEqual(self.gitignore().count(REL), 1)
+
+    def test_existing_docs_directory_is_kept_untouched(self):
+        (self.proj / "docs").mkdir()
+        (self.proj / "docs/guide.md").write_text("guide", encoding="utf-8")
+        self.scaffold()
+        self.assertEqual((self.proj / "docs/guide.md").read_text(encoding="utf-8"), "guide")
+        self.assertTrue((self.proj / REL).is_file())
+
+    def test_existing_handoff_is_never_overwritten_or_recreated(self):
+        (self.proj / "docs").mkdir()
+        (self.proj / REL).write_text("mine", encoding="utf-8")
+        out = self.scaffold()
+        self.assertIn(REL, out["existing"])
+        self.assertNotIn(REL, out["created"])
+        self.assertEqual((self.proj / REL).read_text(encoding="utf-8"), "mine")
 
     def test_appends_to_existing_gitignore_without_trailing_newline(self):
         (self.proj / ".gitignore").write_text("*.log", encoding="utf-8")
         self.scaffold()
-        self.assertEqual((self.proj / ".gitignore").read_text(encoding="utf-8"), "*.log\n.herdr/\n")
+        self.assertEqual(self.gitignore(), "*.log\n" + REL + "\n")
+
+    def test_gitignore_equivalent_rules_are_not_duplicated(self):
+        for rule in ("docs/handoff.md", "/docs/handoff.md", "docs/", "/docs/", "docs/handoff.md\r"):
+            with self.subTest(rule=rule):
+                (self.proj / ".gitignore").write_text(f"*.log\n{rule}\n", encoding="utf-8", newline="")
+                out = self.scaffold()
+                self.assertFalse(out["gitignore_updated"], rule)
+                self.assertEqual(self.gitignore().count("handoff.md"), rule.count("handoff.md"))
+
+    def test_old_herdr_entry_does_not_count_as_ignoring_new_path(self):
+        (self.proj / ".gitignore").write_text(".herdr/\n", encoding="utf-8")
+        out = self.scaffold()
+        self.assertTrue(out["gitignore_updated"])
+        self.assertEqual(self.gitignore(), ".herdr/\n" + REL + "\n")
 
     def test_dry_run_writes_nothing(self):
         out = self.scaffold(dry_run=True)
-        self.assertIn(".herdr/handoff.md", out["created"])
-        self.assertFalse((self.proj / ".herdr").exists())
+        self.assertIn(REL, out["created"])
+        self.assertFalse((self.proj / "docs").exists())
         self.assertFalse((self.proj / ".gitignore").exists())
 
     @unittest.skipIf(os.name == "nt", "符號連結在 Windows 需要特殊權限")
-    def test_symlinked_herdr_dir_is_refused(self):
+    def test_symlinked_docs_dir_is_refused(self):
         outside = Path(self.temp.name) / "outside"
         outside.mkdir()
-        (self.proj / ".herdr").symlink_to(outside)
-        with self.assertRaises(Exception):
+        (self.proj / "docs").symlink_to(outside)
+        with self.assertRaises(JSONRPCError):
             self.scaffold()
         self.assertEqual(list(outside.iterdir()), [])
+        self.assertFalse((self.proj / ".gitignore").exists(), "拒絕建立時也不得改動 .gitignore")
+
+    @unittest.skipIf(os.name == "nt", "符號連結在 Windows 需要特殊權限")
+    def test_symlinked_handoff_file_is_never_overwritten(self):
+        (self.proj / "docs").mkdir()
+        target = Path(self.temp.name) / "elsewhere.md"
+        target.write_text("keep", encoding="utf-8")
+        (self.proj / REL).symlink_to(target)
+        out = self.scaffold()
+        self.assertIn(REL, out["existing"])
+        self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+
+    def test_docs_being_a_regular_file_gives_clear_error(self):
+        (self.proj / "docs").write_text("not a dir", encoding="utf-8")
+        with self.assertRaises(JSONRPCError):
+            self.scaffold()
+        self.assertEqual((self.proj / "docs").read_text(encoding="utf-8"), "not a dir")
 
     def test_without_herdr_flag_nothing_is_created(self):
         out = self.scaffold(herdr=False)
-        self.assertNotIn(".herdr/handoff.md", out["created"])
+        self.assertNotIn(REL, out["created"])
         self.assertFalse(out["gitignore_updated"])
-        self.assertFalse((self.proj / ".herdr").exists())
+        self.assertFalse((self.proj / "docs").exists())
         self.assertFalse((self.proj / ".gitignore").exists())
-        r = MemoryProxyService._tool_project_health(self.svc, {"project_root": str(self.proj)})
-        self.assertNotIn(".herdr/handoff.md", json.loads(r["content"][0]["text"])["missing"])
+        self.assertNotIn(REL, self.health()["missing"])
 
-    def test_health_reports_missing_handoff(self):
-        r = MemoryProxyService._tool_project_health(self.svc, {"project_root": str(self.proj), "herdr": True})
-        self.assertIn(".herdr/handoff.md", json.loads(r["content"][0]["text"])["missing"])
+    def test_herdr_flag_must_be_boolean_true(self):
+        for value in ("true", 1, "1", None):
+            with self.subTest(value=value):
+                out = self.scaffold(herdr=value)
+                self.assertNotIn(REL, out["created"])
+                self.assertFalse((self.proj / "docs").exists())
+
+    def test_health_reports_missing_handoff_only_with_flag(self):
+        self.assertIn(REL, self.health(herdr=True)["missing"])
+        self.assertNotIn(REL, self.health()["missing"])
         self.scaffold()
-        r = MemoryProxyService._tool_project_health(self.svc, {"project_root": str(self.proj), "herdr": True})
-        self.assertIn(".herdr/handoff.md", json.loads(r["content"][0]["text"])["present"])
+        self.assertIn(REL, self.health(herdr=True)["present"])
 
 
 if __name__ == "__main__":

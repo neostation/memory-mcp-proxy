@@ -375,9 +375,13 @@ def _retain_wait_seconds() -> float:
     return min(value, 30.0)
 
 
-# Herdr 多代理交接檔範本（空白）；project_scaffold 僅在檔案不存在時建立，絕不覆寫。
-HERDR_HANDOFF_REL = ".herdr/handoff.md"
-HERDR_GITIGNORE_ENTRY = ".herdr/"
+# Herdr 多代理交接檔：固定為專案的 docs/handoff.md（與全域 AGENTS.md 第 8 節一致）。
+# 僅在呼叫端傳 herdr=true（Herdr pane 內 HC_TERMINAL_ID 有值）時建立與檢查；僅在檔案不存在時建立，絕不覆寫。
+HERDR_HANDOFF_REL = "docs/handoff.md"
+# .gitignore 只忽略交接檔本身，不忽略整個 docs/（其他文件仍應納入版本控制）。
+HERDR_GITIGNORE_ENTRY = "docs/handoff.md"
+# 視為「已忽略交接檔」的等效規則（含整個 docs/）；比對時已去除空白與結尾的 \r。
+_HERDR_GITIGNORE_EQUIVALENTS = frozenset({"docs/handoff.md", "/docs/handoff.md", "docs/", "/docs/", "docs", "/docs"})
 HERDR_HANDOFF_TEMPLATE = (
     "# Handoff State\n"
     "- **Current Owner**: claude\n"
@@ -393,6 +397,45 @@ HERDR_HANDOFF_TEMPLATE = (
     "<!-- Owner: codex | Max 10 lines | Overwrite in place -->\n"
     "- <PASS or file:line + issue to fix>\n"
 )
+
+
+def _ensure_herdr_handoff(project_dir: Path, *, dry_run: bool) -> tuple[bool, bool, bool]:
+    """建立 docs/handoff.md 並把它加進 .gitignore。回傳 (本次新建, 已存在, .gitignore 是否更新)。
+
+    - 只在檔案不存在時建立，絕不覆寫；已存在（含符號連結）一律視為既有。
+    - docs 是符號連結時拒絕（避免寫到專案外）；docs 是一般檔案時回報明確錯誤；兩者都在任何寫入之前檢查，
+      因此拒絕時 .gitignore 也不會被改動。
+    - .gitignore 只附加缺少的條目，不改動既有內容；符號連結則略過；已有等效規則（見 _HERDR_GITIGNORE_EQUIVALENTS）不重複。
+    """
+    docs_dir = project_dir / "docs"
+    handoff = project_dir / HERDR_HANDOFF_REL
+    exists = handoff.exists() or handoff.is_symlink()
+    if not exists:
+        if docs_dir.is_symlink():
+            raise JSONRPCError(-32602, f"Refusing symlink directory: {docs_dir}")
+        if docs_dir.exists() and not docs_dir.is_dir():
+            raise JSONRPCError(-32602, f"Cannot create {HERDR_HANDOFF_REL}: {docs_dir} is not a directory")
+    created = False
+    if not exists:
+        created = True
+        if not dry_run:
+            docs_dir.mkdir(exist_ok=True)
+            tmp = handoff.with_name(".handoff.md.tmp")
+            tmp.write_text(HERDR_HANDOFF_TEMPLATE, encoding="utf-8")
+            os.replace(tmp, handoff)
+    gitignore = project_dir / ".gitignore"
+    updated = False
+    if not gitignore.is_symlink():
+        current = gitignore.read_text(encoding="utf-8") if gitignore.is_file() else ""
+        rules = {ln.strip() for ln in current.splitlines()}
+        if not rules & _HERDR_GITIGNORE_EQUIVALENTS:
+            updated = True
+            if not dry_run:
+                sep = "" if (not current or current.endswith("\n")) else "\n"
+                tmp = gitignore.with_name(".gitignore.tmp")
+                tmp.write_text(current + sep + HERDR_GITIGNORE_ENTRY + "\n", encoding="utf-8")
+                os.replace(tmp, gitignore)
+    return created, exists, updated
 
 
 class OutboxStore:
@@ -2517,37 +2560,14 @@ class MemoryProxyService:
                 os.replace(tmp, target)
                 if is_exec and os.name != "nt":
                     os.chmod(target, 0o755)
-        # .herdr/handoff.md：目錄為符號連結時拒絕建立，避免寫到專案外。
-        # 僅在 Herdr 內（呼叫端傳 herdr=true（Herdr pane 內 HC_TERMINAL_ID 有值））才處理；proxy 為常駐服務，無法自行判斷呼叫端環境。
-        use_herdr = args.get("herdr") is True
-        herdr_dir = project_dir / ".herdr"
-        handoff = project_dir / HERDR_HANDOFF_REL
-        if not use_herdr:
-            pass
-        elif handoff.exists() or handoff.is_symlink():
-            existing.append(HERDR_HANDOFF_REL)
-        elif herdr_dir.is_symlink():
-            raise JSONRPCError(-32602, f"Refusing symlink directory: {herdr_dir}")
-        else:
-            created.append(HERDR_HANDOFF_REL)
-            if not dry_run:
-                herdr_dir.mkdir(exist_ok=True)
-                tmp = handoff.with_name(".handoff.md.tmp")
-                tmp.write_text(HERDR_HANDOFF_TEMPLATE, encoding="utf-8")
-                os.replace(tmp, handoff)
-        # .gitignore：只附加缺少的 .herdr/ 條目，不改動既有內容；符號連結則略過。
-        gitignore = project_dir / ".gitignore"
+        # Herdr 交接檔：proxy 為常駐服務，無法自行判斷呼叫端環境，只信任呼叫端明確傳入的 herdr=true。
         gitignore_updated = False
-        if use_herdr and not gitignore.is_symlink():
-            current = gitignore.read_text(encoding="utf-8") if gitignore.is_file() else ""
-            lines = {ln.strip() for ln in current.splitlines()}
-            if not lines & {".herdr", ".herdr/", "/.herdr", "/.herdr/"}:
-                gitignore_updated = True
-                if not dry_run:
-                    sep = "" if (not current or current.endswith("\n")) else "\n"
-                    tmp = gitignore.with_name(".gitignore.tmp")
-                    tmp.write_text(current + sep + HERDR_GITIGNORE_ENTRY + "\n", encoding="utf-8")
-                    os.replace(tmp, gitignore)
+        if args.get("herdr") is True:
+            made, had, gitignore_updated = _ensure_herdr_handoff(project_dir, dry_run=dry_run)
+            if made:
+                created.append(HERDR_HANDOFF_REL)
+            elif had:
+                existing.append(HERDR_HANDOFF_REL)
         payload = {
             "ok": True,
             "project_root": str(project_dir),
