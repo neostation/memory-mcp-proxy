@@ -438,6 +438,59 @@ def _ensure_herdr_handoff(project_dir: Path, *, dry_run: bool) -> tuple[bool, bo
     return created, exists, updated
 
 
+_PROGRESS_WIDTH = 20
+
+
+def _progress_bar(done: int, total: int) -> str:
+    """ASCII 進度條，例如 [###############-----]  75%；total 為 0 視為無異動（100%）。"""
+    pct = 100 if total <= 0 else max(0, min(100, int(done * 100 / total)))
+    filled = _PROGRESS_WIDTH * pct // 100
+    return f"[{'#' * filled}{'-' * (_PROGRESS_WIDTH - filled)}] {pct:3d}%"
+
+
+def _as_int(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def render_sync_progress(report: Mapping[str, Any]) -> str:
+    """把 memory_sync 的結果轉成 ASCII 進度摘要（純函式，不做任何 I/O）。
+
+    - 每個對端一條總進度：同步成功 100%，失敗 0%。
+    - 事件／Skills 沒有失敗概念，成功即 100%；檔案以「已落地 / (已落地+失敗+延後)」計算。
+    """
+    lines = [f"記憶同步進度（群組 {report.get('group', '-')}）"]
+    peers = report.get("synced_peers") if isinstance(report.get("synced_peers"), list) else []
+    failed = report.get("failed_peers") if isinstance(report.get("failed_peers"), list) else []
+    if not peers and not failed:
+        lines.append(f"{_progress_bar(0, 1)}  沒有在線對端（{report.get('error') or '無資料'}）")
+        return "\n".join(lines)
+    for item in peers:
+        st = item.get("stats") if isinstance(item.get("stats"), dict) else {}
+        lines.append(f"{_progress_bar(1, 1)}  對端 {item.get('fingerprint', '?')} ({item.get('ip', '?')}) 完成")
+        out_ok = _as_int(st.get("outgoing_portable_applied"))
+        out_total = out_ok + _as_int(st.get("outgoing_portable_failed")) + _as_int(st.get("outgoing_portable_deferred"))
+        in_ok = _as_int(st.get("incoming_portable"))
+        in_total = in_ok + _as_int(st.get("incoming_portable_failed"))
+        rows = (
+            ("事件   傳入", _as_int(st.get("incoming_events")), _as_int(st.get("incoming_events"))),
+            ("事件   傳出", _as_int(st.get("outgoing_events")), _as_int(st.get("outgoing_events"))),
+            ("Skills 傳入", _as_int(st.get("incoming_skills")), _as_int(st.get("incoming_skills"))),
+            ("Skills 傳出", _as_int(st.get("outgoing_skills")), _as_int(st.get("outgoing_skills"))),
+            ("檔案   傳入", in_ok, in_total),
+            ("檔案   傳出", out_ok, out_total),
+        )
+        for label, done, total in rows:
+            lines.append(f"  {label} {_progress_bar(done, total)}  {done}/{total}")
+        if item.get("warning"):
+            lines.append(f"  注意：{item['warning']}")
+    for item in failed:
+        lines.append(f"{_progress_bar(0, 1)}  對端 {item.get('fingerprint', '?')} ({item.get('ip', '?')}) 失敗")
+    return "\n".join(lines)
+
+
 class OutboxStore:
     """Durable SQLite outbox for Layer 2 Hindsight sync retries."""
 
@@ -2473,9 +2526,13 @@ class MemoryProxyService:
             dry_run=dry_run,
             timeout=timeout,
         )
+        # content[0] 維持完整 JSON（既有客戶端相容，另含 progress 欄位）；content[1] 為給人看的 ASCII 進度摘要。
+        progress = render_sync_progress(report)
+        report = {**report, "progress": progress}
         return {
             "content": [
-                {"type": "text", "text": json.dumps(report, ensure_ascii=False, indent=2)}
+                {"type": "text", "text": json.dumps(report, ensure_ascii=False, indent=2)},
+                {"type": "text", "text": progress},
             ],
             "isError": False,
         }
