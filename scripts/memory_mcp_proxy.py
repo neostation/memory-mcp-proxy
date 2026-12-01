@@ -738,17 +738,26 @@ class SyncJobRunner:
         progress = self._p2p.progress
         run_id = progress.snapshot()["run_id"]
         ok, error, partial = False, "sync_crashed", None
+        report: dict[str, Any] = {"ok": False, "error": "sync_crashed", "via": "memory_mcp_proxy"}
+        text = "同步發生內部錯誤（sync_crashed）"
         try:
-            report = self._p2p.sync_now(**kw)
-            ok = bool(report.get("ok"))
-            error = report.get("error")
-            partial = _report_partial(report) if ok else None
-        except Exception:
-            report = {"ok": False, "error": "sync_crashed", "via": "memory_mcp_proxy"}
-        text = render_sync_progress(report)
-        # 先寫入本回合結果、最後才 finish：finish 之前不會有新回合，舊回合不可能覆寫新回合的結果。
-        self._last = {"run_id": run_id, "ok": ok, "error": error, "progress_text": text}
-        progress.finish(ok, error, partial)
+            try:
+                report = self._p2p.sync_now(**kw)
+                ok = bool(report.get("ok"))
+                error = report.get("error")
+                partial = _report_partial(report) if ok else None
+            except Exception:
+                report = {"ok": False, "error": "sync_crashed", "via": "memory_mcp_proxy"}
+                ok, error, partial = False, "sync_crashed", None
+            try:
+                text = render_sync_progress(report)
+            except Exception:
+                text = "（進度摘要產生失敗，請改看 JSON 結果）"
+            # 先寫入本回合結果、最後才 finish：finish 之前不會有新回合，舊回合不可能覆寫新回合的結果。
+            self._last = {"run_id": run_id, "ok": ok, "error": error, "progress_text": text}
+        finally:
+            # 無論上面發生什麼例外都必須釋放「進行中」，否則之後所有同步都會被擋住。
+            progress.finish(ok, error, partial)
         return {**report, "progress": text}
 
     def join(self, timeout: float = 5.0) -> None:

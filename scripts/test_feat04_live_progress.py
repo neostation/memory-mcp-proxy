@@ -299,6 +299,50 @@ class TestRound2Regressions(unittest.TestCase):
         self.assertNotIn("已有同步進行中", text)
 
 
+class TestRound3Regressions(unittest.TestCase):
+    def _with_render_error(self, background):
+        import scripts.memory_mcp_proxy as m
+        p2p = FakeP2P()
+        p2p.release.set()
+        r = SyncJobRunner(p2p)
+        real = m.render_sync_progress
+
+        def boom(report):
+            raise RuntimeError("render")
+
+        m.render_sync_progress = boom
+        try:
+            out = r.run({}, background=background)
+            if background:
+                r.join(5)
+        finally:
+            m.render_sync_progress = real
+        self.assertNotEqual(p2p.progress.snapshot()["state"], "running", "渲染例外後不得卡在 running")
+        again = r.run({}, background=False)
+        self.assertNotEqual(again.get("error"), "sync_already_running")
+        return out
+
+    def test_render_exception_releases_running_foreground(self):
+        out = self._with_render_error(False)
+        self.assertTrue(out["ok"])
+        self.assertIn("產生失敗", out["progress"])
+
+    def test_render_exception_releases_running_background(self):
+        self._with_render_error(True)
+
+    def test_partial_helper_exception_also_releases(self):
+        import scripts.memory_mcp_proxy as m
+        p2p = FakeP2P()
+        p2p.release.set()
+        real = m._report_partial
+        m._report_partial = lambda r: (_ for _ in ()).throw(RuntimeError("x"))
+        try:
+            SyncJobRunner(p2p).run({}, background=False)
+        finally:
+            m._report_partial = real
+        self.assertNotEqual(p2p.progress.snapshot()["state"], "running")
+
+
 class TestDaemonHook(unittest.TestCase):
     def test_emit_is_safe_without_or_with_bad_callback(self):
         from mesh.daemon import MeshDaemon
