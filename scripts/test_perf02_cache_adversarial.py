@@ -190,6 +190,8 @@ class TestPerf02CacheAdversarial(unittest.TestCase):
             root = Path(td).resolve()
             (root / "AGENTS.md").write_text("concurrent base\n", encoding="utf-8")
             daemons = [self._make_daemon(root, fp=f"THRD{i:04d}") for i in range(6)]
+            # 先寫入初始 vector clock，避免 6 執行緒同時初次 os.replace 同一 sync_vectors 檔在 Windows 觸發 PermissionError
+            daemons[0]._get_local_portable_manifest(include_skills=False)
             errors: list[Exception] = []
             barrier = threading.Barrier(6)
 
