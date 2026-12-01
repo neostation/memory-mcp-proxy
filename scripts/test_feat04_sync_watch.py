@@ -70,6 +70,11 @@ class TestWatch(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("peer_unreachable", text)
 
+    def test_partial_returns_1_and_says_not_complete(self):
+        rc, text = self.run_watch([snap("running", 60), snap("partial", 60, error="files_incomplete")], wait=2)
+        self.assertEqual(rc, 1)
+        self.assertIn("部分未完成", text)
+
     def test_idle_with_no_wait_exits_cleanly(self):
         rc, text = self.run_watch([snap("idle", 0)], wait=0)
         self.assertEqual(rc, 0)

@@ -5,7 +5,7 @@
       同步結束後自動離開。只用標準函式庫，不需要權杖（該路由唯讀且不含 IP／指紋）。
 前置：memory-mcp-proxy 已啟動（預設 http://127.0.0.1:49210）；僅允許連本機位址。
 輸入：--url 服務位址、--interval 輪詢秒數、--wait 等待新同步開始的秒數（0=不等待）、--width 進度條寬度。
-輸出／結束碼：0=同步完成或目前無同步、1=同步失敗、2=無法連線或位址不合法。
+輸出／結束碼：0=同步完成或目前無同步、1=同步失敗或部分未完成、2=無法連線或位址不合法。
 失敗處理：連不上服務時印出原因並以 2 結束，不重試。
 驗證：python3 -m unittest scripts.test_feat04_sync_watch；實測請另開終端機說「記憶同步」後觀察。
 還原：這是獨立腳本，刪除即可，不影響服務。
@@ -19,6 +19,7 @@ import urllib.parse
 import urllib.request
 
 _LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+_TERMINAL = ("done", "failed", "partial")
 
 
 def _pct(value) -> int:
@@ -36,7 +37,8 @@ def format_line(snap, width: int = 20) -> str:
     bar = f"[{'#' * filled}{'-' * (width - filled)}] {pct:3d}%"
     label = snap.get("stage_label") or snap.get("stage") or ""
     state = snap.get("state")
-    tail = {"done": "完成", "failed": f"失敗（{snap.get('error')}）"}.get(state, "")
+    tail = {"done": "完成", "failed": f"失敗（{snap.get('error')}）",
+            "partial": f"部分未完成（{snap.get('error')}）"}.get(state, "")
     try:
         peer = f"  對端 {int(snap.get('peer_index', 0)) + 1}/{int(snap.get('peer_total', 1))}" if state == "running" else ""
     except (TypeError, ValueError):
@@ -93,11 +95,11 @@ def watch(base: str, *, interval: float = 0.3, out=None, tty=None, wait: float =
         if state == "running":
             seen_running = True
             show(format_line(snap, width))
-        elif state in ("done", "failed") and (seen_running or run_id != first_run_id or time.time() >= deadline):
+        elif state in _TERMINAL and (seen_running or run_id != first_run_id or time.time() >= deadline):
             show(format_line(snap, width), final=True)
             return 0 if state == "done" else 1
         elif time.time() >= deadline:
-            if state in ("done", "failed"):
+            if state in _TERMINAL:
                 show(format_line(snap, width), final=True)
                 return 0 if state == "done" else 1
             if tty and last_len:

@@ -635,14 +635,27 @@ class SyncProgress:
             self._recompute()
             self._touch()
 
-    def finish(self, ok: bool, error: Optional[str] = None) -> None:
+    @staticmethod
+    def _safe_error(error: Any) -> str:
+        """只保留固定格式的錯誤代碼（冒號後面的參數可能含呼叫者輸入或網路識別，一律丟棄）。"""
+        code = str(error).split(":", 1)[0] if error else ""
+        return code if re.fullmatch(r"[a-z][a-z0-9_]{0,39}", code) else "sync_failed"
+
+    def finish(self, ok: bool, error: Optional[str] = None, partial: Optional[str] = None) -> None:
+        """ok 且 partial 為 None → done(100%)；ok 但有 partial（部分對端或檔案未完成）→ partial（不到 100%）。"""
         with self._lock:
             if self._state != "running":
                 return
             self._elapsed = time.monotonic() - self._t0
-            self._state = "done" if ok else "failed"
-            self._error = None if ok else (str(error) if error else "sync_failed")
-            if ok:
+            if not ok:
+                self._state = "failed"
+                self._error = self._safe_error(error)
+            elif partial:
+                self._state = "partial"
+                self._error = self._safe_error(partial)
+                self._percent = min(self._percent, 99)
+            else:
+                self._state = "done"
                 self._percent = 100
             self._touch()
 
@@ -670,6 +683,24 @@ class SyncProgress:
             }
 
 
+def _report_partial(report: Mapping[str, Any]) -> Optional[str]:
+    """頂層 ok 但仍有對端失敗、或檔案失敗／延後／未確認時，回傳固定代碼；否則 None。"""
+    failed_peers = report.get("failed_peers")
+    if isinstance(failed_peers, list) and failed_peers:
+        return "peer_partial_failure"
+    peers = report.get("synced_peers")
+    for item in peers if isinstance(peers, list) else []:
+        st = item.get("stats") if isinstance(item, dict) and isinstance(item.get("stats"), dict) else {}
+        if any(_as_int(st.get(k)) for k in ("outgoing_portable_failed", "incoming_portable_failed",
+                                            "outgoing_portable_unverified", "outgoing_portable_deferred")):
+            return "files_incomplete"
+    groups = report.get("groups")
+    for g in groups if isinstance(groups, list) else []:
+        if isinstance(g, Mapping) and (not g.get("ok") or _report_partial(g)):
+            return "group_partial_failure"
+    return None
+
+
 class SyncJobRunner:
     """memory_sync 的前景／背景執行器：同一時間只允許一個同步，並維護即時進度。"""
 
@@ -694,7 +725,11 @@ class SyncJobRunner:
             if background:
                 t = threading.Thread(target=self._execute, args=(kw,), name="memory-sync-bg", daemon=True)
                 self._thread = t
-                t.start()
+                try:
+                    t.start()
+                except Exception:
+                    progress.finish(False, "thread_start_failed")
+                    return {"ok": False, "error": "thread_start_failed", "status": progress.snapshot()}
                 return {"ok": True, "started": True, "status": progress.snapshot(),
                         "hint": "同步已在背景開始，請用 memory_sync_status 或 scripts/sync_watch.py 查看進度。"}
         return self._execute(kw)
@@ -703,7 +738,8 @@ class SyncJobRunner:
         progress = self._p2p.progress
         try:
             report = self._p2p.sync_now(**kw)
-            progress.finish(bool(report.get("ok")), report.get("error"))
+            ok = bool(report.get("ok"))
+            progress.finish(ok, report.get("error"), _report_partial(report) if ok else None)
         except Exception:
             report = {"ok": False, "error": "sync_crashed", "via": "memory_mcp_proxy"}
             progress.finish(False, "sync_crashed")
@@ -1656,7 +1692,6 @@ class BackgroundP2PSyncManager:
         group_name = str(spec["name"])
         key_id = spec.get("key_id")
         hosts = tuple(spec.get("hosts") or ())
-        self.progress.set_group(group_name)
 
         with redirect_stdout(io.StringIO()):
             daemon = self._make_daemon(spec, discovery_port=discovery_port_override)
@@ -1686,6 +1721,7 @@ class BackgroundP2PSyncManager:
                         "portable_files_count": len(daemon._get_local_portable_manifest()),
                     },
                 }
+            self.progress.set_group(group_name)  # dry-run 已在上面返回，不會改寫進行中同步的顯示
 
             direct_ips: list[str] = list(hosts)
             target_ip: Optional[str] = None
@@ -2801,7 +2837,8 @@ class MemoryProxyService:
         if snap["state"] == "idle":
             human = "目前沒有進行中的同步，也沒有最近的同步紀錄"
         else:
-            tail = {"running": "進行中", "done": "完成", "failed": f"失敗（{snap['error']}）"}[snap["state"]]
+            tail = {"running": "進行中", "done": "完成", "failed": f"失敗（{snap['error']}）",
+                    "partial": f"部分未完成（{snap['error']}）"}[snap["state"]]
             human = f"{snap['bar']}  {snap['stage_label']}  {tail}  {snap['elapsed_s']}s"
             last = st.get("last_report")
             if snap["state"] != "running" and last:
@@ -3186,7 +3223,9 @@ class MCPProxyRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, self.server.service.health_summary())
             return
         if path == "/sync-status":
-            self._send_json(200, self.server.service.sync_jobs.status()["progress"])
+            public = dict(self.server.service.sync_jobs.status()["progress"])
+            public.pop("group", None)  # 無權杖路由不回群組名；錯誤碼已在 SyncProgress 內去敏
+            self._send_json(200, public)
             return
         if path == "/mcp":
             if not self._check_bearer_auth():

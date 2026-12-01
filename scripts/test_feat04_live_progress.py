@@ -203,6 +203,63 @@ class TestSyncJobRunner(unittest.TestCase):
         self.assertNotIn("started", out)  # dry-run 一律同步執行並直接回報
 
 
+class TestReviewRegressions(unittest.TestCase):
+    def test_partial_failure_is_not_reported_as_done_100(self):
+        for report in (
+            {"ok": True, "synced_peers": [{"stats": {}}], "failed_peers": [{"fingerprint": "X"}]},
+            {"ok": True, "synced_peers": [{"stats": {"outgoing_portable_failed": 8}}], "failed_peers": []},
+            {"ok": True, "synced_peers": [{"stats": {"outgoing_portable_unverified": 2}}], "failed_peers": []},
+            {"ok": True, "synced_peers": [{"stats": {"incoming_portable_failed": 1}}], "failed_peers": []},
+        ):
+            with self.subTest(report=report):
+                p2p = FakeP2P()
+                p2p.release.set()
+                p2p.report = report
+                SyncJobRunner(p2p).run({}, background=False)
+                s = p2p.progress.snapshot()
+                self.assertEqual(s["state"], "partial")
+                self.assertLess(s["percent"], 100)
+
+    def test_clean_report_is_done_100(self):
+        p2p = FakeP2P()
+        p2p.release.set()
+        SyncJobRunner(p2p).run({}, background=False)
+        s = p2p.progress.snapshot()
+        self.assertEqual((s["state"], s["percent"]), ("done", 100))
+
+    def test_error_is_sanitized_in_snapshot(self):
+        for raw in ("key_group_not_found:192.168.1.5/AAAA1111", "../../etc/passwd", "x" * 200, "peer_unreachable", "", None):
+            p = SyncProgress()
+            p.begin()
+            p.finish(False, raw)
+            err = p.snapshot()["error"]
+            self.assertRegex(err, r"^[a-z][a-z0-9_]{0,39}$")
+            self.assertNotIn("192", err)
+        p = SyncProgress()
+        p.begin()
+        p.finish(False, "key_group_not_found:evil")
+        self.assertEqual(p.snapshot()["error"], "key_group_not_found")
+
+    def test_dry_run_cannot_rewrite_running_group(self):
+        p = SyncProgress()
+        p.begin()
+        p.set_group("real")
+        p2p = FakeP2P()
+        p2p.progress = p
+        p2p.release.set()
+        SyncJobRunner(p2p).run({"dry_run": True}, background=False)
+        self.assertEqual(p.snapshot()["group"], "real")
+
+    def test_thread_start_failure_frees_the_slot(self):
+        from unittest import mock
+        p2p = FakeP2P()
+        r = SyncJobRunner(p2p)
+        with mock.patch("scripts.memory_mcp_proxy.threading.Thread.start", side_effect=RuntimeError("no threads")):
+            out = r.run({}, background=True)
+        self.assertFalse(out["ok"])
+        self.assertTrue(p2p.progress.begin(), "啟動失敗後不得停在 running")
+
+
 class TestDaemonHook(unittest.TestCase):
     def test_emit_is_safe_without_or_with_bad_callback(self):
         from mesh.daemon import MeshDaemon
@@ -281,6 +338,7 @@ class TestRealSyncReportsAllStages(unittest.TestCase):
                     body = json.loads(r.read())
                 self.assertEqual((body["state"], body["percent"]), ("done", 100))
                 self.assertNotIn("127.0.0.1", json.dumps(body))
+                self.assertNotIn("group", body, "無權杖路由不得回群組名")
                 # 工具介面
                 res = svc._tool_memory_sync_status({})
                 self.assertEqual(res["isError"], False)
