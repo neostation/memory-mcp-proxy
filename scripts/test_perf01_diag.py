@@ -48,9 +48,10 @@ class PerfDiagnosticsTest(unittest.TestCase):
         with patch.object(daemon_module, '_perf_end', side_effect=capture):
             case = TestDualNodeSingleSidedP2PSync('test_single_sided_memory_sync_against_passive_peer')
             case.test_single_sided_memory_sync_against_passive_peer()
-        for step in ('recv_query', 'decrypt_query', 'own_mf_event_ids', 'send_response', 'send_ack', 'total'):
+        for step in ('recv_query', 'decrypt_query', 'own_mf_event_ids', 'export_observations', 'seed_bases', 'select_package_portable', 'send_response', 'send_ack', 'total'):
             self.assertIn(('server', step), seen)
-        self.assertIn(('client', 'recv_response'), seen)
+        for step in ('recv_response', 'build_query', 'seed_bases', 'reconcile', 'package_portable'):
+            self.assertIn(('client', step), seen)
 
     def test_two_nodes_produce_diagnostics_and_failure_is_safe(self):
         with tempfile.TemporaryDirectory() as td:
@@ -83,7 +84,11 @@ class PerfDiagnosticsTest(unittest.TestCase):
             sync()
             for node, side in ((a, 'client'), (b, 'server')):
                 rows = [json.loads(x) for x in (node.agents_root/'logs'/'perf_diag.jsonl').read_text().splitlines()]
-                self.assertIn('total', {r['step'] for r in rows})
+                expected = {'total', 'export_observations', 'seed_bases'}
+                expected |= {'select_package_portable'} if side == 'server' else {'build_query', 'reconcile', 'package_portable'}
+                self.assertTrue(expected <= {r['step'] for r in rows})
+                self.assertTrue(all(set(r) == {'ts', 'pid', 'side', 'step', 'ms', 'n', 'bytes'} for r in rows))
+                self.assertNotIn('synthetic', json.dumps(rows))
                 self.assertTrue(all(r['side'] == side for r in rows))
             for node in nodes:
                 (node.agents_root/'logs'/'perf_diag.jsonl').unlink()
