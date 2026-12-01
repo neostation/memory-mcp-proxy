@@ -6,9 +6,14 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any, Iterable, Optional
+
+
+def _is_valid_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
 
 
 def load_perf_events(paths: Iterable[Path]) -> tuple[list[dict[str, Any]], int]:
@@ -39,9 +44,15 @@ def load_perf_events(paths: Iterable[Path]) -> tuple[list[dict[str, Any]], int]:
                     side not in ("client", "server")
                     or not isinstance(step, str)
                     or not step
-                    or not isinstance(ts, (int, float))
-                    or not isinstance(ms, (int, float))
+                    or not _is_valid_finite_number(ts)
+                    or not _is_valid_finite_number(ms)
+                    or float(ms) < 0.0
                 ):
+                    bad_lines += 1
+                    continue
+                try:
+                    dt.datetime.fromtimestamp(float(ts), tz=dt.timezone.utc)
+                except (OverflowError, OSError, ValueError):
                     bad_lines += 1
                     continue
                 events.append(
@@ -143,33 +154,36 @@ def _format_side_table(title: str, events: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
-_SERVER_PROCESS_STEPS = frozenset({
+_SERVER_REQUIRED_STEPS = frozenset({
+    "decrypt_query",
     "own_mf_checkpoints",
     "own_mf_event_ids",
     "own_mf_skills",
     "own_mf_portable",
-    "seed_bases",
-    "select_package_portable",
     "compute_deltas",
     "encrypt_response",
     "send_response",
 })
+_SERVER_OPTIONAL_STEPS = frozenset({"seed_bases", "select_package_portable"})
 
 
 def _compute_server_process_ms(srv: list[dict[str, Any]]) -> Optional[float]:
-    """計算 server_process 耗時；背景服務路徑的 export_observations 在 recv_query 之後才計入。"""
+    """計算 server_process 耗時；缺少必要步驟回傳 None，背景服務路徑的 export_observations 在 recv_query 之後才計入。"""
     recv_idx = next((i for i, e in enumerate(srv) if e["step"] == "recv_query"), None)
+    seen_required: set[str] = set()
     total = 0.0
-    found = False
     for idx, ev in enumerate(srv):
         step = ev["step"]
-        if step in _SERVER_PROCESS_STEPS:
+        if step in _SERVER_REQUIRED_STEPS:
+            seen_required.add(step)
             total += ev["ms"]
-            found = True
+        elif step in _SERVER_OPTIONAL_STEPS:
+            total += ev["ms"]
         elif step == "export_observations" and recv_idx is not None and idx > recv_idx:
             total += ev["ms"]
-            found = True
-    return total if found else None
+    if seen_required != _SERVER_REQUIRED_STEPS:
+        return None
+    return total
 
 
 def format_report(
@@ -181,12 +195,9 @@ def format_report(
     """產生完整文字報表。"""
     sessions = split_sync_sessions(events, last_n=last_n)
     if not sessions:
-        return f"無可用診斷紀錄（略過壞行：{bad_lines}）。"
+        return f"無可用診斷紀錄（已略過 {bad_lines} 行無效紀錄）。"
 
     out: list[str] = []
-    if bad_lines > 0:
-        out.append(f"（已略過 {bad_lines} 行無效紀錄）")
-
     for idx, (cli, srv) in enumerate(sessions, start=1):
         ref_ts = cli[-1]["ts"] if cli else srv[-1]["ts"]
         ts_str = dt.datetime.fromtimestamp(ref_ts, tz=dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -199,13 +210,17 @@ def format_report(
         if recv_ev is not None and server_process_ms is not None:
             net_ms = recv_ev["ms"] - server_process_ms
             out.append(
-                f"  網路/等待估算 (client.recv_response - server_process): "
+                f"  殘差（網路＋等待＋未計時處理，含診斷 I/O、背景 daemon 建立／鎖等待）: "
                 f"{net_ms:.2f} ms ({recv_ev['ms']:.2f} - {server_process_ms:.2f})"
                 "（可能略負，屬時鐘與往返誤差）"
             )
         else:
-            out.append("  網路/等待估算 (client.recv_response - server_process): N/A（缺少步驟）")
+            out.append("  殘差（網路＋等待＋未計時處理）: 不完整／N/A（缺少必要步驟）")
         out.append("")
+
+    out.append("限制說明：同端並行同步會混段，診斷時請序列執行；client 的 replay 可能巢狀在 apply_in。")
+    if bad_lines > 0:
+        out.append(f"（已略過 {bad_lines} 行無效紀錄）")
 
     return "\n".join(out).rstrip() + "\n"
 
