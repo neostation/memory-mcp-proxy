@@ -1246,7 +1246,7 @@ def _load_mesh_support(agents_home: Path) -> Optional[dict[str, Any]]:
         sys.path.insert(0, parent_str)
 
     try:
-        from mesh.daemon import MeshDaemon, send_framed_msg, recv_framed_msg  # type: ignore
+        from mesh.daemon import MeshDaemon, send_framed_msg, recv_framed_msg, _perf_call, _perf_start, _perf_end  # type: ignore
         from mesh.discovery import (  # type: ignore
             create_discovery_packet,
             verify_discovery_packet,
@@ -1259,6 +1259,7 @@ def _load_mesh_support(agents_home: Path) -> Optional[dict[str, Any]]:
 
     return {
         "MeshDaemon": MeshDaemon,
+        "_perf_call": _perf_call, "_perf_start": _perf_start, "_perf_end": _perf_end,
         "send_framed_msg": send_framed_msg,
         "recv_framed_msg": recv_framed_msg,
         "create_discovery_packet": create_discovery_packet,
@@ -1535,8 +1536,10 @@ class BackgroundP2PSyncManager:
         recv_framed_msg = self._mesh["recv_framed_msg"]
         send_framed_msg = self._mesh["send_framed_msg"]
 
+        _perf_call, _perf_start, _perf_end = (self._mesh[k] for k in ("_perf_call", "_perf_start", "_perf_end"))
+        _perf_total = _perf_start()
         try:
-            raw = recv_framed_msg(conn, timeout=10.0)
+            raw = _perf_call(self.agents_home, "server", "recv_query", recv_framed_msg, conn, timeout=10.0)
             if not raw:
                 return
             specs, err = self._load_group_specs()
@@ -1551,7 +1554,7 @@ class BackgroundP2PSyncManager:
                     cand = self._make_daemon(spec)
                     try:
                         cand._auto_trust_sender_if_same_key(raw, addr[0])
-                        fp, dec = cand.transport.decrypt_payload(raw)
+                        fp, dec = _perf_call(self.agents_home, "server", "decrypt_query", cand.transport.decrypt_payload, raw)
                         if dec.get("type") != "watermark_query":
                             continue
                         if cand.key_id and dec.get("key_id") != cand.key_id:
@@ -1572,6 +1575,7 @@ class BackgroundP2PSyncManager:
                 peer_skills = query.get("skills_manifest", {})
                 peer_portable = query.get("portable_manifest")
 
+                _deltas_start = _perf_start()
                 deltas_for_peer = []
                 for j_file in daemon.journal_mgr.list_all_journals():
                     peer_line = peer_checkpoints.get(j_file.name, 0)
@@ -1584,7 +1588,8 @@ class BackgroundP2PSyncManager:
                     if new_lines:
                         deltas_for_peer.append({"journal": j_file.name, "lines": new_lines})
 
-                my_skills = daemon._get_local_skills_manifest()
+                _perf_end(self.agents_home, "server", "compute_deltas", _deltas_start)
+                my_skills = _perf_call(self.agents_home, "server", "own_mf_skills", daemon._get_local_skills_manifest, )
                 server_skills_packages = {}
                 skills_needed_from_peer = []
                 for s_name, s_hash in my_skills.items():
@@ -1600,13 +1605,13 @@ class BackgroundP2PSyncManager:
                     ):
                         skills_needed_from_peer.append(s_name)
 
-                my_portable = daemon._get_local_portable_manifest(include_skills=True)
+                my_portable = _perf_call(self.agents_home, "server", "own_mf_portable", daemon._get_local_portable_manifest, include_skills=True)
                 daemon._seed_identical_bases(my_portable, peer_portable)
                 to_send_portable = daemon._select_server_portable_paths(my_portable, peer_portable)
                 server_portable_pkg = daemon._package_portable_files(to_send_portable)
 
-                my_status = daemon._get_local_journal_checkpoints()
-                my_event_ids = daemon._get_all_journal_event_ids()
+                my_status = _perf_call(self.agents_home, "server", "own_mf_checkpoints", daemon._get_local_journal_checkpoints, )
+                my_event_ids = _perf_call(self.agents_home, "server", "own_mf_event_ids", daemon._get_all_journal_event_ids, )
                 resp_payload: dict[str, Any] = {
                     "type": "sync_response",
                     "key_id": daemon.key_id,
@@ -1618,10 +1623,12 @@ class BackgroundP2PSyncManager:
                     "portable_manifest": my_portable,
                     "portable_packages": server_portable_pkg,
                 }
-                send_framed_msg(conn, daemon.transport.encrypt_payload(sender_fp, resp_payload))
+                encrypted_response = _perf_call(self.agents_home, "server", "encrypt_response", daemon.transport.encrypt_payload, sender_fp, resp_payload)
+                _perf_call(self.agents_home, "server", "send_response", send_framed_msg, conn, encrypted_response)
 
                 portable_result = {"applied": 0, "skipped": 0, "failed_count": 0, "failed": []}
-                raw_push = recv_framed_msg(conn, timeout=20.0)
+                raw_push = _perf_call(self.agents_home, "server", "wait_push", recv_framed_msg, conn, timeout=20.0)
+                _apply_start = _perf_start()
                 if raw_push:
                     _, push_payload = daemon.transport.decrypt_payload(raw_push)
                     if push_payload.get("type") == "delta_push":
@@ -1644,12 +1651,14 @@ class BackgroundP2PSyncManager:
                             return_details=True,
                         )
 
-                send_framed_msg(conn, daemon.transport.encrypt_payload(sender_fp, {"type": "ack", "portable_result": portable_result}))
+                _perf_end(self.agents_home, "server", "apply_push", _apply_start)
+                _perf_call(self.agents_home, "server", "send_ack", send_framed_msg, conn, daemon.transport.encrypt_payload(sender_fp, {"type": "ack", "portable_result": portable_result}))
                 self.last_sync_at = _utc_now()
                 self._last_sync_times[f"{daemon.key_id or 'default'}:{sender_fp}"] = time.time()
         except Exception:
             pass
         finally:
+            _perf_end(self.agents_home, "server", "total", _perf_total)
             try:
                 conn.close()
             except OSError:
@@ -1707,7 +1716,8 @@ class BackgroundP2PSyncManager:
         hosts = tuple(spec.get("hosts") or ())
 
         with redirect_stdout(io.StringIO()):
-            daemon = self._make_daemon(spec, discovery_port=discovery_port_override)
+            _perf_call = self._mesh["_perf_call"]
+            daemon = _perf_call(self.agents_home, "client", "make_daemon", self._make_daemon, spec, discovery_port=discovery_port_override)
             trusted = daemon.pairing_mgr.load_trusted_devices()
             local_fp = daemon.pairing_mgr.local_fingerprint.upper()
 
@@ -1760,8 +1770,8 @@ class BackgroundP2PSyncManager:
                     target_fp = p_clean.upper()
 
             with self._sync_lock, self._layer1_lock:
-                exported = daemon.ensure_observations_exported()
-                discovered = daemon.discover_peers(
+                exported = _perf_call(self.agents_home, "client", "export_observations", daemon.ensure_observations_exported)
+                discovered = _perf_call(self.agents_home, "client", "discover", daemon.discover_peers,
                     timeout=min(max(timeout, 0.2), 10.0),
                     direct_ips=direct_ips or None,
                 )
@@ -1837,7 +1847,7 @@ class BackgroundP2PSyncManager:
                     if daemon.sync_with_peer(ip, port, fp):
                         self.progress.enter("replay")
                         daemon.pairing_mgr.update_device_ip(fp, ip)
-                        replayed = sum(daemon.replay_engine.replay_all_journals().values())
+                        replayed = sum(_perf_call(self.agents_home, "client", "replay", daemon.replay_engine.replay_all_journals).values())
                         cache_key = f"{key_id or 'default'}:{fp}"
                         self._last_sync_times[cache_key] = time.time()
                         self.last_sync_at = _utc_now()
