@@ -48,6 +48,50 @@ from mesh.transport import SecureTransport
 from security.notify import prompt_desktop_approval
 from security.pairing import DevicePairingManager
 
+# 診斷只輸出固定欄位及統計值；任何診斷錯誤不得影響同步。
+_perf_lock = threading.Lock()
+
+def _perf_start():
+    try:
+        return time.perf_counter()
+    except Exception:
+        return None
+
+def _perf_end(root, side, step, start, n=None, byte_count=None):
+    try:
+        if start is None:
+            return
+        row = {"ts": time.time(), "pid": os.getpid(), "side": side, "step": step,
+               "ms": round((time.perf_counter() - start) * 1000, 2),
+               "n": n if type(n) is int else None,
+               "bytes": byte_count if type(byte_count) is int else None}
+        data = (json.dumps(row, separators=(",", ":")) + "\n").encode("utf-8")
+        with _perf_lock:
+            directory = Path(root) / "logs"
+            directory.mkdir(parents=True, exist_ok=True)
+            path = directory / "perf_diag.jsonl"
+            with journal_append_lock(path):
+                if path.exists() and path.stat().st_size + len(data) > 2 * 1024 * 1024:
+                    os.replace(path, directory / "perf_diag.jsonl.1")
+                with path.open("ab") as out:
+                    out.write(data)
+    except Exception:
+        pass
+
+def _perf_call(root, side, step, func, *args, **kwargs):
+    start = _perf_start()
+    result = None
+    try:
+        result = func(*args, **kwargs)
+        return result
+    finally:
+        try:
+            n = len(result) if isinstance(result, (dict, list, tuple, set)) else None
+            size = len(result) if isinstance(result, (bytes, bytearray)) else None
+            _perf_end(root, side, step, start, n, size)
+        except Exception:
+            pass
+
 _PORTABLE_TOP_FILES = frozenset({"AGENTS.md", "AGENTS_zh-TW.md", "agentignore"})
 _PORTABLE_PREFIX_DIRS = ("rules", "scripts", "mesh", "hooks")
 _PORTABLE_MEMORY_FILES = frozenset({
@@ -1176,15 +1220,17 @@ class MeshDaemon:
 
     def _handle_sync_client(self, conn: socket.socket, addr: tuple[str, int]):
         print(f"[DEBUG] Accepted connection from {addr}")
+        _perf_total = None
         try:
             self.ensure_observations_exported()
-            raw = recv_framed_msg(conn, timeout=10.0)
+            _perf_total = _perf_start()
+            raw = _perf_call(self.agents_root, "server", "recv_query", recv_framed_msg, conn, timeout=10.0)
             print(f"[DEBUG] received raw: {bool(raw)}")
             if not raw:
                 return
 
             self._auto_trust_sender_if_same_key(raw, addr[0])
-            sender_fp, query = self.transport.decrypt_payload(raw)
+            sender_fp, query = _perf_call(self.agents_root, "server", "decrypt_query", self.transport.decrypt_payload, raw)
             if query.get("type") != "watermark_query":
                 return
             if self.key_id and query.get("key_id") != self.key_id:
@@ -1195,6 +1241,7 @@ class MeshDaemon:
             peer_skills = query.get("skills_manifest", {})
             peer_portable = query.get("portable_manifest")
 
+            _deltas_start = _perf_start()
             deltas_for_peer = []
             for j_file in self.journal_mgr.list_all_journals():
                 peer_line = peer_checkpoints.get(j_file.name, 0)
@@ -1204,7 +1251,8 @@ class MeshDaemon:
                     deltas_for_peer.append({"journal": j_file.name, "lines": new_lines})
             self.last_sync_stats["outgoing_events"] += sum(len(d["lines"]) for d in deltas_for_peer)
 
-            my_skills = self._get_local_skills_manifest()
+            _perf_end(self.agents_root, "server", "compute_deltas", _deltas_start)
+            my_skills = _perf_call(self.agents_root, "server", "own_mf_skills", self._get_local_skills_manifest, )
             server_skills_packages = {}
             skills_needed_from_peer = []
             for s_name, s_hash in my_skills.items():
@@ -1216,13 +1264,13 @@ class MeshDaemon:
                 if s_name not in my_skills and s_name not in self.EXCLUDED_SKILLS and peer_portable is None:
                     skills_needed_from_peer.append(s_name)
 
-            my_portable = self._get_local_portable_manifest(include_skills=True)
+            my_portable = _perf_call(self.agents_root, "server", "own_mf_portable", self._get_local_portable_manifest, include_skills=True)
             self._seed_identical_bases(my_portable, peer_portable)
             to_send_portable = self._select_server_portable_paths(my_portable, peer_portable)
             server_portable_pkg = self._package_portable_files(to_send_portable)
 
-            my_status = self._get_local_journal_checkpoints()
-            my_event_ids = self._get_all_journal_event_ids()
+            my_status = _perf_call(self.agents_root, "server", "own_mf_checkpoints", self._get_local_journal_checkpoints, )
+            my_event_ids = _perf_call(self.agents_root, "server", "own_mf_event_ids", self._get_all_journal_event_ids, )
             resp_payload: Dict[str, Any] = {
                 "type": "sync_response",
                 "key_id": self.key_id,
@@ -1234,11 +1282,13 @@ class MeshDaemon:
                 "portable_manifest": my_portable,
                 "portable_packages": server_portable_pkg,
             }
-            send_framed_msg(conn, self.transport.encrypt_payload(sender_fp, resp_payload))
+            encrypted_response = _perf_call(self.agents_root, "server", "encrypt_response", self.transport.encrypt_payload, sender_fp, resp_payload)
+            _perf_call(self.agents_root, "server", "send_response", send_framed_msg, conn, encrypted_response)
             self.last_sync_stats["outgoing_skills"] += len(server_skills_packages)
 
             portable_result = {"applied": 0, "skipped": 0, "failed_count": 0, "failed": []}
-            raw_push = recv_framed_msg(conn, timeout=_sync_ack_timeout_s())  # 發送端打包可能很慢（Windows 實測逾 20 秒），等待推送不可過短（BUG-09）
+            raw_push = _perf_call(self.agents_root, "server", "wait_push", recv_framed_msg, conn, timeout=_sync_ack_timeout_s())  # 發送端打包可能很慢（Windows 實測逾 20 秒），等待推送不可過短（BUG-09）
+            _apply_start = _perf_start()
             if raw_push:
                 _, push_payload = self.transport.decrypt_payload(raw_push)
                 if push_payload.get("type") == "delta_push":
@@ -1269,11 +1319,13 @@ class MeshDaemon:
                     if push_payload.get("conflicts"):
                         self.last_sync_stats["conflicts"] = list(push_payload["conflicts"])
 
-            send_framed_msg(conn, self.transport.encrypt_payload(sender_fp, {"type": "ack", "portable_result": portable_result}))
+            _perf_end(self.agents_root, "server", "apply_push", _apply_start)
+            _perf_call(self.agents_root, "server", "send_ack", send_framed_msg, conn, self.transport.encrypt_payload(sender_fp, {"type": "ack", "portable_result": portable_result}))
 
         except Exception:
             pass
         finally:
+            _perf_end(self.agents_root, "server", "total", _perf_total)
             try:
                 conn.close()
             except OSError:
@@ -1305,7 +1357,8 @@ class MeshDaemon:
         if not self.pairing_mgr.is_trusted(peer_fp):
             return False
 
-        self.ensure_observations_exported()
+        _perf_total = _perf_start()
+        _perf_call(self.agents_root, "client", "export_observations", self.ensure_observations_exported)
         self.last_sync_stats = self._empty_stats()
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1315,10 +1368,10 @@ class MeshDaemon:
             sock.connect((peer_ip, peer_port))
             self._emit_progress("exchange")
 
-            my_status = self._get_local_journal_checkpoints()
-            my_event_ids = self._get_all_journal_event_ids()
-            my_skills = self._get_local_skills_manifest()
-            my_portable = self._get_local_portable_manifest(include_skills=True)
+            my_status = _perf_call(self.agents_root, "client", "mf_checkpoints", self._get_local_journal_checkpoints, )
+            my_event_ids = _perf_call(self.agents_root, "client", "mf_event_ids", self._get_all_journal_event_ids, )
+            my_skills = _perf_call(self.agents_root, "client", "mf_skills", self._get_local_skills_manifest, )
+            my_portable = _perf_call(self.agents_root, "client", "mf_portable", self._get_local_portable_manifest, include_skills=True)
             retry_state = self._read_retry_state().get(peer_fp.upper(), {})
             if not isinstance(retry_state, dict):
                 raise ValueError("invalid retry state")
@@ -1333,17 +1386,19 @@ class MeshDaemon:
                 "skills_manifest": my_skills,
                 "portable_manifest": my_portable,
             }
-            send_framed_msg(sock, self.transport.encrypt_payload(peer_fp, query_payload))
+            encrypted_query = _perf_call(self.agents_root, "client", "encrypt_query", self.transport.encrypt_payload, peer_fp, query_payload)
+            _perf_call(self.agents_root, "client", "send_query", send_framed_msg, sock, encrypted_query)
 
-            raw_resp = recv_framed_msg(sock, timeout=20.0)
+            raw_resp = _perf_call(self.agents_root, "client", "recv_response", recv_framed_msg, sock, timeout=20.0)
             if not raw_resp:
                 return False
 
-            _, resp = self.transport.decrypt_payload(raw_resp)
+            _, resp = _perf_call(self.agents_root, "client", "decrypt_response", self.transport.decrypt_payload, raw_resp)
             if self.key_id and resp.get("key_id") != self.key_id:
                 return False
             self._emit_progress("apply_in")
 
+            _apply_start = _perf_start()
             peer_deltas = resp.get("deltas", [])
             peer_checkpoints = resp.get("my_checkpoints", {})
             peer_event_ids_map = resp.get("my_journal_event_ids") or {}
@@ -1357,7 +1412,7 @@ class MeshDaemon:
                 total_incoming += self._append_journal_lines(d.get("journal"), d.get("lines", []))
 
             if total_incoming > 0:
-                self.replay_engine.replay_all_journals()
+                _perf_call(self.agents_root, "client", "replay", self.replay_engine.replay_all_journals)
             self.last_sync_stats["incoming_events"] += total_incoming
 
             skills_unpacked = 0
@@ -1400,6 +1455,8 @@ class MeshDaemon:
             self.last_sync_stats["conflicts"] = conflicts
             self.last_sync_stats["conflict_copies"] = conflict_copies
 
+            _perf_end(self.agents_root, "client", "apply_in", _apply_start)
+            _build_start = _perf_start()
             deltas_for_peer = []
             for j_file in self.journal_mgr.list_all_journals():
                 peer_line = peer_checkpoints.get(j_file.name, 0)
@@ -1435,11 +1492,12 @@ class MeshDaemon:
                 "merged_auto": merged_auto,
                 "conflicts": conflicts,
             }
+            _perf_end(self.agents_root, "client", "build_push", _build_start)
             self._emit_progress("send_out", 0, len(push_back_paths))
-            send_framed_msg(sock, self.transport.encrypt_payload(peer_fp, push_payload))
+            _perf_call(self.agents_root, "client", "send_push", send_framed_msg, sock, self.transport.encrypt_payload(peer_fp, push_payload))
             self._emit_progress("confirm")
 
-            raw_ack = recv_framed_msg(sock, timeout=_sync_ack_timeout_s())
+            raw_ack = _perf_call(self.agents_root, "client", "recv_ack", recv_framed_msg, sock, timeout=_sync_ack_timeout_s())
             if not raw_ack:
                 return False
             ack_sender, ack = self.transport.decrypt_payload(raw_ack)
@@ -1493,6 +1551,7 @@ class MeshDaemon:
             print(f"[DEBUG] sync_with_peer crashed: {e}")
             return False
         finally:
+            _perf_end(self.agents_root, "client", "total", _perf_total)
             try:
                 sock.close()
             except OSError:
