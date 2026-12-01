@@ -1569,7 +1569,7 @@ class BackgroundP2PSyncManager:
                 if daemon is None or query is None:
                     return
 
-                daemon.ensure_observations_exported()
+                _perf_call(self.agents_home, "server", "export_observations", daemon.ensure_observations_exported)
                 peer_checkpoints = query.get("checkpoints", {})
                 peer_event_ids_map = query.get("journal_event_ids") or {}
                 peer_skills = query.get("skills_manifest", {})
@@ -1606,9 +1606,11 @@ class BackgroundP2PSyncManager:
                         skills_needed_from_peer.append(s_name)
 
                 my_portable = _perf_call(self.agents_home, "server", "own_mf_portable", daemon._get_local_portable_manifest, include_skills=True)
-                daemon._seed_identical_bases(my_portable, peer_portable)
+                _perf_call(self.agents_home, "server", "seed_bases", daemon._seed_identical_bases, my_portable, peer_portable)
+                _select_start = _perf_start()
                 to_send_portable = daemon._select_server_portable_paths(my_portable, peer_portable)
                 server_portable_pkg = daemon._package_portable_files(to_send_portable)
+                _perf_end(self.agents_home, "server", "select_package_portable", _select_start)
 
                 my_status = _perf_call(self.agents_home, "server", "own_mf_checkpoints", daemon._get_local_journal_checkpoints, )
                 my_event_ids = _perf_call(self.agents_home, "server", "own_mf_event_ids", daemon._get_all_journal_event_ids, )

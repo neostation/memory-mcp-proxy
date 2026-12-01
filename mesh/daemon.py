@@ -1222,7 +1222,7 @@ class MeshDaemon:
         print(f"[DEBUG] Accepted connection from {addr}")
         _perf_total = None
         try:
-            self.ensure_observations_exported()
+            _perf_call(self.agents_root, "server", "export_observations", self.ensure_observations_exported)
             _perf_total = _perf_start()
             raw = _perf_call(self.agents_root, "server", "recv_query", recv_framed_msg, conn, timeout=10.0)
             print(f"[DEBUG] received raw: {bool(raw)}")
@@ -1265,9 +1265,11 @@ class MeshDaemon:
                     skills_needed_from_peer.append(s_name)
 
             my_portable = _perf_call(self.agents_root, "server", "own_mf_portable", self._get_local_portable_manifest, include_skills=True)
-            self._seed_identical_bases(my_portable, peer_portable)
+            _perf_call(self.agents_root, "server", "seed_bases", self._seed_identical_bases, my_portable, peer_portable)
+            _select_start = _perf_start()
             to_send_portable = self._select_server_portable_paths(my_portable, peer_portable)
             server_portable_pkg = self._package_portable_files(to_send_portable)
+            _perf_end(self.agents_root, "server", "select_package_portable", _select_start)
 
             my_status = _perf_call(self.agents_root, "server", "own_mf_checkpoints", self._get_local_journal_checkpoints, )
             my_event_ids = _perf_call(self.agents_root, "server", "own_mf_event_ids", self._get_all_journal_event_ids, )
@@ -1372,6 +1374,7 @@ class MeshDaemon:
             my_event_ids = _perf_call(self.agents_root, "client", "mf_event_ids", self._get_all_journal_event_ids, )
             my_skills = _perf_call(self.agents_root, "client", "mf_skills", self._get_local_skills_manifest, )
             my_portable = _perf_call(self.agents_root, "client", "mf_portable", self._get_local_portable_manifest, include_skills=True)
+            _query_start = _perf_start()
             retry_state = self._read_retry_state().get(peer_fp.upper(), {})
             if not isinstance(retry_state, dict):
                 raise ValueError("invalid retry state")
@@ -1386,6 +1389,7 @@ class MeshDaemon:
                 "skills_manifest": my_skills,
                 "portable_manifest": my_portable,
             }
+            _perf_end(self.agents_root, "client", "build_query", _query_start)
             encrypted_query = _perf_call(self.agents_root, "client", "encrypt_query", self.transport.encrypt_payload, peer_fp, query_payload)
             _perf_call(self.agents_root, "client", "send_query", send_framed_msg, sock, encrypted_query)
 
@@ -1421,8 +1425,10 @@ class MeshDaemon:
                     skills_unpacked += 1
             self.last_sync_stats["incoming_skills"] += skills_unpacked
 
+            _seed_start = _perf_start()
             self._seed_identical_bases({rel: meta for rel, meta in my_portable.items()
                                        if hashlib.sha256(rel.encode("utf-8", errors="surrogatepass")).hexdigest() not in active_retries}, peer_portable)
+            _perf_end(self.agents_root, "client", "seed_bases", _seed_start)
             (
                 inc_p,
                 push_back_paths,
@@ -1432,7 +1438,7 @@ class MeshDaemon:
                 inc_skill_cnt,
                 updated_vcs,
                 incoming_failures,
-            ) = self._reconcile_client_portable(
+            ) = _perf_call(self.agents_root, "client", "reconcile", self._reconcile_client_portable,
                 incoming_portable_pkg, my_portable, peer_portable, peer_fp,
             )
             now = time.time()
@@ -1473,7 +1479,7 @@ class MeshDaemon:
                     client_skills_packages[s_name] = pkg
             self.last_sync_stats["outgoing_skills"] += len(client_skills_packages)
 
-            client_portable_pkg = self._package_portable_files(push_back_paths)
+            client_portable_pkg = _perf_call(self.agents_root, "client", "package_portable", self._package_portable_files, push_back_paths)
             # 清單只是候選；打包失敗時沒有傳送任何檔案，不得宣稱同步成功。
             if push_back_paths and not client_portable_pkg:
                 return False
