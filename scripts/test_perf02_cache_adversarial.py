@@ -362,7 +362,15 @@ class TestPerf02CacheAdversarial(unittest.TestCase):
 
             def _reader(idx: int) -> None:
                 try:
-                    d = self._make_daemon(root, fp=f"READ{idx:04d}")
+                    d = MeshDaemon(
+                        cluster_token="test_perf02_adv_token",
+                        security_root=root / "security",
+                        memory_root=root / "memory",
+                        skills_root=root / "skills",
+                        agents_root=root,
+                        local_fingerprint=f"READ{idx:04d}",
+                        key_id=f"r{idx}",
+                    )
                     while not stop.is_set():
                         m = d._get_local_portable_manifest(include_skills=False)
                         self.assertIn("AGENTS.md", m)
