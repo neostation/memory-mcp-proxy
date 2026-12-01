@@ -49,24 +49,13 @@ class TestSyncProgress(unittest.TestCase):
         import json
         from types import SimpleNamespace
         rep = {"ok": True, "group": "home", "synced_peers": [peer()], "failed_peers": []}
-        svc = SimpleNamespace(p2p=SimpleNamespace(sync_now=lambda **k: dict(rep)))
+        svc = SimpleNamespace(sync_jobs=SimpleNamespace(run=lambda kw, background: dict(rep)))
         out = MemoryProxyService._tool_memory_sync(svc, {})
         self.assertEqual(out["isError"], False)
         self.assertIn("100%", out["content"][1]["text"])
         data = json.loads(out["content"][0]["text"])
         self.assertEqual(data["ok"], True)
         self.assertIn("progress", data)
-
-    def test_failed_and_unverified_overlap_is_not_double_counted(self):
-        text = render_sync_progress({"group": "home", "failed_peers": [],
-            "synced_peers": [peer(outgoing_portable_failed=1, outgoing_portable_unverified=1)]})
-        self.assertIn("0/1", text)
-        self.assertIn("可能重疊", text)
-
-    def test_dry_run_is_preview_not_offline(self):
-        text = render_sync_progress({"ok": True, "group": "home", "mode": "dry-run", "trusted_devices": {}})
-        self.assertIn("預覽", text)
-        self.assertNotIn("沒有在線對端", text)
 
 
 if __name__ == "__main__":

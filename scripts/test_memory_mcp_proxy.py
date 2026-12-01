@@ -317,6 +317,7 @@ class TestIsolatedHTTPE2E(unittest.TestCase):
                 "memory_reflect",
                 "memory_status",
                 "memory_sync",
+                "memory_sync_status",
                 "project_scaffold",
                 "project_health",
                 "agentignore_check",

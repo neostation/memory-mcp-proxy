@@ -49,11 +49,12 @@ PROXY_VERSION = "1.3.0"
 PROXY_INSTRUCTIONS = (
     "Memory MCP Proxy (Option B v1.3.0) is the unified runtime for memory, cross-device P2P sync, "
     "project scaffolding, and .agentignore security checks (zero host PreToolUse hooks required). "
-    "Use ONLY these 8 tools: "
+    "Use ONLY these 9 tools: "
     "(1) memory_recall / memory_reflect for Layer 1 memory.db and Layer 2 Hindsight reads; "
     "(2) memory_retain for durable memory persistence (Layer 1 privacy & .agentignore gate, SQLite commit, Hindsight outbox); "
     "(3) memory_sync for immediate single-sided cross-device P2P sync on '記憶同步' "
-    "(background listener/auto-sync stay active automatically); "
+    "(background listener/auto-sync stay active automatically; pass background=true to return at once) "
+    "and memory_sync_status to read the live sync progress bar; "
     "(4) project_scaffold / project_health when creating or onboarding a project missing init.sh, init.py, feature_list.json, or progress.md; "
     "(5) agentignore_check to verify whether file paths are protected by global ~/.agents/agentignore or project .agentignore; "
     "(6) memory_status for health, outbox, and P2P diagnostics. "
@@ -76,6 +77,7 @@ ALLOWED_TOOLS = frozenset({
     "memory_reflect",
     "memory_status",
     "memory_sync",
+    "memory_sync_status",
     "project_scaffold",
     "project_health",
     "agentignore_check",
@@ -467,7 +469,12 @@ def _render_group_progress(report: Mapping[str, Any], lines: list[str]) -> None:
         lines.append("預覽（dry-run）：未執行任何同步，也未探測對端是否在線")
         return
     if not peers and not failed:
-        lines.append(f"{_progress_bar(0, 1)}  沒有在線對端（{report.get('error') or '無資料'}）")
+        err = report.get("error")
+        if err and err != "no_online_peers":
+            # 群組不存在、mesh 模組不可用等是「同步沒有執行」，不能推斷成對端離線。
+            lines.append(f"{_progress_bar(0, 1)}  同步未執行（{err}）")
+        else:
+            lines.append(f"{_progress_bar(0, 1)}  沒有在線對端（{err or '無資料'}）")
         return
     for item in peers:
         st = item.get("stats") if isinstance(item.get("stats"), dict) else {}
@@ -524,6 +531,193 @@ def render_sync_progress(report: Mapping[str, Any]) -> str:
     lines = [f"記憶同步進度（群組 {report.get('group', '-')}）"]
     _render_group_progress(report, lines)
     return "\n".join(lines)
+
+
+class SyncProgress:
+    """同步即時進度（執行緒安全，純記憶體，不含任何 IP／指紋）。
+
+    階段加權：探測對端 10 → 每個對端（連線 10、交換清單 20、套用對端變更 25、傳送本機變更 20、
+    等待對端確認 10、重放 5，合計 90）。百分比只增不減，執行中最多 99，結束成功才 100。
+    """
+
+    DISCOVER_WEIGHT = 10
+    PEER_STAGES = (("connect", 10), ("exchange", 20), ("apply_in", 25),
+                   ("send_out", 20), ("confirm", 10), ("replay", 5))
+    LABELS = {"discover": "探測對端", "connect": "建立連線", "exchange": "交換清單",
+              "apply_in": "套用對端變更", "send_out": "傳送本機變更",
+              "confirm": "等待對端確認", "replay": "重放記憶"}
+    _ORDER = ("discover",) + tuple(n for n, _ in PEER_STAGES)
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._run_id = 0
+        self._state = "idle"
+        self._reset_run()
+
+    def _reset_run(self) -> None:
+        self._stage_idx = 0
+        self._frac = 0.0
+        self._group = None
+        self._peer_index = 0
+        self._peer_total = 1
+        self._percent = 0
+        self._error = None
+        self._history: list[str] = []
+        self._t0 = time.monotonic()
+        self._elapsed = 0.0
+        self._updated_at = time.time()
+
+    def _touch(self) -> None:
+        self._updated_at = time.time()
+
+    def _recompute(self) -> None:
+        if self._stage_idx == 0:
+            peer_frac = 0.0
+        else:
+            before = sum(w for _, w in self.PEER_STAGES[: self._stage_idx - 1])
+            weight = self.PEER_STAGES[self._stage_idx - 1][1]
+            peer_frac = (before + weight * self._frac) / 90.0
+        pct = self.DISCOVER_WEIGHT + 90.0 * (self._peer_index + peer_frac) / self._peer_total
+        if self._stage_idx == 0 and self._peer_index == 0:
+            pct = 0.0
+        self._percent = max(self._percent, min(99, int(pct)))
+
+    def begin(self) -> bool:
+        """開始新的一輪；已有進行中則回傳 False。"""
+        with self._lock:
+            if self._state == "running":
+                return False
+            self._run_id += 1
+            self._state = "running"
+            self._reset_run()
+            self._history = ["discover"]
+            return True
+
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._state == "running"
+
+    def set_group(self, name: str) -> None:
+        with self._lock:
+            if self._state == "running":
+                self._group = str(name)
+                self._touch()
+
+    def begin_peer(self, index: int, total: int) -> None:
+        with self._lock:
+            if self._state != "running":
+                return
+            self._peer_total = max(1, _as_int(total))
+            self._peer_index = min(_as_int(index), self._peer_total - 1)
+            self._stage_idx = 0
+            self._frac = 0.0
+            self._recompute()
+            self._touch()
+
+    def enter(self, stage: str, done: Any = None, total: Any = None) -> None:
+        with self._lock:
+            if self._state != "running" or stage not in self._ORDER:
+                return
+            idx = self._ORDER.index(stage)
+            frac = 0.0
+            tot = _as_int(total)
+            if tot > 0:
+                frac = min(1.0, _as_int(done) / tot)
+            if idx < self._stage_idx or (idx == self._stage_idx and frac < self._frac):
+                return
+            if idx > self._stage_idx:
+                self._stage_idx = idx
+                if not self._history or self._history[-1] != stage:
+                    self._history.append(stage)
+                self._frac = frac
+            else:
+                self._frac = frac
+            self._recompute()
+            self._touch()
+
+    def finish(self, ok: bool, error: Optional[str] = None) -> None:
+        with self._lock:
+            if self._state != "running":
+                return
+            self._elapsed = time.monotonic() - self._t0
+            self._state = "done" if ok else "failed"
+            self._error = None if ok else (str(error) if error else "sync_failed")
+            if ok:
+                self._percent = 100
+            self._touch()
+
+    def history(self) -> list[str]:
+        with self._lock:
+            return list(self._history)
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            stage = self._ORDER[self._stage_idx] if self._state != "idle" else None
+            elapsed = (time.monotonic() - self._t0) if self._state == "running" else self._elapsed
+            return {
+                "state": self._state,
+                "run_id": self._run_id,
+                "group": self._group,
+                "stage": stage,
+                "stage_label": self.LABELS.get(stage or "", ""),
+                "percent": self._percent,
+                "peer_index": self._peer_index,
+                "peer_total": self._peer_total,
+                "elapsed_s": round(elapsed, 1),
+                "error": self._error,
+                "bar": _progress_bar(self._percent, 100),
+                "updated_at": self._updated_at,
+            }
+
+
+class SyncJobRunner:
+    """memory_sync 的前景／背景執行器：同一時間只允許一個同步，並維護即時進度。"""
+
+    def __init__(self, p2p: Any) -> None:
+        self._p2p = p2p
+        self._thread: Optional[threading.Thread] = None
+        self._last: Optional[dict[str, Any]] = None
+        self._guard = threading.Lock()
+
+    def run(self, kw: Mapping[str, Any], *, background: bool) -> dict[str, Any]:
+        kw = dict(kw)
+        if kw.get("dry_run"):
+            return self._p2p.sync_now(**kw)  # 預覽不探測、不追蹤進度
+        progress = self._p2p.progress
+        with self._guard:
+            if not progress.begin():
+                snap = progress.snapshot()
+                if background:
+                    return {"ok": True, "started": False, "reason": "already_running", "status": snap}
+                return {"ok": False, "error": "sync_already_running", "status": snap,
+                        "hint": "已有同步進行中，請改用 memory_sync_status 查看進度。"}
+            if background:
+                t = threading.Thread(target=self._execute, args=(kw,), name="memory-sync-bg", daemon=True)
+                self._thread = t
+                t.start()
+                return {"ok": True, "started": True, "status": progress.snapshot(),
+                        "hint": "同步已在背景開始，請用 memory_sync_status 或 scripts/sync_watch.py 查看進度。"}
+        return self._execute(kw)
+
+    def _execute(self, kw: Mapping[str, Any]) -> dict[str, Any]:
+        progress = self._p2p.progress
+        try:
+            report = self._p2p.sync_now(**kw)
+            progress.finish(bool(report.get("ok")), report.get("error"))
+        except Exception:
+            report = {"ok": False, "error": "sync_crashed", "via": "memory_mcp_proxy"}
+            progress.finish(False, "sync_crashed")
+        text = render_sync_progress(report)
+        self._last = {"ok": bool(report.get("ok")), "error": report.get("error"), "progress_text": text}
+        return {**report, "progress": text}
+
+    def join(self, timeout: float = 5.0) -> None:
+        t = self._thread
+        if t is not None:
+            t.join(timeout)
+
+    def status(self) -> dict[str, Any]:
+        return {"progress": self._p2p.progress.snapshot(), "last_report": self._last}
 
 
 class OutboxStore:
@@ -809,7 +1003,20 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "maximum": 30.0,
                     "description": "Discovery timeout in seconds (default 3.0).",
                 },
+                "background": {
+                    "type": "boolean",
+                    "description": "If true, start the sync in the background and return at once; poll memory_sync_status for the live progress bar.",
+                },
             },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "memory_sync_status",
+        "description": "Read the live progress (state, stage, percent, ASCII bar) of the current or most recent memory_sync.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
             "additionalProperties": False,
         },
     },
@@ -1032,6 +1239,7 @@ class BackgroundP2PSyncManager:
         self.conf_dir = agents_home / "conf"
         self._layer1_lock = layer1_lock
         self._sync_lock = threading.Lock()
+        self.progress = SyncProgress()
         self.discovery_port = int(discovery_port)
         self.sync_port = int(sync_port)
         self.auto_interval = float(auto_interval)
@@ -1448,6 +1656,7 @@ class BackgroundP2PSyncManager:
         group_name = str(spec["name"])
         key_id = spec.get("key_id")
         hosts = tuple(spec.get("hosts") or ())
+        self.progress.set_group(group_name)
 
         with redirect_stdout(io.StringIO()):
             daemon = self._make_daemon(spec, discovery_port=discovery_port_override)
@@ -1573,8 +1782,11 @@ class BackgroundP2PSyncManager:
 
                 synced_peers: list[dict[str, Any]] = []
                 failed_peers: list[dict[str, Any]] = []
-                for fp, ip, port in candidates:
+                daemon.progress_cb = self.progress.enter
+                for peer_idx, (fp, ip, port) in enumerate(candidates):
+                    self.progress.begin_peer(peer_idx, len(candidates))
                     if daemon.sync_with_peer(ip, port, fp):
+                        self.progress.enter("replay")
                         daemon.pairing_mgr.update_device_ip(fp, ip)
                         replayed = sum(daemon.replay_engine.replay_all_journals().values())
                         cache_key = f"{key_id or 'default'}:{fp}"
@@ -1724,6 +1936,7 @@ class MemoryProxyService:
             sync_port=p2p_sync_port,
             auto_interval=p2p_auto_interval,
         )
+        self.sync_jobs = SyncJobRunner(self.p2p)
         if start_p2p:
             self.p2p.start()
 
@@ -2546,6 +2759,9 @@ class MemoryProxyService:
             peer = raw_peer.strip() or None
 
         dry_run = bool(args.get("dry_run", False))
+        raw_bg = args.get("background", False)
+        if not isinstance(raw_bg, bool):
+            raise JSONRPCError(-32602, "'background' must be a boolean")
         raw_timeout = args.get("timeout", 3.0)
         if isinstance(raw_timeout, bool):
             raise JSONRPCError(-32602, "'timeout' must be a number")
@@ -2555,19 +2771,45 @@ class MemoryProxyService:
             raise JSONRPCError(-32602, "'timeout' must be a number") from exc
         timeout = max(0.2, min(timeout, 30.0))
 
-        report = self.p2p.sync_now(
-            key_group=key_group,
-            peer=peer,
-            dry_run=dry_run,
-            timeout=timeout,
+        report = self.sync_jobs.run(
+            {"key_group": key_group, "peer": peer, "dry_run": dry_run, "timeout": timeout},
+            background=raw_bg,
         )
         # content[0] 維持完整 JSON（既有客戶端相容，另含 progress 欄位）；content[1] 為給人看的 ASCII 進度摘要。
-        progress = render_sync_progress(report)
+        if raw_bg or "progress" not in report:
+            progress = render_sync_progress(report) if not raw_bg else self._background_notice(report)
+        else:
+            progress = report["progress"]
         report = {**report, "progress": progress}
         return {
             "content": [
                 {"type": "text", "text": json.dumps(report, ensure_ascii=False, indent=2)},
                 {"type": "text", "text": progress},
+            ],
+            "isError": False,
+        }
+
+    @staticmethod
+    def _background_notice(report: Mapping[str, Any]) -> str:
+        snap = report.get("status") if isinstance(report.get("status"), dict) else {}
+        head = "背景同步已開始" if report.get("started") else "已有同步進行中（未重複啟動）"
+        return f"{head}\n{snap.get('bar', '')}  {snap.get('stage_label', '')}\n用 memory_sync_status 或 scripts/sync_watch.py 查看即時進度"
+
+    def _tool_memory_sync_status(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        st = self.sync_jobs.status()
+        snap = st["progress"]
+        if snap["state"] == "idle":
+            human = "目前沒有進行中的同步，也沒有最近的同步紀錄"
+        else:
+            tail = {"running": "進行中", "done": "完成", "failed": f"失敗（{snap['error']}）"}[snap["state"]]
+            human = f"{snap['bar']}  {snap['stage_label']}  {tail}  {snap['elapsed_s']}s"
+            last = st.get("last_report")
+            if snap["state"] != "running" and last:
+                human += "\n" + last["progress_text"]
+        return {
+            "content": [
+                {"type": "text", "text": json.dumps(st, ensure_ascii=False, indent=2)},
+                {"type": "text", "text": human},
             ],
             "isError": False,
         }
@@ -2783,6 +3025,8 @@ class MemoryProxyService:
                     result = self._tool_memory_recall(tool_args)
                 elif tool_name == "memory_reflect":
                     result = self._tool_memory_reflect(tool_args)
+                elif tool_name == "memory_sync_status":
+                    result = self._tool_memory_sync_status(tool_args)
                 elif tool_name == "memory_sync":
                     result = self._tool_memory_sync(tool_args)
                 elif tool_name == "project_scaffold":
@@ -2940,6 +3184,9 @@ class MCPProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(self.path).path
         if path == "/health":
             self._send_json(200, self.server.service.health_summary())
+            return
+        if path == "/sync-status":
+            self._send_json(200, self.server.service.sync_jobs.status()["progress"])
             return
         if path == "/mcp":
             if not self._check_bearer_auth():

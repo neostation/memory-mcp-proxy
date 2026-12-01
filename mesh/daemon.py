@@ -341,6 +341,18 @@ class MeshDaemon:
         # (size, mtime_ns, (st_dev, st_ino), 行數, 快取命中次數)
         self._journal_line_cache: dict[str, tuple[int, int, tuple[int, int], int, int]] = {}
 
+    # 本機進度回呼（stage, done, total）；預設 None，完全不影響同步協定與資料。
+    progress_cb = None
+
+    def _emit_progress(self, stage: str, done: Any = None, total: Any = None) -> None:
+        cb = getattr(self, "progress_cb", None)
+        if cb is None:
+            return
+        try:
+            cb(stage, done, total)
+        except Exception:
+            pass  # 進度顯示出錯絕不能影響同步
+
     @staticmethod
     def _empty_stats() -> Dict[str, Any]:
         return {
@@ -1299,7 +1311,9 @@ class MeshDaemon:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.settimeout(15.0)
         try:
+            self._emit_progress("connect")
             sock.connect((peer_ip, peer_port))
+            self._emit_progress("exchange")
 
             my_status = self._get_local_journal_checkpoints()
             my_event_ids = self._get_all_journal_event_ids()
@@ -1328,6 +1342,7 @@ class MeshDaemon:
             _, resp = self.transport.decrypt_payload(raw_resp)
             if self.key_id and resp.get("key_id") != self.key_id:
                 return False
+            self._emit_progress("apply_in")
 
             peer_deltas = resp.get("deltas", [])
             peer_checkpoints = resp.get("my_checkpoints", {})
@@ -1420,7 +1435,9 @@ class MeshDaemon:
                 "merged_auto": merged_auto,
                 "conflicts": conflicts,
             }
+            self._emit_progress("send_out", 0, len(push_back_paths))
             send_framed_msg(sock, self.transport.encrypt_payload(peer_fp, push_payload))
+            self._emit_progress("confirm")
 
             raw_ack = recv_framed_msg(sock, timeout=_sync_ack_timeout_s())
             if not raw_ack:
