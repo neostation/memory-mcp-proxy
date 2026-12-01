@@ -1724,36 +1724,38 @@ class BackgroundP2PSyncManager:
         hosts = tuple(spec.get("hosts") or ())
 
         with redirect_stdout(io.StringIO()):
-            if full_rescan:
-                self._mesh["invalidate_manifest_cache"](self.agents_home)
             _perf_call = self._mesh["_perf_call"]
             daemon = _perf_call(self.agents_home, "client", "make_daemon", self._make_daemon, spec, discovery_port=discovery_port_override)
             trusted = daemon.pairing_mgr.load_trusted_devices()
             local_fp = daemon.pairing_mgr.local_fingerprint.upper()
 
             if dry_run:
-                return {
-                    "ok": True,
-                    "via": "memory_mcp_proxy",
-                    "group": group_name,
-                    "key_id": key_id,
-                    "mode": "dry-run",
-                    "passive_listener_active": self.is_listening,
-                    "local_fingerprint": local_fp,
-                    "configured_hosts": list(hosts),
-                    "trusted_devices": {
-                        fp: {
-                            "device_name": info.get("device_name"),
-                            "ip": info.get("ip"),
-                            "status": info.get("status"),
-                        }
-                        for fp, info in trusted.items()
-                    },
-                    "local_inventory": {
-                        "skills_count": len(daemon._get_local_skills_manifest()),
-                        "portable_files_count": len(daemon._get_local_portable_manifest()),
-                    },
-                }
+                with self._sync_lock, self._layer1_lock:
+                    if full_rescan:
+                        self._mesh["invalidate_manifest_cache"](self.agents_home)
+                    daemon._force_manifest_rescan = full_rescan
+                    return {
+                        "ok": True,
+                        "via": "memory_mcp_proxy",
+                        "group": group_name,
+                        "key_id": key_id,
+                        "mode": "dry-run",
+                        "passive_listener_active": self.is_listening,
+                        "local_fingerprint": local_fp,
+                        "configured_hosts": list(hosts),
+                        "trusted_devices": {
+                            fp: {
+                                "device_name": info.get("device_name"),
+                                "ip": info.get("ip"),
+                                "status": info.get("status"),
+                            }
+                            for fp, info in trusted.items()
+                        },
+                        "local_inventory": {
+                            "skills_count": len(daemon._get_local_skills_manifest()),
+                            "portable_files_count": len(daemon._get_local_portable_manifest()),
+                        },
+                    }
             self.progress.set_group(group_name)  # dry-run 已在上面返回，不會改寫進行中同步的顯示
 
             direct_ips: list[str] = list(hosts)
@@ -1780,6 +1782,9 @@ class BackgroundP2PSyncManager:
                     target_fp = p_clean.upper()
 
             with self._sync_lock, self._layer1_lock:
+                if full_rescan:
+                    self._mesh["invalidate_manifest_cache"](self.agents_home)
+                daemon._force_manifest_rescan = full_rescan
                 exported = _perf_call(self.agents_home, "client", "export_observations", daemon.ensure_observations_exported)
                 discovered = _perf_call(self.agents_home, "client", "discover", daemon.discover_peers,
                     timeout=min(max(timeout, 0.2), 10.0),
