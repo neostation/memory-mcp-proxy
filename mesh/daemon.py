@@ -17,6 +17,7 @@ mesh/daemon.py - 原生局域網 P2P 多設備增量同步與 Syncthing 風格�
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 import datetime as dt
 import hashlib
 import io
@@ -91,6 +92,33 @@ def _perf_call(root, side, step, func, *args, **kwargs):
             _perf_end(root, side, step, start, n, size)
         except Exception:
             pass
+
+# 僅保存雜湊與檔案中繼資料；跨 daemon 共用且限制記憶體用量。
+_SHARED_CACHE_LIMIT = 16384
+_shared_cache_lock = threading.Lock()
+_shared_manifest_cache: OrderedDict = OrderedDict()
+_shared_seed_cache: OrderedDict = OrderedDict()
+
+
+def _cache_file_signature(st: os.stat_result) -> tuple[int, ...]:
+    identity = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    return identity if os.name == "nt" else identity + (st.st_ctime_ns,)
+
+
+def _shared_cache_get(cache: OrderedDict, key: tuple):
+    with _shared_cache_lock:
+        value = cache.get(key)
+        if value is not None:
+            cache.move_to_end(key)
+        return value
+
+
+def _shared_cache_put(cache: OrderedDict, key: tuple, value: tuple) -> None:
+    with _shared_cache_lock:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > _SHARED_CACHE_LIMIT:
+            cache.popitem(last=False)
 
 _PORTABLE_TOP_FILES = frozenset({"AGENTS.md", "AGENTS_zh-TW.md", "agentignore"})
 _PORTABLE_PREFIX_DIRS = ("rules", "scripts", "mesh", "hooks")
@@ -381,7 +409,6 @@ class MeshDaemon:
         self.last_sync_stats: Dict[str, Any] = self._empty_stats()
         # OPT-05: 記憶體內清單雜湊與 journal 行數快取（不寫入同步目錄）
         self._cache_lock = threading.Lock()
-        self._manifest_hash_cache: dict[str, tuple[int, int, str, bool]] = {}
         # (size, mtime_ns, (st_dev, st_ino), 行數, 快取命中次數)
         self._journal_line_cache: dict[str, tuple[int, int, tuple[int, int], int, int]] = {}
 
@@ -585,28 +612,27 @@ class MeshDaemon:
                 st = fp.stat()
             except OSError:
                 return
-            mtime_ns = st.st_mtime_ns
-            size = st.st_size
-            with self._cache_lock:
-                cached = self._manifest_hash_cache.get(rel)
-            if cached is not None and cached[0] == mtime_ns and cached[1] == size:
-                if cached[3]:
+            signature = _cache_file_signature(st)
+            key = (str(self.agents_root), rel)
+            cached = _shared_cache_get(_shared_manifest_cache, key)
+            if cached is not None and cached[0] == signature:
+                if cached[2]:
                     return
-                _record_entry(rel, cached[2], int(st.st_mtime))
+                _record_entry(rel, cached[1], int(st.st_mtime))
                 return
             try:
                 raw = fp.read_bytes()
             except OSError:
                 return
-            if self._contains_secret(raw):
-                with self._cache_lock:
-                    self._manifest_hash_cache[rel] = (mtime_ns, size, "", True)
-                return
-            norm_raw = _normalize_portable_bytes_for_sync(rel, raw)
-            sha = hashlib.sha256(norm_raw).hexdigest()[:16]
-            with self._cache_lock:
-                self._manifest_hash_cache[rel] = (mtime_ns, size, sha, False)
-            _record_entry(rel, sha, int(st.st_mtime))
+            secret = self._contains_secret(raw)
+            sha = "" if secret else hashlib.sha256(_normalize_portable_bytes_for_sync(rel, raw)).hexdigest()[:16]
+            try:
+                if _cache_file_signature(fp.stat()) == signature:
+                    _shared_cache_put(_shared_manifest_cache, key, (signature, sha, secret))
+            except OSError:
+                pass
+            if not secret:
+                _record_entry(rel, sha, int(st.st_mtime))
 
         for entry in targets:
             if entry.is_file():
@@ -671,12 +697,34 @@ class MeshDaemon:
                 local_path = self._resolve_local_portable_path(rel)
                 if local_path.is_file():
                     try:
-                        norm = _normalize_portable_bytes_for_sync(rel, local_path.read_bytes())
                         base_file = self.sync_base_dir / rel
-                        previous_norm = (_normalize_portable_bytes_for_sync(rel, base_file.read_bytes())
-                                         if base_file.is_file() and not base_file.is_symlink() else None)
+                        key = (str(self.sync_base_dir.resolve()), str(self.agents_root), rel)
+                        local_sig = _cache_file_signature(local_path.stat())
+                        cached = _shared_cache_get(_shared_seed_cache, key)
+                        if cached and not base_file.is_symlink():
+                            try:
+                                base_sig = _cache_file_signature(base_file.stat())
+                            except OSError:
+                                base_sig = None
+                            if cached == (l_meta["sha256"], local_sig, base_sig):
+                                continue
+                        norm = _normalize_portable_bytes_for_sync(rel, local_path.read_bytes())
+                        if base_file.is_file() and not base_file.is_symlink():
+                            base_before = _cache_file_signature(base_file.stat())
+                            previous_norm = _normalize_portable_bytes_for_sync(rel, base_file.read_bytes())
+                        else:
+                            base_before, previous_norm = None, None
                         if previous_norm != norm:
                             self._write_merge_base(rel, norm)
+                            if base_file.is_symlink():
+                                continue
+                            base_before = _cache_file_signature(base_file.stat())
+                            previous_norm = _normalize_portable_bytes_for_sync(rel, base_file.read_bytes())
+                        if (previous_norm == norm and not base_file.is_symlink()
+                            and _cache_file_signature(base_file.stat()) == base_before
+                            and _cache_file_signature(local_path.stat()) == local_sig):
+                            _shared_cache_put(_shared_seed_cache, key,
+                                              (l_meta["sha256"], local_sig, base_before))
                     except OSError:
                         pass
 
