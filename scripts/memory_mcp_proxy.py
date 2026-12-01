@@ -1052,6 +1052,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "maximum": 30.0,
                     "description": "Discovery timeout in seconds (default 3.0).",
                 },
+                "full_rescan": {
+                    "type": "boolean",
+                    "description": "Discard this device’s manifest cache before syncing; run separately on the peer to rescan it.",
+                },
                 "background": {
                     "type": "boolean",
                     "description": "If true, start the sync in the background and return at once; poll memory_sync_status for the live progress bar.",
@@ -1246,7 +1250,7 @@ def _load_mesh_support(agents_home: Path) -> Optional[dict[str, Any]]:
         sys.path.insert(0, parent_str)
 
     try:
-        from mesh.daemon import MeshDaemon, send_framed_msg, recv_framed_msg, _perf_call, _perf_start, _perf_end  # type: ignore
+        from mesh.daemon import MeshDaemon, send_framed_msg, recv_framed_msg, _perf_call, _perf_start, _perf_end, invalidate_manifest_cache  # type: ignore
         from mesh.discovery import (  # type: ignore
             create_discovery_packet,
             verify_discovery_packet,
@@ -1259,6 +1263,7 @@ def _load_mesh_support(agents_home: Path) -> Optional[dict[str, Any]]:
 
     return {
         "MeshDaemon": MeshDaemon,
+        "invalidate_manifest_cache": invalidate_manifest_cache,
         "_perf_call": _perf_call, "_perf_start": _perf_start, "_perf_end": _perf_end,
         "send_framed_msg": send_framed_msg,
         "recv_framed_msg": recv_framed_msg,
@@ -1712,12 +1717,15 @@ class BackgroundP2PSyncManager:
         timeout: float,
         peer: Optional[str],
         discovery_port_override: Optional[int],
+        full_rescan: bool = False,
     ) -> dict[str, Any]:
         group_name = str(spec["name"])
         key_id = spec.get("key_id")
         hosts = tuple(spec.get("hosts") or ())
 
         with redirect_stdout(io.StringIO()):
+            if full_rescan:
+                self._mesh["invalidate_manifest_cache"](self.agents_home)
             _perf_call = self._mesh["_perf_call"]
             daemon = _perf_call(self.agents_home, "client", "make_daemon", self._make_daemon, spec, discovery_port=discovery_port_override)
             trusted = daemon.pairing_mgr.load_trusted_devices()
@@ -1910,6 +1918,7 @@ class BackgroundP2PSyncManager:
         dry_run: bool = False,
         timeout: float = 3.0,
         discovery_port_override: Optional[int] = None,
+        full_rescan: bool = False,
     ) -> dict[str, Any]:
         specs, err = self._load_group_specs(only_group=key_group)
         if err:
@@ -1926,6 +1935,7 @@ class BackgroundP2PSyncManager:
                 timeout=timeout,
                 peer=peer,
                 discovery_port_override=discovery_port_override,
+                full_rescan=full_rescan,
             )
         results = [
             self._sync_single_group(
@@ -1934,6 +1944,7 @@ class BackgroundP2PSyncManager:
                 timeout=timeout,
                 peer=peer,
                 discovery_port_override=discovery_port_override,
+                full_rescan=full_rescan,
             )
             for s in specs
         ]
@@ -2820,6 +2831,9 @@ class MemoryProxyService:
             peer = raw_peer.strip() or None
 
         dry_run = bool(args.get("dry_run", False))
+        full_rescan = args.get("full_rescan", False)
+        if not isinstance(full_rescan, bool):
+            raise JSONRPCError(-32602, "'full_rescan' must be a boolean")
         raw_bg = args.get("background", False)
         if not isinstance(raw_bg, bool):
             raise JSONRPCError(-32602, "'background' must be a boolean")
@@ -2833,7 +2847,7 @@ class MemoryProxyService:
         timeout = max(0.2, min(timeout, 30.0))
 
         report = self.sync_jobs.run(
-            {"key_group": key_group, "peer": peer, "dry_run": dry_run, "timeout": timeout},
+            {"key_group": key_group, "peer": peer, "dry_run": dry_run, "timeout": timeout, "full_rescan": full_rescan},
             background=raw_bg,
         )
         # content[0] 維持完整 JSON（既有客戶端相容，另含 progress 欄位）；content[1] 為給人看的 ASCII 進度摘要。
