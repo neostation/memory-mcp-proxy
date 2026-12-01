@@ -28,11 +28,14 @@ class TestPerfDiagReport(unittest.TestCase):
                 {"ts": 1000.9, "pid": 10, "side": "client", "step": "total", "ms": 8700.0, "n": None, "bytes": None},
             ]
             win_rows = [
-                {"ts": 1000.3, "pid": 20, "side": "server", "step": "decrypt_query", "ms": 10.0, "n": None, "bytes": None},
-                {"ts": 1000.31, "pid": 20, "side": "server", "step": "own_mf_checkpoints", "ms": 10.0, "n": 1, "bytes": None},
-                {"ts": 1000.32, "pid": 20, "side": "server", "step": "own_mf_event_ids", "ms": 10.0, "n": 1, "bytes": None},
-                {"ts": 1000.33, "pid": 20, "side": "server", "step": "own_mf_skills", "ms": 10.0, "n": 1, "bytes": None},
-                {"ts": 1000.34, "pid": 20, "side": "server", "step": "own_mf_portable", "ms": 8060.25, "n": 60, "bytes": None},
+                {"ts": 1000.3, "pid": 20, "side": "server", "step": "recv_query", "ms": 1.0, "n": None, "bytes": None},
+                {"ts": 1000.31, "pid": 20, "side": "server", "step": "decrypt_query", "ms": 10.0, "n": None, "bytes": None},
+                {"ts": 1000.32, "pid": 20, "side": "server", "step": "own_mf_checkpoints", "ms": 10.0, "n": 1, "bytes": None},
+                {"ts": 1000.33, "pid": 20, "side": "server", "step": "own_mf_event_ids", "ms": 10.0, "n": 1, "bytes": None},
+                {"ts": 1000.34, "pid": 20, "side": "server", "step": "own_mf_skills", "ms": 10.0, "n": 1, "bytes": None},
+                {"ts": 1000.35, "pid": 20, "side": "server", "step": "own_mf_portable", "ms": 8040.25, "n": 60, "bytes": None},
+                {"ts": 1000.36, "pid": 20, "side": "server", "step": "seed_bases", "ms": 10.0, "n": 1, "bytes": None},
+                {"ts": 1000.37, "pid": 20, "side": "server", "step": "select_package_portable", "ms": 10.0, "n": 1, "bytes": None},
                 {"ts": 1000.4, "pid": 20, "side": "server", "step": "compute_deltas", "ms": 80.0, "n": 10, "bytes": None},
                 {"ts": 1000.5, "pid": 20, "side": "server", "step": "encrypt_response", "ms": 10.0, "n": None, "bytes": 100},
                 {"ts": 1000.6, "pid": 20, "side": "server", "step": "send_response", "ms": 9.75, "n": None, "bytes": 100},
@@ -118,6 +121,40 @@ class TestPerfDiagReport(unittest.TestCase):
             self.assertIn("[nested]", report)
             # server_process = 2+2+2+2+2+10+20+2+2+2 = 46.00 (不含 recv_query 前的 export_observations 50.0)
             self.assertIn("54.00 ms (100.00 - 46.00)", report)
+
+    def test_extreme_bad_inputs_and_incomplete_server_steps(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log_file = Path(td) / "perf_diag.jsonl"
+            big_400 = "1" + "0" * 399
+            big_5000 = "9" * 5000
+            deep_json = "[" * 2000 + "]" * 2000
+            lines = [
+                f'{{"ts": {big_400}, "side": "client", "step": "total", "ms": 1.0}}',
+                f'{{"ts": {big_5000}, "side": "client", "step": "total", "ms": 1.0}}',
+                deep_json,
+                '["not", "a", "dict"]',
+                '{"ts": true, "side": "client", "step": "total", "ms": 1.0}',
+                '{"ts": 400.0, "side": "client", "step": "bad\\nstep", "ms": 1.0}',
+                # 有效但 n/bytes 為 bool 或超大整數，應安全降級為 None 不崩潰
+                '{"ts": 400.1, "pid": true, "side": "client", "step": "recv_response", "ms": 50.0, "n": true, "bytes": -1}',
+                '{"ts": 400.9, "pid": 1, "side": "client", "step": "total", "ms": 60.0}',
+                # server 缺 seed_bases / select_package_portable / recv_query -> 必須輸出不完整／N/A
+                '{"ts": 400.2, "pid": 2, "side": "server", "step": "decrypt_query", "ms": 1.0}',
+                '{"ts": 400.3, "pid": 2, "side": "server", "step": "own_mf_checkpoints", "ms": 1.0}',
+                '{"ts": 400.4, "pid": 2, "side": "server", "step": "own_mf_event_ids", "ms": 1.0}',
+                '{"ts": 400.5, "pid": 2, "side": "server", "step": "own_mf_skills", "ms": 1.0}',
+                '{"ts": 400.6, "pid": 2, "side": "server", "step": "own_mf_portable", "ms": 1.0}',
+                '{"ts": 400.7, "pid": 2, "side": "server", "step": "compute_deltas", "ms": 1.0}',
+                '{"ts": 400.75, "pid": 2, "side": "server", "step": "encrypt_response", "ms": 1.0}',
+                '{"ts": 400.78, "pid": 2, "side": "server", "step": "send_response", "ms": 1.0}',
+                '{"ts": 400.8, "pid": 2, "side": "server", "step": "total", "ms": 8.0}',
+            ]
+            log_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            events, bad = load_perf_events([log_file])
+            self.assertEqual(bad, 6)
+            report = format_report(events, bad_lines=bad)
+            self.assertIn("已略過 6 行無效紀錄", report)
+            self.assertIn("不完整／N/A", report)
 
 
 if __name__ == "__main__":

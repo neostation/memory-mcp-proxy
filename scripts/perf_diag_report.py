@@ -12,12 +12,28 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 
-def _is_valid_finite_number(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+def _to_valid_float(val: Any, *, min_val: float, max_val: float) -> Optional[float]:
+    if type(val) not in (int, float):
+        return None
+    try:
+        f = float(val)
+        if not math.isfinite(f) or f < min_val or f > max_val:
+            return None
+        return f
+    except (OverflowError, ValueError, TypeError):
+        return None
+
+
+def _to_valid_optional_int(val: Any) -> Optional[int]:
+    if type(val) is not int:
+        return None
+    if val < 0 or val > 10**12:
+        return None
+    return val
 
 
 def load_perf_events(paths: Iterable[Path]) -> tuple[list[dict[str, Any]], int]:
-    """讀取一或多個 perf_diag.jsonl 檔案，容忍壞行並依 ts 排序。"""
+    """讀取一或多個 perf_diag.jsonl 檔案，容忍任何壞行並依 ts 排序。"""
     events: list[dict[str, Any]] = []
     bad_lines = 0
     for path in paths:
@@ -30,42 +46,40 @@ def load_perf_events(paths: Iterable[Path]) -> tuple[list[dict[str, Any]], int]:
                     continue
                 try:
                     obj = json.loads(line)
-                except json.JSONDecodeError:
+                    if not isinstance(obj, dict):
+                        bad_lines += 1
+                        continue
+                    side = obj.get("side")
+                    step = obj.get("step")
+                    if (
+                        side not in ("client", "server")
+                        or type(step) is not str
+                        or not step
+                        or len(step) > 64
+                        or any(ord(ch) < 32 for ch in step)
+                    ):
+                        bad_lines += 1
+                        continue
+                    ts = _to_valid_float(obj.get("ts"), min_val=0.0, max_val=4102444800.0)
+                    ms = _to_valid_float(obj.get("ms"), min_val=0.0, max_val=86400000.0)
+                    if ts is None or ms is None:
+                        bad_lines += 1
+                        continue
+                    dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc)
+                    events.append(
+                        {
+                            "ts": ts,
+                            "pid": _to_valid_optional_int(obj.get("pid")),
+                            "side": side,
+                            "step": step,
+                            "ms": ms,
+                            "n": _to_valid_optional_int(obj.get("n")),
+                            "bytes": _to_valid_optional_int(obj.get("bytes")),
+                        }
+                    )
+                except Exception:
                     bad_lines += 1
                     continue
-                if not isinstance(obj, dict):
-                    bad_lines += 1
-                    continue
-                side = obj.get("side")
-                step = obj.get("step")
-                ts = obj.get("ts")
-                ms = obj.get("ms")
-                if (
-                    side not in ("client", "server")
-                    or not isinstance(step, str)
-                    or not step
-                    or not _is_valid_finite_number(ts)
-                    or not _is_valid_finite_number(ms)
-                    or float(ms) < 0.0
-                ):
-                    bad_lines += 1
-                    continue
-                try:
-                    dt.datetime.fromtimestamp(float(ts), tz=dt.timezone.utc)
-                except (OverflowError, OSError, ValueError):
-                    bad_lines += 1
-                    continue
-                events.append(
-                    {
-                        "ts": float(ts),
-                        "pid": obj.get("pid"),
-                        "side": side,
-                        "step": step,
-                        "ms": float(ms),
-                        "n": obj.get("n"),
-                        "bytes": obj.get("bytes"),
-                    }
-                )
     events.sort(key=lambda e: e["ts"])
     return events, bad_lines
 
@@ -154,21 +168,23 @@ def _format_side_table(title: str, events: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
-_SERVER_REQUIRED_STEPS = frozenset({
+_SERVER_PROCESS_STEPS = frozenset({
     "decrypt_query",
     "own_mf_checkpoints",
     "own_mf_event_ids",
     "own_mf_skills",
     "own_mf_portable",
+    "seed_bases",
+    "select_package_portable",
     "compute_deltas",
     "encrypt_response",
     "send_response",
 })
-_SERVER_OPTIONAL_STEPS = frozenset({"seed_bases", "select_package_portable"})
+_SERVER_REQUIRED_STEPS = _SERVER_PROCESS_STEPS | {"recv_query"}
 
 
 def _compute_server_process_ms(srv: list[dict[str, Any]]) -> Optional[float]:
-    """計算 server_process 耗時；缺少必要步驟回傳 None，背景服務路徑的 export_observations 在 recv_query 之後才計入。"""
+    """計算 server_process 耗時；必須具備全部必要步驟（含 recv_query），背景服務路徑的 export_observations 在 recv_query 之後才計入。"""
     recv_idx = next((i for i, e in enumerate(srv) if e["step"] == "recv_query"), None)
     seen_required: set[str] = set()
     total = 0.0
@@ -176,8 +192,7 @@ def _compute_server_process_ms(srv: list[dict[str, Any]]) -> Optional[float]:
         step = ev["step"]
         if step in _SERVER_REQUIRED_STEPS:
             seen_required.add(step)
-            total += ev["ms"]
-        elif step in _SERVER_OPTIONAL_STEPS:
+        if step in _SERVER_PROCESS_STEPS:
             total += ev["ms"]
         elif step == "export_observations" and recv_idx is not None and idx > recv_idx:
             total += ev["ms"]
