@@ -736,15 +736,19 @@ class SyncJobRunner:
 
     def _execute(self, kw: Mapping[str, Any]) -> dict[str, Any]:
         progress = self._p2p.progress
+        run_id = progress.snapshot()["run_id"]
+        ok, error, partial = False, "sync_crashed", None
         try:
             report = self._p2p.sync_now(**kw)
             ok = bool(report.get("ok"))
-            progress.finish(ok, report.get("error"), _report_partial(report) if ok else None)
+            error = report.get("error")
+            partial = _report_partial(report) if ok else None
         except Exception:
             report = {"ok": False, "error": "sync_crashed", "via": "memory_mcp_proxy"}
-            progress.finish(False, "sync_crashed")
         text = render_sync_progress(report)
-        self._last = {"ok": bool(report.get("ok")), "error": report.get("error"), "progress_text": text}
+        # 先寫入本回合結果、最後才 finish：finish 之前不會有新回合，舊回合不可能覆寫新回合的結果。
+        self._last = {"run_id": run_id, "ok": ok, "error": error, "progress_text": text}
+        progress.finish(ok, error, partial)
         return {**report, "progress": text}
 
     def join(self, timeout: float = 5.0) -> None:
@@ -2828,6 +2832,8 @@ class MemoryProxyService:
     @staticmethod
     def _background_notice(report: Mapping[str, Any]) -> str:
         snap = report.get("status") if isinstance(report.get("status"), dict) else {}
+        if report.get("ok") is False:
+            return f"背景同步未啟動（{snap.get('error') or report.get('error') or 'unknown'}）"
         head = "背景同步已開始" if report.get("started") else "已有同步進行中（未重複啟動）"
         return f"{head}\n{snap.get('bar', '')}  {snap.get('stage_label', '')}\n用 memory_sync_status 或 scripts/sync_watch.py 查看即時進度"
 

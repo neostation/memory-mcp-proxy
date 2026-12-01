@@ -260,6 +260,45 @@ class TestReviewRegressions(unittest.TestCase):
         self.assertTrue(p2p.progress.begin(), "啟動失敗後不得停在 running")
 
 
+class TestRound2Regressions(unittest.TestCase):
+    def test_old_run_cannot_overwrite_newer_last_report(self):
+        """舊回合渲染期間新回合開始並完成，last_report 仍須屬於較新的回合。"""
+        p2p = FakeP2P()
+        p2p.release.set()
+        r = SyncJobRunner(p2p)
+        import scripts.memory_mcp_proxy as m
+        real = m.render_sync_progress
+        state = {"n": 0}
+
+        def slow_render(report):
+            state["n"] += 1
+            if state["n"] == 1:
+                # 舊回合在渲染時，嘗試開始並跑完新回合；舊回合尚未 finish 時必須被擋下
+                again = r.run({}, background=False)
+                state["again"] = again
+            return real(report)
+
+        m.render_sync_progress = slow_render
+        try:
+            r.run({}, background=False)
+        finally:
+            m.render_sync_progress = real
+        self.assertEqual(state["again"]["error"], "sync_already_running")
+        r.run({}, background=False)
+        st = r.status()
+        self.assertEqual(st["last_report"]["run_id"], st["progress"]["run_id"])
+
+    def test_thread_start_failure_text_says_not_started(self):
+        from unittest import mock
+        svc = SimpleNamespace(sync_jobs=SyncJobRunner(FakeP2P()))
+        svc._background_notice = proxy.MemoryProxyService._background_notice
+        with mock.patch("scripts.memory_mcp_proxy.threading.Thread.start", side_effect=RuntimeError("x")):
+            out = proxy.MemoryProxyService._tool_memory_sync(svc, {"background": True})
+        text = out["content"][1]["text"]
+        self.assertIn("未啟動", text)
+        self.assertNotIn("已有同步進行中", text)
+
+
 class TestDaemonHook(unittest.TestCase):
     def test_emit_is_safe_without_or_with_bad_callback(self):
         from mesh.daemon import MeshDaemon
