@@ -137,6 +137,17 @@ def _format_side_table(title: str, events: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
+_SERVER_PROCESS_STEPS = (
+    "own_mf_checkpoints",
+    "own_mf_event_ids",
+    "own_mf_skills",
+    "own_mf_portable",
+    "compute_deltas",
+    "encrypt_response",
+    "send_response",
+)
+
+
 def format_report(
     events: list[dict[str, Any]],
     *,
@@ -160,15 +171,17 @@ def format_report(
         out.extend(_format_side_table("server", srv))
 
         recv_ev = next((e for e in cli if e["step"] == "recv_response"), None)
-        srv_total_ev = next((e for e in srv if e["step"] == "total"), None)
-        if recv_ev is not None and srv_total_ev is not None:
-            net_ms = recv_ev["ms"] - srv_total_ev["ms"]
+        srv_proc_events = [e for e in srv if e["step"] in _SERVER_PROCESS_STEPS]
+        if recv_ev is not None and srv_proc_events:
+            server_process_ms = sum(e["ms"] for e in srv_proc_events)
+            net_ms = recv_ev["ms"] - server_process_ms
             out.append(
-                f"  網路/等待估算 (client.recv_response - server.total): "
-                f"{net_ms:.2f} ms ({recv_ev['ms']:.2f} - {srv_total_ev['ms']:.2f})"
+                f"  網路/等待估算 (client.recv_response - server_process): "
+                f"{net_ms:.2f} ms ({recv_ev['ms']:.2f} - {server_process_ms:.2f})"
+                "（可能略負，屬時鐘與往返誤差）"
             )
         else:
-            out.append("  網路/等待估算 (client.recv_response - server.total): N/A（缺少步驟）")
+            out.append("  網路/等待估算 (client.recv_response - server_process): N/A（缺少步驟）")
         out.append("")
 
     return "\n".join(out).rstrip() + "\n"

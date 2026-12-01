@@ -29,7 +29,8 @@ class TestPerfDiagReport(unittest.TestCase):
             ]
             win_rows = [
                 {"ts": 1000.3, "pid": 20, "side": "server", "step": "own_mf_portable", "ms": 8100.25, "n": 60, "bytes": None},
-                {"ts": 1000.8, "pid": 20, "side": "server", "step": "total", "ms": 8200.0, "n": None, "bytes": None},
+                {"ts": 1000.4, "pid": 20, "side": "server", "step": "compute_deltas", "ms": 99.75, "n": 10, "bytes": None},
+                {"ts": 1000.8, "pid": 20, "side": "server", "step": "total", "ms": 9500.0, "n": None, "bytes": None},
             ]
             mac_log.write_text("\n".join(json.dumps(r) for r in mac_rows) + "\n", encoding="utf-8")
             win_log.write_text("\n".join(json.dumps(r) for r in win_rows) + "\n", encoding="utf-8")
@@ -41,7 +42,8 @@ class TestPerfDiagReport(unittest.TestCase):
             self.assertIn("Sync #1", report)
             self.assertIn("recv_response", report)
             self.assertIn("[MAX]", report)
-            # 8500.00 - 8200.00 = 300.00 ms
+            # server_process = 8100.25 + 99.75 = 8200.00; 8500.00 - 8200.00 = 300.00 ms
+            self.assertIn("server_process", report)
             self.assertIn("300.00 ms", report)
 
     def test_tolerates_bad_lines_and_missing_steps(self) -> None:
