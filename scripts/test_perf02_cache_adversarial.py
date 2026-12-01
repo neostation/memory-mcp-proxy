@@ -189,13 +189,14 @@ class TestPerf02CacheAdversarial(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
             (root / "AGENTS.md").write_text("concurrent base\n", encoding="utf-8")
+            daemons = [self._make_daemon(root, fp=f"THRD{i:04d}") for i in range(6)]
             errors: list[Exception] = []
             barrier = threading.Barrier(6)
 
             def _worker(idx: int) -> None:
                 try:
                     barrier.wait(timeout=5)
-                    d = self._make_daemon(root, fp=f"THRD{idx:04d}")
+                    d = daemons[idx]
                     for _ in range(10):
                         m = d._get_local_portable_manifest(include_skills=False)
                         self.assertIn("AGENTS.md", m)
@@ -344,6 +345,82 @@ class TestPerf02CacheAdversarial(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, -32602)
             finally:
                 svc.close()
+
+    def test_concurrent_invalidate_during_manifest_scan(self) -> None:
+        """失敗條件：若讀取與 invalidate_manifest_cache 並發時未用世代/CAS 防護，
+        舊讀取可能把過期雜湊回填進快取，或並發修改字典拋出 RuntimeError。"""
+        import mesh.daemon as mesh_daemon
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            agents_md = root / "AGENTS.md"
+            agents_md.write_text("init_0\n", encoding="utf-8")
+            errors: list[Exception] = []
+            stop = threading.Event()
+
+            def _reader(idx: int) -> None:
+                try:
+                    d = self._make_daemon(root, fp=f"READ{idx:04d}")
+                    while not stop.is_set():
+                        m = d._get_local_portable_manifest(include_skills=False)
+                        self.assertIn("AGENTS.md", m)
+                except Exception as exc:
+                    errors.append(exc)
+
+            def _writer() -> None:
+                try:
+                    for i in range(1, 25):
+                        agents_md.write_text(f"update_{i}\n", encoding="utf-8")
+                        mesh_daemon.invalidate_manifest_cache(root)
+                except Exception as exc:
+                    errors.append(exc)
+                finally:
+                    stop.set()
+
+            threads = [threading.Thread(target=_reader, args=(i,)) for i in range(4)]
+            threads.append(threading.Thread(target=_writer))
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=30)
+            self.assertEqual(errors, [])
+
+            # 最終寫入為 update_24，新鮮掃描必須一致
+            d_final = self._make_daemon(root, fp="FINL0001")
+            sha_final = d_final._get_local_portable_manifest(include_skills=False)["AGENTS.md"]["sha256"]
+            mesh_daemon.invalidate_manifest_cache(root)
+            sha_clean = d_final._get_local_portable_manifest(include_skills=False)["AGENTS.md"]["sha256"]
+            self.assertEqual(sha_final, sha_clean)
+
+    def test_concurrent_seed_identical_bases_same_rel(self) -> None:
+        """失敗條件：若 _seed_identical_bases 未以路徑鎖序列化，多執行緒同時寫入同一 base 檔
+        可能出現競爭錯誤或損毀內容。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / "AGENTS.md").write_text("shared_seed_content\n", encoding="utf-8")
+            d0 = self._make_daemon(root, fp="SEED0000")
+            local_mf = d0._get_local_portable_manifest(include_skills=False)
+            peer_mf = {"AGENTS.md": {"sha256": local_mf["AGENTS.md"]["sha256"], "mtime": 1, "vc": {"PEER": 1}}}
+
+            errors: list[Exception] = []
+            barrier = threading.Barrier(6)
+
+            def _seeder(idx: int) -> None:
+                try:
+                    barrier.wait(timeout=5)
+                    d = self._make_daemon(root, fp=f"SEED{idx:04d}")
+                    for _ in range(10):
+                        d._seed_identical_bases(local_mf, peer_mf)
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=_seeder, args=(i + 1,)) for i in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=30)
+            self.assertEqual(errors, [])
+            self.assertEqual((d0.sync_base_dir / "AGENTS.md").read_text(encoding="utf-8"), "shared_seed_content\n")
 
 
 if __name__ == "__main__":
