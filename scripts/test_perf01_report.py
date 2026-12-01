@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""PERF-01 報表工具單元測試（scripts/perf_diag_report.py）。"""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.perf_diag_report import format_report, load_perf_events, main, split_sync_sessions
+
+
+class TestPerfDiagReport(unittest.TestCase):
+    def test_multi_file_merge_sort_max_and_network_estimate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mac_log = Path(td) / "mac_perf_diag.jsonl"
+            win_log = Path(td) / "win_perf_diag.jsonl"
+
+            mac_rows = [
+                {"ts": 1000.1, "pid": 10, "side": "client", "step": "mf_portable", "ms": 120.5, "n": 50, "bytes": None},
+                {"ts": 1000.2, "pid": 10, "side": "client", "step": "recv_response", "ms": 8500.0, "n": None, "bytes": 4096},
+                {"ts": 1000.9, "pid": 10, "side": "client", "step": "total", "ms": 8700.0, "n": None, "bytes": None},
+            ]
+            win_rows = [
+                {"ts": 1000.3, "pid": 20, "side": "server", "step": "own_mf_portable", "ms": 8100.25, "n": 60, "bytes": None},
+                {"ts": 1000.8, "pid": 20, "side": "server", "step": "total", "ms": 8200.0, "n": None, "bytes": None},
+            ]
+            mac_log.write_text("\n".join(json.dumps(r) for r in mac_rows) + "\n", encoding="utf-8")
+            win_log.write_text("\n".join(json.dumps(r) for r in win_rows) + "\n", encoding="utf-8")
+
+            events, bad = load_perf_events([mac_log, win_log])
+            self.assertEqual(bad, 0)
+            report = format_report(events)
+
+            self.assertIn("Sync #1", report)
+            self.assertIn("recv_response", report)
+            self.assertIn("[MAX]", report)
+            # 8500.00 - 8200.00 = 300.00 ms
+            self.assertIn("300.00 ms", report)
+
+    def test_tolerates_bad_lines_and_missing_steps(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log_file = Path(td) / "perf_diag.jsonl"
+            log_file.write_text(
+                "\n"
+                "{not valid json\n"
+                '{"ts": 2000.0, "side": "unknown", "step": "x", "ms": 1.0}\n'
+                '{"ts": 2000.5, "pid": 1, "side": "client", "step": "discover", "ms": 15.2, "n": 1, "bytes": null}\n'
+                '{"ts": 2000.6, "pid": 1, "side": "client", "step": "total", "ms": 20.0, "n": null, "bytes": null}\n',
+                encoding="utf-8",
+            )
+            events, bad = load_perf_events([log_file])
+            self.assertEqual(bad, 2)
+            report = format_report(events, bad_lines=bad)
+            self.assertIn("已略過 2 行無效紀錄", report)
+            self.assertIn("N/A（缺少步驟）", report)
+
+    def test_last_n_splits_by_client_total(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log_file = Path(td) / "perf_diag.jsonl"
+            rows = [
+                {"ts": 100.0, "pid": 1, "side": "client", "step": "discover", "ms": 10.0, "n": 1, "bytes": None},
+                {"ts": 100.1, "pid": 1, "side": "client", "step": "total", "ms": 12.0, "n": None, "bytes": None},
+                {"ts": 200.0, "pid": 1, "side": "client", "step": "discover", "ms": 20.0, "n": 1, "bytes": None},
+                {"ts": 200.1, "pid": 1, "side": "client", "step": "total", "ms": 22.0, "n": None, "bytes": None},
+            ]
+            log_file.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            events, _ = load_perf_events([log_file])
+            sessions = split_sync_sessions(events, last_n=1)
+            self.assertEqual(len(sessions), 1)
+            self.assertEqual(sessions[0][0][-1]["ts"], 200.1)
+            self.assertEqual(main([str(log_file), "--last", "1"]), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
