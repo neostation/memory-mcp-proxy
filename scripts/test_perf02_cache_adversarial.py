@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -36,25 +37,36 @@ class TestPerf02CacheAdversarial(unittest.TestCase):
         )
 
     def test_same_size_and_utime_restored_across_instances(self) -> None:
-        """失敗條件：若跨實例快取只比對 (mtime_ns, size) 而未比對 st_ctime_ns/st_ino，
-        原地改寫同大小內容並以 os.utime 還原 mtime 後會回傳舊 sha256 導致漏同步。"""
+        """已知限制測試：Windows 上同長度原地改寫且還原 mtime，在 TTL（600s）內可能沿用舊雜湊，
+        但 TTL 到期後（透過 _cache_now 模擬）必須偵測到新內容。POSIX 因 st_ctime_ns 變動可立即偵測。"""
+        import mesh.daemon as mesh_daemon
+
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
             agents_md = root / "AGENTS.md"
             agents_md.write_text("alpha_1234\n", encoding="utf-8")
             st = agents_md.stat()
 
-            d1 = self._make_daemon(root)
-            m1 = d1._get_local_portable_manifest(include_skills=False)
-            sha1 = m1["AGENTS.md"]["sha256"]
+            now = [1000.0]
+            with unittest.mock.patch.object(mesh_daemon, "_cache_now", side_effect=lambda: now[0], create=True):
+                d1 = self._make_daemon(root)
+                m1 = d1._get_local_portable_manifest(include_skills=False)
+                sha1 = m1["AGENTS.md"]["sha256"]
 
-            agents_md.write_text("bravo_5678\n", encoding="utf-8")
-            os.utime(agents_md, ns=(st.st_atime_ns, st.st_mtime_ns))
+                agents_md.write_text("bravo_5678\n", encoding="utf-8")
+                os.utime(agents_md, ns=(st.st_atime_ns, st.st_mtime_ns))
 
-            d2 = self._make_daemon(root)
-            m2 = d2._get_local_portable_manifest(include_skills=False)
-            if os.name != "nt":
-                self.assertNotEqual(m2["AGENTS.md"]["sha256"], sha1)
+                d2 = self._make_daemon(root)
+                m2 = d2._get_local_portable_manifest(include_skills=False)
+                if os.name != "nt":
+                    self.assertNotEqual(m2["AGENTS.md"]["sha256"], sha1)
+
+                # TTL 到期後（>= 600s），任何平台皆必須重算並偵測到新雜湊
+                ttl = getattr(mesh_daemon, "MANIFEST_CACHE_TTL_SECONDS", 600)
+                now[0] += ttl + 1.0
+                d3 = self._make_daemon(root)
+                m3 = d3._get_local_portable_manifest(include_skills=False)
+                self.assertNotEqual(m3["AGENTS.md"]["sha256"], sha1)
 
     def test_atomic_replace_rename_same_size_and_mtime(self) -> None:
         """失敗條件：若快取未檢查 st_ino / st_ctime_ns，以同大小同 mtime 暫存檔
@@ -234,6 +246,110 @@ class TestPerf02CacheAdversarial(unittest.TestCase):
             d2 = self._make_daemon(root)
             m2 = d2._get_local_portable_manifest(include_skills=True)
             self.assertEqual(m1, m2)
+
+    def test_ttl_hit_and_expiry_via_cache_now(self) -> None:
+        """失敗條件：若 TTL 未生效或未用 _cache_now，TTL 內未命中或到期後仍未重算。"""
+        import mesh.daemon as mesh_daemon
+
+        if not hasattr(mesh_daemon, "_cache_now"):
+            self.skipTest("主線尚未實作 _cache_now")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            agents_md = root / "AGENTS.md"
+            agents_md.write_text("ttl test\n", encoding="utf-8")
+
+            now = [5000.0]
+            orig_read = Path.read_bytes
+            reads: list[Path] = []
+
+            def spy_read(p: Path) -> bytes:
+                reads.append(p)
+                return orig_read(p)
+
+            with (
+                unittest.mock.patch.object(mesh_daemon, "_cache_now", side_effect=lambda: now[0]),
+                unittest.mock.patch.object(Path, "read_bytes", autospec=True, side_effect=spy_read),
+            ):
+                d1 = self._make_daemon(root)
+                d1._get_local_portable_manifest(include_skills=False)
+                self.assertIn(agents_md, reads)
+
+                reads.clear()
+                now[0] += 100.0
+                d2 = self._make_daemon(root)
+                d2._get_local_portable_manifest(include_skills=False)
+                self.assertNotIn(agents_md, reads)
+
+                now[0] += mesh_daemon.MANIFEST_CACHE_TTL_SECONDS + 1.0
+                d3 = self._make_daemon(root)
+                d3._get_local_portable_manifest(include_skills=False)
+                self.assertIn(agents_md, reads)
+
+    def test_invalidate_manifest_cache_single_and_all(self) -> None:
+        """失敗條件：若 invalidate_manifest_cache(root) 誤清其他根或無法全清，測試失敗。"""
+        import mesh.daemon as mesh_daemon
+
+        if not hasattr(mesh_daemon, "invalidate_manifest_cache"):
+            self.skipTest("主線尚未實作 invalidate_manifest_cache")
+
+        with tempfile.TemporaryDirectory() as td:
+            root_a = (Path(td) / "a").resolve()
+            root_b = (Path(td) / "b").resolve()
+            root_a.mkdir()
+            root_b.mkdir()
+            fa = root_a / "AGENTS.md"
+            fb = root_b / "AGENTS.md"
+            fa.write_text("A\n", encoding="utf-8")
+            fb.write_text("B\n", encoding="utf-8")
+
+            da = self._make_daemon(root_a, fp="AAAA1111")
+            db = self._make_daemon(root_b, fp="BBBB2222")
+            da._get_local_portable_manifest(include_skills=False)
+            db._get_local_portable_manifest(include_skills=False)
+
+            mesh_daemon.invalidate_manifest_cache(root_a)
+            orig_read = Path.read_bytes
+            reads: list[Path] = []
+
+            def spy_read(p: Path) -> bytes:
+                reads.append(p)
+                return orig_read(p)
+
+            with unittest.mock.patch.object(Path, "read_bytes", autospec=True, side_effect=spy_read):
+                da._get_local_portable_manifest(include_skills=False)
+                db._get_local_portable_manifest(include_skills=False)
+            self.assertIn(fa, reads)
+            self.assertNotIn(fb, reads)
+
+            mesh_daemon.invalidate_manifest_cache()
+            reads.clear()
+            with unittest.mock.patch.object(Path, "read_bytes", autospec=True, side_effect=spy_read):
+                da._get_local_portable_manifest(include_skills=False)
+                db._get_local_portable_manifest(include_skills=False)
+            self.assertIn(fa, reads)
+            self.assertIn(fb, reads)
+
+    def test_full_rescan_validation_and_cache_clear(self) -> None:
+        """失敗條件：若 memory_sync 的 full_rescan 未驗證布林型別或未清本機快取，測試失敗。"""
+        import scripts.memory_mcp_proxy as proxy
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td).resolve()
+            (home / "AGENTS.md").write_text("sync test\n", encoding="utf-8")
+            svc = proxy.MemoryProxyService(agents_home=home)
+            try:
+                resp = svc.handle_jsonrpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "memory_sync", "arguments": {"full_rescan": "yes"}},
+                    }
+                )
+                self.assertEqual(resp["error"]["code"], -32602)
+            finally:
+                svc.close()
 
 
 if __name__ == "__main__":
