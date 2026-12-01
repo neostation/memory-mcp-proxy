@@ -114,6 +114,9 @@ def split_sync_sessions(
     return paired
 
 
+_CLIENT_NESTED_STEPS = frozenset({"seed_bases", "reconcile", "package_portable"})
+
+
 def _format_side_table(title: str, events: list[dict[str, Any]]) -> list[str]:
     """依耗時降冪排列單端步驟表，並標出最大耗時步驟（排除 total）。"""
     lines = [f"  [{title}]"]
@@ -130,22 +133,43 @@ def _format_side_table(title: str, events: list[dict[str, Any]]) -> list[str]:
     for ev in ordered:
         n_str = "-" if ev["n"] is None else str(ev["n"])
         b_str = "-" if ev["bytes"] is None else str(ev["bytes"])
-        note = ""
+        notes: list[str] = []
         if ev["step"] != "total" and max_ms is not None and ev["ms"] == max_ms and max_ms > 0:
-            note = "[MAX]"
+            notes.append("[MAX]")
+        if title == "client" and ev["step"] in _CLIENT_NESTED_STEPS:
+            notes.append("[nested]")
+        note = " ".join(notes)
         lines.append(f"    {ev['step']:<22} {ev['ms']:>10.2f} {n_str:>8} {b_str:>10}  {note}".rstrip())
     return lines
 
 
-_SERVER_PROCESS_STEPS = (
+_SERVER_PROCESS_STEPS = frozenset({
     "own_mf_checkpoints",
     "own_mf_event_ids",
     "own_mf_skills",
     "own_mf_portable",
+    "seed_bases",
+    "select_package_portable",
     "compute_deltas",
     "encrypt_response",
     "send_response",
-)
+})
+
+
+def _compute_server_process_ms(srv: list[dict[str, Any]]) -> Optional[float]:
+    """計算 server_process 耗時；背景服務路徑的 export_observations 在 recv_query 之後才計入。"""
+    recv_idx = next((i for i, e in enumerate(srv) if e["step"] == "recv_query"), None)
+    total = 0.0
+    found = False
+    for idx, ev in enumerate(srv):
+        step = ev["step"]
+        if step in _SERVER_PROCESS_STEPS:
+            total += ev["ms"]
+            found = True
+        elif step == "export_observations" and recv_idx is not None and idx > recv_idx:
+            total += ev["ms"]
+            found = True
+    return total if found else None
 
 
 def format_report(
@@ -171,9 +195,8 @@ def format_report(
         out.extend(_format_side_table("server", srv))
 
         recv_ev = next((e for e in cli if e["step"] == "recv_response"), None)
-        srv_proc_events = [e for e in srv if e["step"] in _SERVER_PROCESS_STEPS]
-        if recv_ev is not None and srv_proc_events:
-            server_process_ms = sum(e["ms"] for e in srv_proc_events)
+        server_process_ms = _compute_server_process_ms(srv)
+        if recv_ev is not None and server_process_ms is not None:
             net_ms = recv_ev["ms"] - server_process_ms
             out.append(
                 f"  網路/等待估算 (client.recv_response - server_process): "

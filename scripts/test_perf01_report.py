@@ -79,6 +79,28 @@ class TestPerfDiagReport(unittest.TestCase):
             self.assertEqual(sessions[0][0][-1]["ts"], 200.1)
             self.assertEqual(main([str(log_file), "--last", "1"]), 0)
 
+    def test_server_process_export_order_and_client_nested(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log_file = Path(td) / "perf_diag.jsonl"
+            rows = [
+                {"ts": 300.0, "pid": 1, "side": "client", "step": "seed_bases", "ms": 5.0, "n": 1, "bytes": None},
+                {"ts": 300.1, "pid": 1, "side": "client", "step": "apply_in", "ms": 15.0, "n": 1, "bytes": None},
+                {"ts": 300.2, "pid": 1, "side": "client", "step": "recv_response", "ms": 100.0, "n": None, "bytes": None},
+                {"ts": 300.9, "pid": 1, "side": "client", "step": "total", "ms": 120.0, "n": None, "bytes": None},
+                # daemon 被動路徑：export_observations 在 recv_query 之前，不計入 server_process
+                {"ts": 300.3, "pid": 2, "side": "server", "step": "export_observations", "ms": 50.0, "n": 0, "bytes": None},
+                {"ts": 300.4, "pid": 2, "side": "server", "step": "recv_query", "ms": 1.0, "n": None, "bytes": None},
+                {"ts": 300.5, "pid": 2, "side": "server", "step": "seed_bases", "ms": 10.0, "n": 1, "bytes": None},
+                {"ts": 300.6, "pid": 2, "side": "server", "step": "select_package_portable", "ms": 20.0, "n": 1, "bytes": None},
+                {"ts": 300.8, "pid": 2, "side": "server", "step": "total", "ms": 90.0, "n": None, "bytes": None},
+            ]
+            log_file.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            events, _ = load_perf_events([log_file])
+            report = format_report(events)
+            self.assertIn("[nested]", report)
+            # server_process = 10.0 + 20.0 = 30.00 (不含 recv_query 前的 export_observations 50.0)
+            self.assertIn("70.00 ms (100.00 - 30.00)", report)
+
 
 if __name__ == "__main__":
     unittest.main()
