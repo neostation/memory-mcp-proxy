@@ -339,15 +339,9 @@ class TestPerf02CacheAdversarial(unittest.TestCase):
             (home / "AGENTS.md").write_text("sync test\n", encoding="utf-8")
             svc = proxy.MemoryProxyService(agents_home=home)
             try:
-                resp = svc.handle_jsonrpc(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "method": "tools/call",
-                        "params": {"name": "memory_sync", "arguments": {"full_rescan": "yes"}},
-                    }
-                )
-                self.assertEqual(resp["error"]["code"], -32602)
+                with self.assertRaises(proxy.JSONRPCError) as ctx:
+                    svc._tool_memory_sync({"full_rescan": "yes"})
+                self.assertEqual(ctx.exception.code, -32602)
             finally:
                 svc.close()
 
