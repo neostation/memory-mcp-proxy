@@ -716,10 +716,10 @@ class SyncJobRunner:
             try:
                 return self._p2p.sync_now(**kw)  # 預覽不探測、不追蹤進度
             except Exception as exc:
-                if getattr(exc, "code", None) != "vector_clock_corrupt":
+                if getattr(exc, "code", None) not in ("vector_clock_corrupt", "manifest_unstable"):
                     raise
-                self._p2p.last_error = "vector_clock_corrupt"
-                return {"ok": False, "via": "memory_mcp_proxy", "error": "vector_clock_corrupt"}
+                self._p2p.last_error = exc.code
+                return {"ok": False, "via": "memory_mcp_proxy", "error": exc.code}
         progress = self._p2p.progress
         with self._guard:
             if not progress.begin():
@@ -753,8 +753,10 @@ class SyncJobRunner:
                 error = report.get("error")
                 partial = _report_partial(report) if ok else None
             except Exception as exc:
-                error = "vector_clock_corrupt" if getattr(exc, "code", None) == "vector_clock_corrupt" else "sync_crashed"
-                if error == "vector_clock_corrupt":
+                error = getattr(exc, "code", None)
+                if error not in ("vector_clock_corrupt", "manifest_unstable"):
+                    error = "sync_crashed"
+                if error in ("vector_clock_corrupt", "manifest_unstable"):
                     self._p2p.last_error = error
                 report = {"ok": False, "error": error, "via": "memory_mcp_proxy"}
                 ok, partial = False, None
@@ -1672,8 +1674,8 @@ class BackgroundP2PSyncManager:
                 self.last_sync_at = _utc_now()
                 self._last_sync_times[f"{daemon.key_id or 'default'}:{sender_fp}"] = time.time()
         except Exception as exc:
-            if getattr(exc, "code", None) == "vector_clock_corrupt":
-                self.last_error = "vector_clock_corrupt"
+            if getattr(exc, "code", None) in ("vector_clock_corrupt", "manifest_unstable"):
+                self.last_error = exc.code
         finally:
             _perf_end(self.agents_home, "server", "total", _perf_total)
             try:
@@ -1718,8 +1720,8 @@ class BackgroundP2PSyncManager:
                             daemon.replay_engine.replay_all_journals()
                             self._last_sync_times[cache_key] = time.time()
                             self.last_sync_at = _utc_now()
-                        elif getattr(daemon, "last_sync_error", None) == "vector_clock_corrupt":
-                            self.last_error = "vector_clock_corrupt"
+                        elif getattr(daemon, "last_sync_error", None) in ("vector_clock_corrupt", "manifest_unstable"):
+                            self.last_error = daemon.last_sync_error
 
     def _sync_single_group(
         self,
@@ -1868,7 +1870,7 @@ class BackgroundP2PSyncManager:
 
                 synced_peers: list[dict[str, Any]] = []
                 failed_peers: list[dict[str, Any]] = []
-                vector_corrupt_this_run = False
+                vector_corrupt_this_run = None
                 daemon.progress_cb = self.progress.enter
                 for peer_idx, (fp, ip, port) in enumerate(candidates):
                     self.progress.begin_peer(peer_idx, len(candidates))
@@ -1897,13 +1899,13 @@ class BackgroundP2PSyncManager:
                             peer_result["warning"] = f"舊版對端未確認 {stats['outgoing_portable_unverified']} 個檔案是否落地"
                         synced_peers.append(peer_result)
                     else:
-                        if getattr(daemon, "last_sync_error", None) == "vector_clock_corrupt":
-                            self.last_error = "vector_clock_corrupt"
-                            vector_corrupt_this_run = True
+                        if getattr(daemon, "last_sync_error", None) in ("vector_clock_corrupt", "manifest_unstable"):
+                            self.last_error = daemon.last_sync_error
+                            vector_corrupt_this_run = daemon.last_sync_error
                         failed_peers.append({"fingerprint": fp, "ip": ip, "port": port})
 
                 if vector_corrupt_this_run:
-                    return {"ok": False, "via": "memory_mcp_proxy", "error": "vector_clock_corrupt",
+                    return {"ok": False, "via": "memory_mcp_proxy", "error": vector_corrupt_this_run,
                             "synced_peers": synced_peers, "failed_peers": failed_peers}
                 if synced_peers:
                     return {
@@ -1972,7 +1974,7 @@ class BackgroundP2PSyncManager:
             )
             for s in specs
         ]
-        corrupt = any(r.get("error") == "vector_clock_corrupt" for r in results)
+        corrupt = next((r.get("error") for r in results if r.get("error") in ("vector_clock_corrupt", "manifest_unstable")), None)
         report = {
             "ok": not corrupt and any(r.get("ok") for r in results),
             "via": "memory_mcp_proxy",
@@ -1981,7 +1983,7 @@ class BackgroundP2PSyncManager:
             "groups": results,
         }
         if corrupt:
-            report["error"] = "vector_clock_corrupt"
+            report["error"] = corrupt
         return report
 
 
@@ -2831,7 +2833,7 @@ class MemoryProxyService:
             "outbox_failed": outbox_counts["failed"],
             "hindsight_configured": client is not None and cfg is not None,
             "hindsight_status": cfg_status,
-            "p2p_error": "vector_clock_corrupt" if self.p2p.last_error == "vector_clock_corrupt" else None,
+            "p2p_error": self.p2p.last_error if self.p2p.last_error in ("vector_clock_corrupt", "manifest_unstable") else None,
             "p2p_listening": self.p2p.is_listening,
             "p2p_sync_port": self.p2p.sync_port,
             "p2p_groups_count": self.p2p.groups_count(),
