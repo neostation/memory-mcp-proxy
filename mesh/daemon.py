@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 from collections import OrderedDict
+from contextlib import contextmanager, ExitStack
 import datetime as dt
 import errno
 import hashlib
@@ -299,6 +300,22 @@ def recv_framed_msg(sock: socket.socket, timeout: float = 10.0) -> Optional[byte
     return payload
 
 
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate vector clock key")
+        result[key] = value
+    return result
+
+
+_CLOCK_EXPECTED_UNSET = object()
+
+class VectorClockConflictError(RuntimeError):
+    """檔案或時鐘已變更，應重新掃描或走衝突處理。"""
+    pass
+
+
 class VectorClockCorruptError(ValueError):
     """時鐘損毀必須停止同步，且不公開檔案內容或路徑。"""
     code = "vector_clock_corrupt"
@@ -316,9 +333,17 @@ def _read_vector_clock_with_retry(path: Path) -> str:
             time.sleep(min(0.01 * (attempt + 1), 0.2))
 
 
-def _atomic_write_bytes(target: Path, data: bytes) -> None:
+class _PreparedPortableWrite:
+    def __init__(self, path: Path):
+        self.path = path
+
+
+def _atomic_write_bytes(target: Path, data: bytes | _PreparedPortableWrite) -> None:
     if target.is_symlink():
         raise RuntimeError(f"refuse symlink target: {target}")
+    if isinstance(data, _PreparedPortableWrite):
+        _retry_on_permission_error(lambda: os.replace(str(data.path), str(target)))
+        return
     target.parent.mkdir(parents=True, exist_ok=True)
     fd = -1
     tmp_path: Optional[Path] = None
@@ -336,6 +361,28 @@ def _atomic_write_bytes(target: Path, data: bytes) -> None:
             os.close(fd)
         if tmp_path is not None and tmp_path.exists():
             tmp_path.unlink()
+
+
+@contextmanager
+def _staged_portable_write(target: Path, data: bytes):
+    """先在鎖外完整寫好同目錄暫存檔，臨界區只執行原子替換。"""
+    if target.is_symlink():
+        raise ValueError("target is a symlink")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    staged = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            fd = -1
+            out.write(data)
+            out.flush()
+        def commit():
+            _atomic_write_bytes(target, _PreparedPortableWrite(staged))
+        yield commit
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        staged.unlink(missing_ok=True)
 
 
 def _is_excluded_part(part: str) -> bool:
@@ -622,7 +669,7 @@ class MeshDaemon:
                 pass  # 原檔未修改；仍以固定代碼告知損毀
             raise VectorClockCorruptError("vector_clock_corrupt") from None
         try:
-            data = json.loads(text)
+            data = json.loads(text, object_pairs_hook=_unique_json_object)
             if not isinstance(data, dict):
                 raise ValueError("vector clock 格式錯誤")
             for rel, record in data.items():
@@ -630,7 +677,7 @@ class MeshDaemon:
                     raise ValueError("vector clock 記錄損毀")
                 vc = record.get("vc")
                 if (not isinstance(record.get("sha256"), str) or not isinstance(vc, dict)
-                    or any(not isinstance(k, str) or type(v) is not int or v < 0 for k, v in vc.items())):
+                    or any(not isinstance(k, str) or not k or type(v) is not int or v < 0 for k, v in vc.items())):
                     raise ValueError("vector clock 水位損毀")
             return data
         except (ValueError, TypeError):
@@ -726,13 +773,15 @@ class MeshDaemon:
             if d.is_dir() and not d.is_symlink():
                 targets.append(d)
 
-        pending: dict[str, tuple[str, int]] = {}
+        pending = {}
         local_fp = self.pairing_mgr.local_fingerprint.upper()
+        with journal_append_lock(self.vector_clock_file):
+            expected_clocks = self._load_vector_clocks()
 
-        def _record_entry(rel: str, sha: str, mtime_sec: int) -> None:
-            pending[rel] = (sha, mtime_sec)
+        def _record_entry(rel: str, sha: str, mtime_sec: int, fp: Path, signature: tuple) -> None:
+            pending[rel] = (sha, mtime_sec, fp, signature)
 
-        def _process_portable_file(rel: str, fp: Path) -> None:
+        def _process_portable_file(rel: str, fp: Path, *, force: bool = False) -> None:
             if not _is_portable_rel_path(rel, include_skills=include_skills):
                 return
             try:
@@ -741,11 +790,11 @@ class MeshDaemon:
                 return
             signature = _cache_file_signature(st)
             key = (str(self.agents_root), rel)
-            cached = None if self._force_manifest_rescan else _shared_cache_get(_shared_manifest_cache, key)
+            cached = None if (self._force_manifest_rescan or force) else _shared_cache_get(_shared_manifest_cache, key)
             if cached is not None and cached[0] == signature:
                 if cached[2]:
                     return
-                _record_entry(rel, cached[1], int(st.st_mtime))
+                _record_entry(rel, cached[1], int(st.st_mtime), fp, signature)
                 return
             token = _cache_begin(_shared_manifest_cache, key)
             try:
@@ -761,7 +810,7 @@ class MeshDaemon:
                 except OSError:
                     pass
                 if not secret:
-                    _record_entry(rel, sha, int(st.st_mtime))
+                    _record_entry(rel, sha, int(st.st_mtime), fp, signature)
             finally:
                 _cache_end(_shared_manifest_cache, key, token)
 
@@ -780,37 +829,92 @@ class MeshDaemon:
                     rel = ("skills/" + fp.relative_to(self.skills_root).as_posix()) if entry == self.skills_root else fp.relative_to(base_root).as_posix()
                     _process_portable_file(rel, fp)
 
-        # 掃描不持鎖；短暫鎖定期間重讀最新狀態並合併本次結果。
-        with journal_append_lock(self.vector_clock_file):
-            clocks = self._load_vector_clocks()
-            must_exist = bool(clocks)
-            clocks_dirty = False
-            for rel, (sha, mtime_sec) in pending.items():
-                rec = clocks.get(rel)
-                if not isinstance(rec, dict) or rec.get("sha256") != sha:
-                    prev_vc = dict(rec.get("vc", {})) if isinstance(rec, dict) else {}
-                    prev_vc[local_fp] = int(prev_vc.get(local_fp, 0)) + 1
-                    clocks[rel] = {"sha256": sha, "vc": prev_vc}
-                    clocks_dirty = True
-                manifest[rel] = {"sha256": sha, "mtime": mtime_sec, "vc": clocks[rel]["vc"]}
-            if clocks_dirty:
-                self._save_vector_clocks(clocks, must_exist=must_exist)
+        # 快照失效時先放鎖再重讀，避免將較舊內容宣稱為較新的修改。
+        for attempt in range(3):
+            retry = []
+            with journal_append_lock(self.vector_clock_file):
+                clocks = self._load_vector_clocks()
+                must_exist = bool(clocks)
+                clocks_dirty = False
+                for rel, (sha, mtime_sec, fp, signature) in pending.items():
+                    rec = clocks.get(rel)
+                    try:
+                        stable = not fp.is_symlink() and _cache_file_signature(fp.stat()) == signature
+                    except OSError:
+                        stable = False
+                    if not stable or rec != expected_clocks.get(rel):
+                        retry.append((rel, fp, rec))
+                        continue
+                    if not isinstance(rec, dict) or rec.get("sha256") != sha:
+                        prev_vc = dict(rec.get("vc", {})) if isinstance(rec, dict) else {}
+                        prev_vc[local_fp] = int(prev_vc.get(local_fp, 0)) + 1
+                        clocks[rel] = {"sha256": sha, "vc": prev_vc}
+                        clocks_dirty = True
+                    manifest[rel] = {"sha256": sha, "mtime": mtime_sec, "vc": clocks[rel]["vc"]}
+                if clocks_dirty:
+                    self._save_vector_clocks(clocks, must_exist=must_exist)
+            if not retry or attempt == 2:
+                break
+            pending = {}
+            expected_clocks = {rel: rec for rel, _, rec in retry}
+            for rel, fp, _ in retry:
+                _process_portable_file(rel, fp, force=True)
         return manifest
 
-    def _update_vector_clock_record(self, rel_posix: str, data: bytes, vc: Mapping[str, int]) -> None:
+    def _update_vector_clock_record(self, rel_posix: str, data: bytes, vc: Mapping[str, int], *, expected_record=_CLOCK_EXPECTED_UNSET, apply=None, rollback=None) -> None:
+        if any(not isinstance(k, str) or not k or type(v) is not int or v < 0 for k, v in vc.items()):
+            raise ValueError("invalid vector clock")
+        new_sha = hashlib.sha256(data).hexdigest()[:16]
         with journal_append_lock(self.vector_clock_file):
             clocks = self._load_vector_clocks()
             must_exist = bool(clocks)
-            previous = clocks.get(rel_posix, {})
-            merged = dict(previous.get("vc", {})) if isinstance(previous, dict) else {}
-            for device, value in vc.items():
-                device = str(device)
-                merged[device] = max(int(merged.get(device, 0)), int(value))
-            clocks[rel_posix] = {
-                "sha256": hashlib.sha256(data).hexdigest()[:16],
-                "vc": merged,
-            }
-            self._save_vector_clocks(clocks, must_exist=must_exist)
+            previous = clocks.get(rel_posix)
+            if expected_record is not _CLOCK_EXPECTED_UNSET and previous != expected_record:
+                raise VectorClockConflictError("vector_clock_changed")
+            if previous and previous.get("sha256") != new_sha and expected_record is _CLOCK_EXPECTED_UNSET:
+                raise VectorClockConflictError("vector_clock_changed")
+            if previous and previous.get("sha256") == new_sha:
+                next_vc = dict(previous.get("vc", {}))
+                for device, value in vc.items():
+                    next_vc[device] = max(next_vc.get(device, 0), value)
+            else:
+                next_vc = dict(vc)
+            try:
+                if apply is not None:
+                    apply()
+                clocks[rel_posix] = {"sha256": new_sha, "vc": next_vc}
+                self._save_vector_clocks(clocks, must_exist=must_exist)
+            except BaseException:
+                if rollback is not None:
+                    rollback()
+                raise
+
+    def _apply_portable_with_clock(self, rel, normalized, vc, expected_record, dest_file, final_bytes, checked_apply):
+        try:
+            previous_bytes = dest_file.read_bytes()
+        except FileNotFoundError:
+            previous_bytes = None
+        with ExitStack() as stack:
+            commit = stack.enter_context(_staged_portable_write(dest_file, final_bytes))
+            restore = (stack.enter_context(_staged_portable_write(dest_file, previous_bytes))
+                       if previous_bytes is not None else None)
+            installed = [None]
+            def apply():
+                def replace():
+                    commit()
+                    installed[0] = _cache_file_signature(dest_file.stat())
+                checked_apply(replace)
+            def rollback():
+                if installed[0] is None:
+                    return
+                if dest_file.is_symlink() or _cache_file_signature(dest_file.stat()) != installed[0]:
+                    raise VectorClockConflictError("portable_rollback_changed")
+                if restore is None:
+                    dest_file.unlink()
+                else:
+                    restore()
+            self._update_vector_clock_record(rel, normalized, vc, expected_record=expected_record,
+                                             apply=apply, rollback=rollback)
 
     def _resolve_local_portable_path(self, rel_posix: str) -> Path:
         if rel_posix.startswith("skills/"):
@@ -997,6 +1101,9 @@ class MeshDaemon:
                 if not str(dest_file).startswith(str(root_guard)):
                     continue
 
+                local_meta = local_manifest.get(rel)
+                expected_record = ({"sha256": local_meta["sha256"], "vc": dict(local_meta.get("vc", {}))}
+                                   if local_meta is not None else None)
                 l_vc = dict(local_manifest.get(rel, {}).get("vc", {}))
                 p_vc = dict((peer_manifest or {}).get(rel, {}).get("vc", {}))
                 remote_norm = _normalize_portable_bytes_for_sync(rel, remote_bytes)
@@ -1007,10 +1114,21 @@ class MeshDaemon:
                     local_stat = None
                 if local_stat is not None and not stat.S_ISREG(local_stat.st_mode):
                     raise ValueError("target is not a regular file")
+                original_signature = _cache_file_signature(local_stat) if local_stat is not None else None
+                def checked_apply(commit=None):
+                    try:
+                        current = dest_file.stat()
+                    except FileNotFoundError:
+                        current = None
+                    if (dest_file.is_symlink() or (current is None) != (original_signature is None)
+                        or (current is not None and _cache_file_signature(current) != original_signature)):
+                        raise VectorClockConflictError("portable_file_changed")
+                    if commit is not None:
+                        commit()
                 if local_stat is None:
                     final_bytes = _restore_local_paths_block(rel, remote_norm, None)
-                    _atomic_write_bytes(dest_file, final_bytes)
-                    self._update_vector_clock_record(rel, remote_norm, p_vc or {peer_fp: 1})
+                    self._apply_portable_with_clock(rel, remote_norm, p_vc or {peer_fp: 1}, expected_record,
+                                                    dest_file, final_bytes, checked_apply)
                     self._write_merge_base(rel, remote_norm)
                     incoming_count += 1
                     if rel.startswith("skills/") and len(rel.split("/")) >= 2:
@@ -1019,10 +1137,12 @@ class MeshDaemon:
 
                 local_bytes = dest_file.read_bytes()
                 local_norm = _normalize_portable_bytes_for_sync(rel, local_bytes)
+                if expected_record is None or hashlib.sha256(local_norm).hexdigest()[:16] != expected_record["sha256"]:
+                    raise VectorClockConflictError("portable_file_changed")
                 if local_norm == remote_norm:
                     merged_vc = _merge_vector_clocks(l_vc, p_vc, local_fp) if l_vc != p_vc else (l_vc or p_vc)
                     if merged_vc:
-                        self._update_vector_clock_record(rel, local_norm, merged_vc)
+                        self._update_vector_clock_record(rel, local_norm, merged_vc, expected_record=expected_record, apply=checked_apply)
                     self._write_merge_base(rel, local_norm)
                     continue
 
@@ -1033,8 +1153,8 @@ class MeshDaemon:
                     b_dst = backup_dir / rel
                     b_dst.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(str(dest_file), str(b_dst))
-                    _atomic_write_bytes(dest_file, final_bytes)
-                    self._update_vector_clock_record(rel, remote_norm, p_vc)
+                    self._apply_portable_with_clock(rel, remote_norm, p_vc, expected_record,
+                                                    dest_file, final_bytes, checked_apply)
                     self._write_merge_base(rel, remote_norm)
                     incoming_count += 1
                     if rel.startswith("skills/") and len(rel.split("/")) >= 2:
@@ -1063,7 +1183,7 @@ class MeshDaemon:
                         merged_norm_bytes = res.merged_text.encode("utf-8")
                         merged_vc = _merge_vector_clocks(l_vc, p_vc, local_fp)
                         if res.strategy == "ff_local":
-                            self._update_vector_clock_record(rel, local_norm, merged_vc)
+                            self._update_vector_clock_record(rel, local_norm, merged_vc, expected_record=expected_record, apply=checked_apply)
                             push_back_paths.append(rel)
                             updated_vcs[rel] = merged_vc
                         elif res.strategy == "ff_remote":
@@ -1071,8 +1191,8 @@ class MeshDaemon:
                             b_dst = backup_dir / rel
                             b_dst.parent.mkdir(parents=True, exist_ok=True)
                             shutil.copy2(str(dest_file), str(b_dst))
-                            _atomic_write_bytes(dest_file, final_bytes)
-                            self._update_vector_clock_record(rel, remote_norm, merged_vc)
+                            self._apply_portable_with_clock(rel, remote_norm, merged_vc, expected_record,
+                                                            dest_file, final_bytes, checked_apply)
                             self._write_merge_base(rel, remote_norm)
                             incoming_count += 1
                             if rel.startswith("skills/") and len(rel.split("/")) >= 2:
@@ -1083,8 +1203,8 @@ class MeshDaemon:
                             b_dst = backup_dir / rel
                             b_dst.parent.mkdir(parents=True, exist_ok=True)
                             shutil.copy2(str(dest_file), str(b_dst))
-                            _atomic_write_bytes(dest_file, final_bytes)
-                            self._update_vector_clock_record(rel, merged_norm_bytes, merged_vc)
+                            self._apply_portable_with_clock(rel, merged_norm_bytes, merged_vc, expected_record,
+                                                            dest_file, final_bytes, checked_apply)
                             incoming_count += 1
                             merged_auto_count += 1
                             if rel.startswith("skills/") and len(rel.split("/")) >= 2:
@@ -1127,7 +1247,7 @@ class MeshDaemon:
         self,
         b64_pkg: Optional[str],
         updated_vcs: Optional[Mapping[str, Mapping[str, int]]] = None,
-        *, return_details: bool = False,
+        *, return_details: bool = False, expected_manifest=None,
     ) -> Any:
         """逐檔套用；任何單檔失敗只回報去敏識別，不影響其他檔案。"""
         report: dict[str, Any] = {"applied": 0, "skipped": 0, "failed_count": 0, "failed": []}
@@ -1163,20 +1283,41 @@ class MeshDaemon:
                         raise ValueError("protected content")
                     remote_norm = _normalize_portable_bytes_for_sync(rel_posix, data)
                     local_original: Optional[bytes] = None
+                    if expected_manifest is None:
+                        with journal_append_lock(self.vector_clock_file):
+                            expected_record = self._load_vector_clocks().get(rel_posix)
+                    else:
+                        meta = expected_manifest.get(rel_posix)
+                        expected_record = ({"sha256": meta["sha256"], "vc": dict(meta.get("vc", {}))} if meta is not None else None)
                     stage = "existing_file"
                     try:
                         current_stat = dest_file.stat()
                     except FileNotFoundError:
                         current_stat = None
+                    original_signature = _cache_file_signature(current_stat) if current_stat is not None else None
+                    def checked_apply(commit=None):
+                        try:
+                            current = dest_file.stat()
+                        except FileNotFoundError:
+                            current = None
+                        if (dest_file.is_symlink() or (current is None) != (original_signature is None)
+                            or (current is not None and _cache_file_signature(current) != original_signature)):
+                            raise VectorClockConflictError("portable_file_changed")
+                        if commit is not None:
+                            commit()
                     if current_stat is not None:
                         if not stat.S_ISREG(current_stat.st_mode) or dest_file.is_symlink():
                             raise ValueError("target is not a regular file")
                         local_original = dest_file.read_bytes()
                         local_norm = _normalize_portable_bytes_for_sync(rel_posix, local_original)
+                        if expected_record is not None and hashlib.sha256(local_norm).hexdigest()[:16] != expected_record["sha256"]:
+                            raise VectorClockConflictError("portable_file_changed")
+                        if expected_manifest is not None and expected_record is None:
+                            raise VectorClockConflictError("portable_file_changed")
                         if local_norm == remote_norm:
                             if updated_vcs and rel_posix in updated_vcs:
                                 stage = "vector_write"
-                                self._update_vector_clock_record(rel_posix, local_norm, updated_vcs[rel_posix])
+                                self._update_vector_clock_record(rel_posix, local_norm, updated_vcs[rel_posix], expected_record=expected_record, apply=checked_apply)
                             stage = "base_write"
                             self._write_merge_base(rel_posix, local_norm)
                             report["skipped"] += 1
@@ -1187,10 +1328,12 @@ class MeshDaemon:
                         shutil.copy2(str(dest_file), str(b_dst))
                     final_bytes = _restore_local_paths_block(rel_posix, remote_norm, local_original)
                     stage = "destination_write"
-                    _atomic_write_bytes(dest_file, final_bytes)
                     if updated_vcs and rel_posix in updated_vcs:
                         stage = "vector_write"
-                        self._update_vector_clock_record(rel_posix, remote_norm, updated_vcs[rel_posix])
+                        self._apply_portable_with_clock(rel_posix, remote_norm, updated_vcs[rel_posix], expected_record,
+                                                        dest_file, final_bytes, checked_apply)
+                    else:
+                        checked_apply(lambda: _atomic_write_bytes(dest_file, final_bytes))
                     stage = "base_write"
                     self._write_merge_base(rel_posix, remote_norm)
                     report["applied"] += 1
@@ -1523,7 +1666,7 @@ class MeshDaemon:
                     portable_result = self._unpack_portable_files_server(
                         push_payload.get("portable_packages"),
                         push_payload.get("updated_vcs"),
-                        return_details=True,
+                        return_details=True, expected_manifest=my_portable,
                     )
                     self.last_sync_stats["incoming_portable"] += portable_result["applied"]
                     if push_payload.get("merged_auto"):

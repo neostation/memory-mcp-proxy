@@ -1664,7 +1664,7 @@ class BackgroundP2PSyncManager:
                         portable_result = daemon._unpack_portable_files_server(
                             push_payload.get("portable_packages"),
                             push_payload.get("updated_vcs"),
-                            return_details=True,
+                            return_details=True, expected_manifest=my_portable,
                         )
 
                 _perf_end(self.agents_home, "server", "apply_push", _apply_start)
