@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 from collections import OrderedDict
 import datetime as dt
+import errno
 import hashlib
 import io
 import json
@@ -32,12 +33,13 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, Iterable, Mapping, Optional
 
 from memory.journal import JournalManager, journal_append_lock
-from memory.replay import ReplayEngine
+from memory.replay import ReplayEngine, _retry_on_permission_error
 from mesh.discovery import (
     DEFAULT_DISCOVERY_PORT,
     DEFAULT_SYNC_PORT,
@@ -297,6 +299,23 @@ def recv_framed_msg(sock: socket.socket, timeout: float = 10.0) -> Optional[byte
     return payload
 
 
+class VectorClockCorruptError(ValueError):
+    """時鐘損毀必須停止同步，且不公開檔案內容或路徑。"""
+    code = "vector_clock_corrupt"
+
+
+def _read_vector_clock_with_retry(path: Path) -> str:
+    """暫時性共用或 I/O 競爭退避重試；其他錯誤原樣回報。"""
+    transient = {errno.EAGAIN, errno.EBUSY, errno.EINTR, getattr(errno, "ESTALE", -1)}
+    for attempt in range(20):
+        try:
+            return path.read_text(encoding="utf-8")
+        except OSError as exc:
+            if (not isinstance(exc, PermissionError) and exc.errno not in transient) or attempt == 19:
+                raise
+            time.sleep(min(0.01 * (attempt + 1), 0.2))
+
+
 def _atomic_write_bytes(target: Path, data: bytes) -> None:
     if target.is_symlink():
         raise RuntimeError(f"refuse symlink target: {target}")
@@ -310,7 +329,7 @@ def _atomic_write_bytes(target: Path, data: bytes) -> None:
             fd = -1
             handle.write(data)
             handle.flush()
-        os.replace(str(tmp_path), str(target))
+        _retry_on_permission_error(lambda: os.replace(str(tmp_path), str(target)))
         tmp_path = None
     finally:
         if fd >= 0:
@@ -472,6 +491,7 @@ class MeshDaemon:
         self._threads = []
         self._last_sync_times = {}
         self.last_sync_stats: Dict[str, Any] = self._empty_stats()
+        self.last_sync_error: Optional[str] = None
         # OPT-05: 記憶體內清單雜湊與 journal 行數快取（不寫入同步目錄）
         self._cache_lock = threading.Lock()
         self._force_manifest_rescan = False
@@ -586,15 +606,68 @@ class MeshDaemon:
             return sanitized
 
     def _load_vector_clocks(self) -> dict[str, dict[str, Any]]:
-        if not self.vector_clock_file.is_file() or self.vector_clock_file.is_symlink():
-            return {}
+        """檔案不存在才視為空；讀取錯誤和損毀不可重設既有水位。"""
+        if self.vector_clock_file.is_symlink():
+            raise RuntimeError("vector clock 為符號連結")
         try:
-            data = json.loads(self.vector_clock_file.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except Exception:
+            text = _read_vector_clock_with_retry(self.vector_clock_file)
+        except FileNotFoundError:
+            if self.vector_clock_file.with_name("." + self.vector_clock_file.name + ".corrupt").exists():
+                raise VectorClockCorruptError("vector_clock_corrupt") from None
             return {}
+        except UnicodeDecodeError:
+            try:
+                self._backup_corrupt_vector_clocks()
+            except OSError:
+                pass  # 原檔未修改；仍以固定代碼告知損毀
+            raise VectorClockCorruptError("vector_clock_corrupt") from None
+        try:
+            data = json.loads(text)
+            if not isinstance(data, dict):
+                raise ValueError("vector clock 格式錯誤")
+            for rel, record in data.items():
+                if not isinstance(rel, str) or not isinstance(record, dict):
+                    raise ValueError("vector clock 記錄損毀")
+                vc = record.get("vc")
+                if (not isinstance(record.get("sha256"), str) or not isinstance(vc, dict)
+                    or any(not isinstance(k, str) or type(v) is not int or v < 0 for k, v in vc.items())):
+                    raise ValueError("vector clock 水位損毀")
+            return data
+        except (ValueError, TypeError):
+            try:
+                self._backup_corrupt_vector_clocks()
+            except OSError:
+                pass
+            raise VectorClockCorruptError("vector_clock_corrupt") from None
 
-    def _save_vector_clocks(self, clocks: Mapping[str, Any]) -> None:
+    def _backup_corrupt_vector_clocks(self) -> None:
+        """保留每份不同的損毀內容；無法確認水位時禁止自動重建。"""
+        raw = self.vector_clock_file.read_bytes()
+        base = self.vector_clock_file.with_name("." + self.vector_clock_file.name + ".corrupt")
+        for attempt in range(3):
+            backup = base if attempt == 0 else base.with_name(base.name + "." + uuid.uuid4().hex)
+            try:
+                fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                if not backup.is_symlink() and backup.read_bytes() == raw:
+                    return
+                continue
+            try:
+                with os.fdopen(fd, "wb") as out:
+                    fd = -1
+                    out.write(raw)
+            except BaseException:
+                backup.unlink(missing_ok=True)
+                raise
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            return
+        raise FileExistsError("無法建立損毀時鐘備份")
+
+    def _save_vector_clocks(self, clocks: Mapping[str, Any], *, must_exist: bool = False) -> None:
+        if must_exist and not self.vector_clock_file.is_file():
+            raise FileNotFoundError("vector clock 在更新期間消失")
         encoded = json.dumps(clocks, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
         _atomic_write_bytes(self.vector_clock_file, encoded)
 
@@ -653,23 +726,11 @@ class MeshDaemon:
             if d.is_dir() and not d.is_symlink():
                 targets.append(d)
 
-        clocks = self._load_vector_clocks()
-        clocks_dirty = False
+        pending: dict[str, tuple[str, int]] = {}
         local_fp = self.pairing_mgr.local_fingerprint.upper()
 
         def _record_entry(rel: str, sha: str, mtime_sec: int) -> None:
-            nonlocal clocks_dirty
-            rec = clocks.get(rel)
-            if not isinstance(rec, dict) or rec.get("sha256") != sha:
-                prev_vc = dict(rec.get("vc", {})) if isinstance(rec, dict) else {}
-                prev_vc[local_fp] = int(prev_vc.get(local_fp, 0)) + 1
-                clocks[rel] = {"sha256": sha, "vc": prev_vc}
-                clocks_dirty = True
-            manifest[rel] = {
-                "sha256": sha,
-                "mtime": mtime_sec,
-                "vc": clocks[rel]["vc"],
-            }
+            pending[rel] = (sha, mtime_sec)
 
         def _process_portable_file(rel: str, fp: Path) -> None:
             if not _is_portable_rel_path(rel, include_skills=include_skills):
@@ -719,17 +780,37 @@ class MeshDaemon:
                     rel = ("skills/" + fp.relative_to(self.skills_root).as_posix()) if entry == self.skills_root else fp.relative_to(base_root).as_posix()
                     _process_portable_file(rel, fp)
 
-        if clocks_dirty:
-            self._save_vector_clocks(clocks)
+        # 掃描不持鎖；短暫鎖定期間重讀最新狀態並合併本次結果。
+        with journal_append_lock(self.vector_clock_file):
+            clocks = self._load_vector_clocks()
+            must_exist = bool(clocks)
+            clocks_dirty = False
+            for rel, (sha, mtime_sec) in pending.items():
+                rec = clocks.get(rel)
+                if not isinstance(rec, dict) or rec.get("sha256") != sha:
+                    prev_vc = dict(rec.get("vc", {})) if isinstance(rec, dict) else {}
+                    prev_vc[local_fp] = int(prev_vc.get(local_fp, 0)) + 1
+                    clocks[rel] = {"sha256": sha, "vc": prev_vc}
+                    clocks_dirty = True
+                manifest[rel] = {"sha256": sha, "mtime": mtime_sec, "vc": clocks[rel]["vc"]}
+            if clocks_dirty:
+                self._save_vector_clocks(clocks, must_exist=must_exist)
         return manifest
 
     def _update_vector_clock_record(self, rel_posix: str, data: bytes, vc: Mapping[str, int]) -> None:
-        clocks = self._load_vector_clocks()
-        clocks[rel_posix] = {
-            "sha256": hashlib.sha256(data).hexdigest()[:16],
-            "vc": {str(k): int(v) for k, v in vc.items()},
-        }
-        self._save_vector_clocks(clocks)
+        with journal_append_lock(self.vector_clock_file):
+            clocks = self._load_vector_clocks()
+            must_exist = bool(clocks)
+            previous = clocks.get(rel_posix, {})
+            merged = dict(previous.get("vc", {})) if isinstance(previous, dict) else {}
+            for device, value in vc.items():
+                device = str(device)
+                merged[device] = max(int(merged.get(device, 0)), int(value))
+            clocks[rel_posix] = {
+                "sha256": hashlib.sha256(data).hexdigest()[:16],
+                "vc": merged,
+            }
+            self._save_vector_clocks(clocks, must_exist=must_exist)
 
     def _resolve_local_portable_path(self, rel_posix: str) -> Path:
         if rel_posix.startswith("skills/"):
@@ -1017,6 +1098,8 @@ class MeshDaemon:
                 conflicts.append(rel)
                 conflict_copies.append(str(c_path))
 
+            except VectorClockCorruptError:
+                raise
             except Exception as exc:
                 incoming_failures.append({"path_hash": hashlib.sha256(rel.encode("utf-8", errors="surrogatepass")).hexdigest(),
                                           "stage": "client_reconcile", "error_type": type(exc).__name__})
@@ -1111,6 +1194,8 @@ class MeshDaemon:
                     stage = "base_write"
                     self._write_merge_base(rel_posix, remote_norm)
                     report["applied"] += 1
+                except VectorClockCorruptError:
+                    raise
                 except Exception as exc:
                     failure = {"path_hash": rel_hash, "stage": stage,
                                "error_type": type(exc).__name__}
@@ -1449,6 +1534,8 @@ class MeshDaemon:
             _perf_end(self.agents_root, "server", "apply_push", _apply_start)
             _perf_call(self.agents_root, "server", "send_ack", send_framed_msg, conn, self.transport.encrypt_payload(sender_fp, {"type": "ack", "portable_result": portable_result}))
 
+        except VectorClockCorruptError:
+            self.last_sync_error = "vector_clock_corrupt"
         except Exception:
             pass
         finally:
@@ -1481,6 +1568,7 @@ class MeshDaemon:
 
     def sync_with_peer(self, peer_ip: str, peer_port: int, peer_fp: str) -> bool:
         """主動與指定 Peer 發起雙向增量與 Syncthing 風格防衝突合併"""
+        self.last_sync_error = None
         if not self.pairing_mgr.is_trusted(peer_fp):
             return False
 
@@ -1678,6 +1766,9 @@ class MeshDaemon:
             self._last_sync_times[peer_fp] = time.time()
             return True
 
+        except VectorClockCorruptError:
+            self.last_sync_error = "vector_clock_corrupt"
+            return False
         except Exception as e:
             print(f"[DEBUG] sync_with_peer crashed: {e}")
             return False
