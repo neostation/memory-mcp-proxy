@@ -316,7 +316,7 @@ class TestBug1112Adversarial(unittest.TestCase):
                 # 模擬使用者外部修改
                 dest.write_text("user_external_edit\n", encoding="utf-8")
 
-            with mock.patch.object(d, "_save_vector_clocks", side_effect=OSError("disk error")):
+            with mock.patch.object(d, "_save_vector_clocks", side_effect=[None, OSError("disk error")]):
                 with self.assertRaises(VectorClockConflictError):
                     d._apply_portable_with_clock(
                         "rules/u.md", b"incoming\n", {"B": 1}, None, dest, b"incoming\n", checked_apply
@@ -361,25 +361,28 @@ class TestBug1112Adversarial(unittest.TestCase):
             d._get_local_portable_manifest(include_skills=True)
 
             child_code = (
-                "import os, sys; from pathlib import Path; "
-                "sys.path.insert(0, sys.argv[1]); "
-                "from mesh.daemon import MeshDaemon; "
-                "root = Path(sys.argv[2]); "
+                "import os, sys\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "from mesh.daemon import MeshDaemon\n"
+                "root = Path(sys.argv[2])\n"
                 "d = MeshDaemon(cluster_token='test_bug1112_token', security_root=root/'security', "
-                "memory_root=root/'memory', skills_root=root/'skills', agents_root=root, local_fingerprint='LOCAL111'); "
-                "dest = root / 'rules' / 'c.md'; "
-                "old_rec = d._load_vector_clocks().get('rules/c.md'); "
-                "def crash_after_replace(replace_fn): replace_fn(); os._exit(1)\n"
-                "d._apply_portable_with_clock('rules/c.md', b'remote_v2\\n', {'PEER2222': 5}, old_rec, dest, b'remote_v2\\n', crash_after_replace)"
+                "memory_root=root/'memory', skills_root=root/'skills', agents_root=root, local_fingerprint='LOCAL111')\n"
+                "dest = root / 'rules' / 'c.md'\n"
+                "old_rec = d._load_vector_clocks().get('rules/c.md')\n"
+                "def crash_after_replace(replace_fn):\n"
+                "    replace_fn()\n"
+                "    os._exit(1)\n"
+                "d._apply_portable_with_clock('rules/c.md', b'remote_v2\\n', {'PEER2222': 5}, old_rec, dest, b'remote_v2\\n', crash_after_replace)\n"
             )
             proc = subprocess.Popen(
                 [sys.executable, "-c", child_code, str(REPO_ROOT), str(root)],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
-            proc.communicate(timeout=20)
+            out, err = proc.communicate(timeout=20)
             self.assertNotEqual(proc.returncode, 0)
-            self.assertEqual(dest.read_text(encoding="utf-8"), "remote_v2\n")
+            self.assertEqual(dest.read_text(encoding="utf-8"), "remote_v2\n", f"child stderr: {err!r}")
 
             mf = d._get_local_portable_manifest(include_skills=True)
             self.assertEqual(mf["rules/c.md"]["vc"], {"PEER2222": 5})
@@ -409,16 +412,19 @@ class TestBug1112Adversarial(unittest.TestCase):
             d._get_local_portable_manifest(include_skills=True)
 
             child_code = (
-                "import os, sys; from pathlib import Path; "
-                "sys.path.insert(0, sys.argv[1]); "
-                "from mesh.daemon import MeshDaemon; "
-                "root = Path(sys.argv[2]); "
+                "import os, sys\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "from mesh.daemon import MeshDaemon\n"
+                "root = Path(sys.argv[2])\n"
                 "d = MeshDaemon(cluster_token='test_bug1112_token', security_root=root/'security', "
-                "memory_root=root/'memory', skills_root=root/'skills', agents_root=root, local_fingerprint='LOCAL111'); "
-                "dest = root / 'rules' / 'del.md'; "
-                "old_rec = d._load_vector_clocks().get('rules/del.md'); "
-                "def crash_after_replace(replace_fn): replace_fn(); os._exit(1)\n"
-                "d._apply_portable_with_clock('rules/del.md', b'remote_v2\\n', {'PEER2222': 5}, old_rec, dest, b'remote_v2\\n', crash_after_replace)"
+                "memory_root=root/'memory', skills_root=root/'skills', agents_root=root, local_fingerprint='LOCAL111')\n"
+                "dest = root / 'rules' / 'del.md'\n"
+                "old_rec = d._load_vector_clocks().get('rules/del.md')\n"
+                "def crash_after_replace(replace_fn):\n"
+                "    replace_fn()\n"
+                "    os._exit(1)\n"
+                "d._apply_portable_with_clock('rules/del.md', b'remote_v2\\n', {'PEER2222': 5}, old_rec, dest, b'remote_v2\\n', crash_after_replace)\n"
             )
             proc = subprocess.Popen(
                 [sys.executable, "-c", child_code, str(REPO_ROOT), str(root)],
@@ -444,16 +450,19 @@ class TestBug1112Adversarial(unittest.TestCase):
             d._get_local_portable_manifest(include_skills=True)
 
             child_code = (
-                "import os, sys; from pathlib import Path; "
-                "sys.path.insert(0, sys.argv[1]); "
-                "from mesh.daemon import MeshDaemon; "
-                "root = Path(sys.argv[2]); "
+                "import os, sys\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "from mesh.daemon import MeshDaemon\n"
+                "root = Path(sys.argv[2])\n"
                 "d = MeshDaemon(cluster_token='test_bug1112_token', security_root=root/'security', "
-                "memory_root=root/'memory', skills_root=root/'skills', agents_root=root, local_fingerprint='LOCAL111'); "
-                "dest = root / 'rules' / 'ext.md'; "
-                "old_rec = d._load_vector_clocks().get('rules/ext.md'); "
-                "def crash_after_replace(replace_fn): replace_fn(); os._exit(1)\n"
-                "d._apply_portable_with_clock('rules/ext.md', b'remote_v2\\n', {'PEER2222': 5}, old_rec, dest, b'remote_v2\\n', crash_after_replace)"
+                "memory_root=root/'memory', skills_root=root/'skills', agents_root=root, local_fingerprint='LOCAL111')\n"
+                "dest = root / 'rules' / 'ext.md'\n"
+                "old_rec = d._load_vector_clocks().get('rules/ext.md')\n"
+                "def crash_after_replace(replace_fn):\n"
+                "    replace_fn()\n"
+                "    os._exit(1)\n"
+                "d._apply_portable_with_clock('rules/ext.md', b'remote_v2\\n', {'PEER2222': 5}, old_rec, dest, b'remote_v2\\n', crash_after_replace)\n"
             )
             proc = subprocess.Popen(
                 [sys.executable, "-c", child_code, str(REPO_ROOT), str(root)],
