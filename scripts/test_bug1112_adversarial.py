@@ -323,6 +323,150 @@ class TestBug1112Adversarial(unittest.TestCase):
                     )
             self.assertEqual(dest.read_text(encoding="utf-8"), "user_external_edit\n")
 
+    def test_manifest_unstable_never_silently_omits_file(self) -> None:
+        """失敗條件：若檔案持續變動導致重試用盡，_get_local_portable_manifest 不得靜默略過該檔並回傳成功，
+        必須拋出 manifest_unstable 錯誤。"""
+        import mesh.daemon as mesh_daemon
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            agents_md = root / "AGENTS.md"
+            agents_md.write_text("v0\n", encoding="utf-8")
+            d = self._make_daemon(root)
+
+            counter = [0]
+            orig_stat = Path.stat
+
+            def mutating_stat(path_self: Path, *args, **kwargs):
+                if path_self == agents_md:
+                    counter[0] += 1
+                    agents_md.write_bytes(f"v{counter[0]}_{'x' * (counter[0] % 5)}\n".encode("utf-8"))
+                    mesh_daemon.invalidate_manifest_cache(root)
+                return orig_stat(path_self, *args, **kwargs)
+
+            with mock.patch.object(Path, "stat", autospec=True, side_effect=mutating_stat):
+                with self.assertRaises(Exception) as ctx:
+                    d._get_local_portable_manifest(include_skills=False)
+            self.assertIn("manifest_unstable", str(ctx.exception))
+
+    def test_crash_between_portable_replace_and_vc_commit_recovers_via_pending(self) -> None:
+        """失敗條件：若檔案 replace 後、時鐘轉正前子行程 os._exit(1) 崩潰，
+        重掃不得把遠端內容當本機新變更而遞增本機 VC。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / "rules").mkdir(parents=True, exist_ok=True)
+            dest = root / "rules" / "c.md"
+            dest.write_text("old_local\n", encoding="utf-8")
+            d = self._make_daemon(root, fp="LOCAL111")
+            d._get_local_portable_manifest(include_skills=True)
+
+            child_code = (
+                "import os, sys; from pathlib import Path; "
+                "sys.path.insert(0, sys.argv[1]); "
+                "from mesh.daemon import MeshDaemon; "
+                "root = Path(sys.argv[2]); "
+                "d = MeshDaemon(cluster_token='test_bug1112_token', security_root=root/'security', "
+                "memory_root=root/'memory', skills_root=root/'skills', agents_root=root, local_fingerprint='LOCAL111'); "
+                "dest = root / 'rules' / 'c.md'; "
+                "old_rec = d._load_vector_clocks().get('rules/c.md'); "
+                "def crash_after_replace(replace_fn): replace_fn(); os._exit(1)\n"
+                "d._apply_portable_with_clock('rules/c.md', b'remote_v2\\n', {'PEER2222': 5}, old_rec, dest, b'remote_v2\\n', crash_after_replace)"
+            )
+            proc = subprocess.Popen(
+                [sys.executable, "-c", child_code, str(REPO_ROOT), str(root)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            proc.communicate(timeout=20)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(dest.read_text(encoding="utf-8"), "remote_v2\n")
+
+            mf = d._get_local_portable_manifest(include_skills=True)
+            self.assertEqual(mf["rules/c.md"]["vc"], {"PEER2222": 5})
+
+    def test_passive_compat_packet_without_updated_vcs_respects_cas(self) -> None:
+        """失敗條件：若對端相容封包缺少 updated_vcs 時繞過 CAS，
+        本地已更新的檔案會被舊遠端內容覆蓋。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / "rules").mkdir(parents=True, exist_ok=True)
+            dest = root / "rules" / "p.md"
+            dest.write_text("newer_local\n", encoding="utf-8")
+            d = self._make_daemon(root, fp="SRV11111")
+            d._get_local_portable_manifest(include_skills=True)
+
+            with self.assertRaises(Exception):
+                d._update_vector_clock_record("rules/p.md", b"stale_remote\n", {"CLI22222": 1})
+
+    def test_pending_recovery_when_file_deleted_does_not_crash(self) -> None:
+        """失敗條件：若崩潰留下 pending 後目標檔案被刪除，重掃不得崩潰且不應回傳已刪檔案。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / "rules").mkdir(parents=True, exist_ok=True)
+            dest = root / "rules" / "del.md"
+            dest.write_text("old_local\n", encoding="utf-8")
+            d = self._make_daemon(root, fp="LOCAL111")
+            d._get_local_portable_manifest(include_skills=True)
+
+            child_code = (
+                "import os, sys; from pathlib import Path; "
+                "sys.path.insert(0, sys.argv[1]); "
+                "from mesh.daemon import MeshDaemon; "
+                "root = Path(sys.argv[2]); "
+                "d = MeshDaemon(cluster_token='test_bug1112_token', security_root=root/'security', "
+                "memory_root=root/'memory', skills_root=root/'skills', agents_root=root, local_fingerprint='LOCAL111'); "
+                "dest = root / 'rules' / 'del.md'; "
+                "old_rec = d._load_vector_clocks().get('rules/del.md'); "
+                "def crash_after_replace(replace_fn): replace_fn(); os._exit(1)\n"
+                "d._apply_portable_with_clock('rules/del.md', b'remote_v2\\n', {'PEER2222': 5}, old_rec, dest, b'remote_v2\\n', crash_after_replace)"
+            )
+            proc = subprocess.Popen(
+                [sys.executable, "-c", child_code, str(REPO_ROOT), str(root)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            proc.communicate(timeout=20)
+            dest.unlink()
+
+            mf = d._get_local_portable_manifest(include_skills=True)
+            self.assertNotIn("rules/del.md", mf)
+
+    def test_pending_recovery_when_file_externally_edited_uses_external_content(self) -> None:
+        """失敗條件：若崩潰留下 pending 後使用者外部修改了檔案，重掃必須以外部內容為準並清除 pending。"""
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / "rules").mkdir(parents=True, exist_ok=True)
+            dest = root / "rules" / "ext.md"
+            dest.write_text("old_local\n", encoding="utf-8")
+            d = self._make_daemon(root, fp="LOCAL111")
+            d._get_local_portable_manifest(include_skills=True)
+
+            child_code = (
+                "import os, sys; from pathlib import Path; "
+                "sys.path.insert(0, sys.argv[1]); "
+                "from mesh.daemon import MeshDaemon; "
+                "root = Path(sys.argv[2]); "
+                "d = MeshDaemon(cluster_token='test_bug1112_token', security_root=root/'security', "
+                "memory_root=root/'memory', skills_root=root/'skills', agents_root=root, local_fingerprint='LOCAL111'); "
+                "dest = root / 'rules' / 'ext.md'; "
+                "old_rec = d._load_vector_clocks().get('rules/ext.md'); "
+                "def crash_after_replace(replace_fn): replace_fn(); os._exit(1)\n"
+                "d._apply_portable_with_clock('rules/ext.md', b'remote_v2\\n', {'PEER2222': 5}, old_rec, dest, b'remote_v2\\n', crash_after_replace)"
+            )
+            proc = subprocess.Popen(
+                [sys.executable, "-c", child_code, str(REPO_ROOT), str(root)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            proc.communicate(timeout=20)
+            dest.write_text("user_v3_external\n", encoding="utf-8")
+
+            mf = d._get_local_portable_manifest(include_skills=True)
+            self.assertEqual(mf["rules/ext.md"]["sha256"], hashlib.sha256(b"user_v3_external\n").hexdigest()[:16])
+            self.assertGreaterEqual(mf["rules/ext.md"]["vc"].get("LOCAL111", 0), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
