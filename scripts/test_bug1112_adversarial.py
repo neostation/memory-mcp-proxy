@@ -247,6 +247,84 @@ class TestBug1112Adversarial(unittest.TestCase):
             saved = json.loads(d.vector_clock_file.read_text(encoding="utf-8"))
             self.assertEqual(saved["rules/a.md"]["vc"], {"B": 1})
 
+    def test_manifest_unstable_never_silently_omits_file(self) -> None:
+        """失敗條件：若檔案持續變動導致重試用盡，_get_local_portable_manifest 不得靜默略過該檔並回傳成功，
+        必須拋出錯誤（在 c0675de 上失敗）。"""
+        import mesh.daemon as mesh_daemon
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            agents_md = root / "AGENTS.md"
+            agents_md.write_text("v0\n", encoding="utf-8")
+            d = self._make_daemon(root)
+
+            counter = [0]
+            orig_stat = Path.stat
+
+            def mutating_stat(path_self: Path, *args, **kwargs):
+                if path_self == agents_md:
+                    counter[0] += 1
+                    # 每次檢查都讓內容/大小變動，模擬持續競爭
+                    agents_md.write_bytes(f"v{counter[0]}_{'x' * (counter[0] % 5)}\n".encode("utf-8"))
+                    mesh_daemon.invalidate_manifest_cache(root)
+                return orig_stat(path_self, *args, **kwargs)
+
+            with mock.patch.object(Path, "stat", autospec=True, side_effect=mutating_stat):
+                with self.assertRaises(Exception):
+                    d._get_local_portable_manifest(include_skills=False)
+
+    def test_crash_between_portable_replace_and_vc_commit_recovers_via_pending(self) -> None:
+        """失敗條件：若檔案 replace 後、時鐘轉正前子行程 os._exit(1) 崩潰，
+        重掃不得把遠端內容當本機新變更而遞增本機 VC（在 c0675de 上失敗）。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / "rules").mkdir(parents=True, exist_ok=True)
+            dest = root / "rules" / "c.md"
+            dest.write_text("old_local\n", encoding="utf-8")
+            d = self._make_daemon(root, fp="LOCAL111")
+            d._get_local_portable_manifest(include_skills=True)
+
+            # 子行程在替換檔案後、時鐘寫入前以 os._exit(1) 強制終止
+            child_code = (
+                "import os, sys; from pathlib import Path; from unittest import mock; "
+                "sys.path.insert(0, sys.argv[1]); "
+                "from mesh.daemon import MeshDaemon; "
+                "root = Path(sys.argv[2]); "
+                "d = MeshDaemon(cluster_token='test_bug1112_token', security_root=root/'security', "
+                "memory_root=root/'memory', skills_root=root/'skills', agents_root=root, local_fingerprint='LOCAL111'); "
+                "dest = root / 'rules' / 'c.md'; "
+                "old_rec = d._load_vector_clocks().get('rules/c.md'); "
+                "def crash_after_replace(replace_fn): replace_fn(); os._exit(1)\n"
+                "d._apply_portable_with_clock('rules/c.md', b'remote_v2\\n', {'PEER2222': 5}, old_rec, dest, b'remote_v2\\n', crash_after_replace)"
+            )
+            proc = subprocess.Popen(
+                [sys.executable, "-c", child_code, str(REPO_ROOT), str(root)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            proc.communicate(timeout=20)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(dest.read_text(encoding="utf-8"), "remote_v2\n")
+
+            # 父行程重掃後，rules/c.md 的 vc 應收斂為 {'PEER2222': 5}，不應多出 LOCAL111 遞增
+            mf = d._get_local_portable_manifest(include_skills=True)
+            self.assertEqual(mf["rules/c.md"]["vc"], {"PEER2222": 5})
+
+    def test_passive_compat_packet_without_updated_vcs_respects_cas(self) -> None:
+        """失敗條件：若對端相容封包缺少 updated_vcs 時繞過 CAS，
+        本地已更新的檔案會被舊遠端內容覆蓋（在 c0675de 上失敗）。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / "rules").mkdir(parents=True, exist_ok=True)
+            dest = root / "rules" / "p.md"
+            dest.write_text("newer_local\n", encoding="utf-8")
+            d = self._make_daemon(root, fp="SRV11111")
+            d._get_local_portable_manifest(include_skills=True)
+
+            # 模擬缺少 updated_vcs 時，不得以 _CLOCK_EXPECTED_UNSET 繞過 CAS 直接覆蓋
+            with self.assertRaises(Exception):
+                d._update_vector_clock_record("rules/p.md", b"stale_remote\n", {"CLI22222": 1})
+
 
 if __name__ == "__main__":
     unittest.main()
