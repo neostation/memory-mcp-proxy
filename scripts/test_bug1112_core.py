@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -95,7 +96,7 @@ class TestBug1112(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             d=new_daemon(Path(td).resolve());p=d.vector_clock_file
             d._update_vector_clock_record('rules/a.md',b'a',{'A':9,'B':2})
-            d._update_vector_clock_record('rules/a.md',b'b',{'A':1,'C':3})
+            d._update_vector_clock_record('rules/a.md',b'a',{'A':1,'C':3})
             self.assertEqual(d._load_vector_clocks()['rules/a.md']['vc'],{'A':9,'B':2,'C':3})
             p.write_text('{"rules/a.md":{"sha256":"x","vc":null}}')
             with self.assertRaises(ValueError): d._update_vector_clock_record('rules/b.md',b'b',{'A':1})
@@ -224,5 +225,170 @@ class TestBug1112(unittest.TestCase):
             self.assertEqual({x.read_bytes() for x in backups},{b'{one',b'{two'})
             if os.name != 'nt':
                 for x in backups:self.assertEqual(x.stat().st_mode & 0o077,0)
+
+    def test_duplicate_keys_are_corrupt_at_every_level(self):
+        cases = [b'{"x":{"sha256":"a","vc":{"A":9}},"x":{"sha256":"b","vc":{"A":1}}}',
+                 b'{"x":{"sha256":"a","vc":{"A":9,"A":1}}}']
+        for raw in cases:
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as td:
+                d=new_daemon(Path(td).resolve());d.vector_clock_file.write_bytes(raw)
+                with self.assertRaises(VectorClockCorruptError):d._update_vector_clock_record('rules/a',b'a',{'A':1})
+                self.assertEqual(d.vector_clock_file.read_bytes(),raw)
+
+    def test_older_scanner_cannot_commit_after_newer_scan(self):
+        from contextlib import contextmanager
+        import hashlib
+        import mesh.daemon as mesh
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();p=root/'AGENTS.md';p.write_text('old-content');a,b=new_daemon(root),new_daemon(root)
+            ready=threading.Event();release=threading.Event();original=mesh.journal_append_lock;seen=[]
+            lock_calls=[0]
+            @contextmanager
+            def block(path):
+                if threading.current_thread().name=='oldscan' and path==a.vector_clock_file:
+                    lock_calls[0]+=1
+                    if lock_calls[0]==2:
+                        ready.set();self.assertTrue(release.wait(10))
+                with original(path):yield
+            def worker():seen.append(a._get_local_portable_manifest())
+            with mock.patch.object(mesh,'journal_append_lock',block):
+                t=threading.Thread(target=worker,name='oldscan');t.start()
+                try:
+                    self.assertTrue(ready.wait(10));p.write_text('new-content-and-size');b._get_local_portable_manifest()
+                finally: release.set();t.join(10)
+            self.assertFalse(t.is_alive())
+            actual=hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+            self.assertEqual(b._load_vector_clocks()['AGENTS.md']['sha256'],actual)
+
+    def test_different_content_must_not_invent_causality(self):
+        with tempfile.TemporaryDirectory() as td:
+            d=new_daemon(Path(td).resolve());d._update_vector_clock_record('rules/a.md',b'local',{'A':5})
+            with self.assertRaises(Exception):d._update_vector_clock_record('rules/a.md',b'remote',{'B':1})
+            self.assertEqual(d._load_vector_clocks()['rules/a.md']['vc'],{'A':5})
+
+    def test_invalid_device_clock_values_fail_closed(self):
+        bad_vcs = ['{"":1}', '{"A":-1}', '{"A":1.5}', '{"A":true}']
+        for vc in bad_vcs:
+            with self.subTest(vc=vc), tempfile.TemporaryDirectory() as td:
+                d=new_daemon(Path(td).resolve());raw='{"rules/a":{"sha256":"abc","vc":'+vc+'}}';d.vector_clock_file.write_text(raw)
+                with self.assertRaises(VectorClockCorruptError):d._update_vector_clock_record('rules/b',b'x',{'B':1})
+                self.assertEqual(d.vector_clock_file.read_text(),raw)
+
+    def test_older_process_scan_cannot_overwrite_newer_clock(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();target=root/'AGENTS.md';target.write_text('old-content'); d=new_daemon(root)
+            code = """import sys,time
+from pathlib import Path
+from contextlib import contextmanager
+import mesh.daemon as m
+r=Path(sys.argv[1]); ready=r/'ready'; go=r/'go';orig=m.journal_append_lock;calls=[0]
+@contextmanager
+def hold(path):
+ calls[0]+=1
+ if calls[0]==2:
+  ready.touch(); deadline=time.monotonic()+15
+  while not go.exists() and time.monotonic()<deadline:time.sleep(.01)
+  if not go.exists():raise TimeoutError('parent')
+ with orig(path):yield
+m.journal_append_lock=hold
+d=m.MeshDaemon(cluster_token='test',security_root=r/'security',memory_root=r/'memory',skills_root=r/'skills',agents_root=r,local_fingerprint='TEST0001',key_id='test');d._get_local_portable_manifest()
+"""
+            child=subprocess.Popen([sys.executable,'-c',code,str(root)],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+            try:
+                deadline=time.monotonic()+15
+                while not (root/'ready').exists() and time.monotonic()<deadline:time.sleep(.01)
+                self.assertTrue((root/'ready').exists());target.write_text('new-content-and-size');d._get_local_portable_manifest();(root/'go').touch()
+                out,err=child.communicate(timeout=20);self.assertEqual(child.returncode,0,(out,err))
+                self.assertEqual(d._load_vector_clocks()['AGENTS.md']['sha256'],hashlib.sha256(target.read_bytes()).hexdigest()[:16])
+            finally:
+                if child.poll() is None:child.kill();child.communicate()
+
+    def test_two_daemons_interleaved_remote_apply_cas(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();target=root/'AGENTS.md';target.write_bytes(b'base')
+            a,b=new_daemon(root),new_daemon(root);base=a._get_local_portable_manifest()['AGENTS.md']
+            expected={'sha256':base['sha256'],'vc':dict(base['vc'])};barrier=threading.Barrier(2);out=[]
+            def run(d,data):
+                try:
+                    barrier.wait();d._apply_portable_with_clock('AGENTS.md',data,{'REMOTE':1},expected,target,data,lambda commit:commit());out.append('ok')
+                except Exception as exc:out.append(type(exc).__name__)
+            ts=[threading.Thread(target=run,args=(a,b'from-a')),threading.Thread(target=run,args=(b,b'from-b'))]
+            for t in ts:t.start()
+            for t in ts:t.join(15)
+            self.assertTrue(all(not t.is_alive() for t in ts));self.assertEqual(sorted(out),['VectorClockConflictError','ok'])
+            clock=a._load_vector_clocks()['AGENTS.md'];self.assertEqual(clock['sha256'],hashlib.sha256(target.read_bytes()).hexdigest()[:16])
+
+    def test_input_vector_rejects_invalid_devices_and_values(self):
+        with tempfile.TemporaryDirectory() as td:
+            d=new_daemon(Path(td).resolve())
+            for vc in ({'':1},{'A':-1},{'A':True},{'A':1.5}):
+                with self.subTest(vc=vc), self.assertRaises(ValueError):d._update_vector_clock_record('rules/a',b'a',vc)
+            self.assertFalse(d.vector_clock_file.exists())
+
+    def test_stale_expected_rejected_before_apply(self):
+        with tempfile.TemporaryDirectory() as td:
+            d=new_daemon(Path(td).resolve());rel='rules/a';d._update_vector_clock_record(rel,b'old',{'A':1})
+            expected=d._load_vector_clocks()[rel];d._update_vector_clock_record(rel,b'new',{'A':2},expected_record=expected)
+            touched=[]
+            with self.assertRaises(Exception):d._update_vector_clock_record(rel,b'third',{'A':3},expected_record=expected,apply=lambda:touched.append(1))
+            self.assertEqual(touched,[])
+
+    def test_two_processes_cas_only_one_wins(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();d=new_daemon(root);rel='rules/a';d._update_vector_clock_record(rel,b'base',{'A':1});expected=json.dumps(d._load_vector_clocks()[rel])
+            code="""import json,sys,time
+from pathlib import Path
+from mesh.daemon import MeshDaemon,VectorClockConflictError
+r=Path(sys.argv[1]);n=sys.argv[2];d=MeshDaemon(cluster_token='test',security_root=r/'security',memory_root=r/'memory',skills_root=r/'skills',agents_root=r,local_fingerprint='TEST0001',key_id='test');(r/('ready'+n)).touch();deadline=time.monotonic()+15
+while not (r/'go').exists() and time.monotonic()<deadline:time.sleep(.01)
+try:d._update_vector_clock_record('rules/a',n.encode(),{'R':1},expected_record=json.loads(sys.argv[3]));sys.exit(0)
+except VectorClockConflictError:sys.exit(7)
+"""
+            children=[subprocess.Popen([sys.executable,'-c',code,str(root),str(i),expected],stdout=subprocess.PIPE,stderr=subprocess.PIPE) for i in range(2)]
+            try:
+                deadline=time.monotonic()+15
+                while not all((root/('ready'+str(i))).exists() for i in range(2)) and time.monotonic()<deadline:time.sleep(.01)
+                self.assertTrue(all((root/('ready'+str(i))).exists() for i in range(2)));(root/'go').touch()
+                codes=[]
+                for child in children:child.communicate(timeout=20);codes.append(child.returncode)
+                self.assertEqual(sorted(codes),[0,7])
+            finally:
+                for child in children:
+                    if child.poll() is None:child.kill();child.communicate()
+
+    def test_remote_apply_rejects_local_change_after_manifest(self):
+        import base64,hashlib,io,zipfile
+        from contextlib import contextmanager
+        import mesh.daemon as mesh
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();target=root/'AGENTS.md';target.write_bytes(b'local-old')
+            a,b=new_daemon(root),new_daemon(root);manifest=a._get_local_portable_manifest()
+            peer={'AGENTS.md':{'sha256':hashlib.sha256(b'remote').hexdigest()[:16], 'vc':{**manifest['AGENTS.md']['vc'],'REMOTE':1}}}
+            buf=io.BytesIO()
+            with zipfile.ZipFile(buf,'w') as z:z.writestr('AGENTS.md',b'remote')
+            package=base64.b64encode(buf.getvalue()).decode();ready=threading.Event();release=threading.Event();orig=mesh._staged_portable_write;results=[]
+            @contextmanager
+            def delayed(dest,data):
+                with orig(dest,data) as commit:
+                    ready.set();self.assertTrue(release.wait(10));yield commit
+            def receive():results.append(a._reconcile_client_portable(package,manifest,peer,'REMOTE'))
+            with mock.patch.object(mesh,'_staged_portable_write',delayed):
+                t=threading.Thread(target=receive);t.start()
+                try:
+                    self.assertTrue(ready.wait(10));target.write_bytes(b'local-newer');b._get_local_portable_manifest()
+                finally:release.set();t.join(10)
+            self.assertFalse(t.is_alive());self.assertEqual(target.read_bytes(),b'local-newer')
+            self.assertEqual(a._load_vector_clocks()['AGENTS.md']['sha256'],hashlib.sha256(b'local-newer').hexdigest()[:16])
+            self.assertEqual(results[0][-1][0]['error_type'],'VectorClockConflictError')
+
+    def test_same_sha_merges_but_different_sha_uses_decided_clock(self):
+        with tempfile.TemporaryDirectory() as td:
+            d=new_daemon(Path(td).resolve());rel='rules/a';d._update_vector_clock_record(rel,b'one',{'A':5})
+            d._update_vector_clock_record(rel,b'one',{'B':1})
+            before=d._load_vector_clocks()[rel];self.assertEqual(before['vc'],{'A':5,'B':1})
+            d._update_vector_clock_record(rel,b'two',{'C':3},expected_record=before)
+            self.assertEqual(d._load_vector_clocks()[rel]['vc'],{'C':3})
 
 if __name__ == '__main__': unittest.main()
