@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import base64
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import datetime as dt
 import errno
 import hashlib
@@ -861,7 +861,7 @@ class MeshDaemon:
                 _process_portable_file(rel, fp, force=True)
         return manifest
 
-    def _update_vector_clock_record(self, rel_posix: str, data: bytes, vc: Mapping[str, int], *, expected_record=_CLOCK_EXPECTED_UNSET, apply=None) -> None:
+    def _update_vector_clock_record(self, rel_posix: str, data: bytes, vc: Mapping[str, int], *, expected_record=_CLOCK_EXPECTED_UNSET, apply=None, rollback=None) -> None:
         if any(not isinstance(k, str) or not k or type(v) is not int or v < 0 for k, v in vc.items()):
             raise ValueError("invalid vector clock")
         new_sha = hashlib.sha256(data).hexdigest()[:16]
@@ -879,15 +879,42 @@ class MeshDaemon:
                     next_vc[device] = max(next_vc.get(device, 0), value)
             else:
                 next_vc = dict(vc)
-            if apply is not None:
-                apply()
-            clocks[rel_posix] = {"sha256": new_sha, "vc": next_vc}
-            self._save_vector_clocks(clocks, must_exist=must_exist)
+            try:
+                if apply is not None:
+                    apply()
+                clocks[rel_posix] = {"sha256": new_sha, "vc": next_vc}
+                self._save_vector_clocks(clocks, must_exist=must_exist)
+            except BaseException:
+                if rollback is not None:
+                    rollback()
+                raise
 
     def _apply_portable_with_clock(self, rel, normalized, vc, expected_record, dest_file, final_bytes, checked_apply):
-        with _staged_portable_write(dest_file, final_bytes) as commit:
+        try:
+            previous_bytes = dest_file.read_bytes()
+        except FileNotFoundError:
+            previous_bytes = None
+        with ExitStack() as stack:
+            commit = stack.enter_context(_staged_portable_write(dest_file, final_bytes))
+            restore = (stack.enter_context(_staged_portable_write(dest_file, previous_bytes))
+                       if previous_bytes is not None else None)
+            installed = [None]
+            def apply():
+                def replace():
+                    commit()
+                    installed[0] = _cache_file_signature(dest_file.stat())
+                checked_apply(replace)
+            def rollback():
+                if installed[0] is None:
+                    return
+                if dest_file.is_symlink() or _cache_file_signature(dest_file.stat()) != installed[0]:
+                    raise VectorClockConflictError("portable_rollback_changed")
+                if restore is None:
+                    dest_file.unlink()
+                else:
+                    restore()
             self._update_vector_clock_record(rel, normalized, vc, expected_record=expected_record,
-                                             apply=lambda: checked_apply(commit))
+                                             apply=apply, rollback=rollback)
 
     def _resolve_local_portable_path(self, rel_posix: str) -> Path:
         if rel_posix.startswith("skills/"):

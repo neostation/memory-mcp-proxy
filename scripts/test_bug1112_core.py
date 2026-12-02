@@ -391,4 +391,28 @@ except VectorClockConflictError:sys.exit(7)
             d._update_vector_clock_record(rel,b'two',{'C':3},expected_record=before)
             self.assertEqual(d._load_vector_clocks()[rel]['vc'],{'C':3})
 
+    def test_clock_write_failure_restores_portable_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();target=root/'AGENTS.md';target.write_bytes(b'old');d=new_daemon(root)
+            meta=d._get_local_portable_manifest()['AGENTS.md'];expected={'sha256':meta['sha256'],'vc':dict(meta['vc'])}
+            with mock.patch.object(d,'_save_vector_clocks',side_effect=OSError('disk full')):
+                with self.assertRaises(OSError):d._apply_portable_with_clock('AGENTS.md',b'new',{'R':1},expected,target,b'new',lambda commit:commit())
+            self.assertEqual(target.read_bytes(),b'old');self.assertEqual(d._load_vector_clocks()['AGENTS.md'],expected)
+
+    def test_failed_clock_write_does_not_overwrite_intervening_user_edit(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();target=root/'AGENTS.md';target.write_bytes(b'old');d=new_daemon(root)
+            meta=d._get_local_portable_manifest()['AGENTS.md'];expected={'sha256':meta['sha256'],'vc':dict(meta['vc'])}
+            def fail(*a,**kw):target.write_bytes(b'user-newer-longer');raise OSError('disk full')
+            with mock.patch.object(d,'_save_vector_clocks',side_effect=fail):
+                with self.assertRaises(Exception):d._apply_portable_with_clock('AGENTS.md',b'new',{'R':1},expected,target,b'new',lambda commit:commit())
+            self.assertEqual(target.read_bytes(),b'user-newer-longer')
+
+    def test_failed_clock_write_removes_newly_created_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td).resolve();target=root/'AGENTS.md';d=new_daemon(root)
+            with mock.patch.object(d,'_save_vector_clocks',side_effect=OSError('disk full')):
+                with self.assertRaises(OSError):d._apply_portable_with_clock('AGENTS.md',b'new',{'R':1},None,target,b'new',lambda commit:commit())
+            self.assertFalse(target.exists())
+
 if __name__ == '__main__': unittest.main()
