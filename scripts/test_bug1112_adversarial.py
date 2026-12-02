@@ -202,6 +202,127 @@ class TestBug1112Adversarial(unittest.TestCase):
             self.assertIn("vector_clock_corrupt", msg)
             self.assertNotIn("corrupt_secret_marker", msg)
 
+    def test_stale_manifest_snapshot_does_not_overwrite_newer_disk_and_vc(self) -> None:
+        """失敗條件：若過期掃描快照在取得向量時鐘鎖後仍被當成最新狀態寫入，
+        會把舊 sha 覆蓋到磁碟已更新為 v3 的向量時鐘上。"""
+        import hashlib
+        import mesh.daemon as mesh_daemon
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            agents_md = root / "AGENTS.md"
+            agents_md.write_text("v1\n", encoding="utf-8")
+            d1 = self._make_daemon(root, fp="D1111111")
+            d2 = self._make_daemon(root, fp="D2222222")
+            d1._get_local_portable_manifest(include_skills=False)
+
+            agents_md.write_text("v2\n", encoding="utf-8")
+            entered_prelock = threading.Event()
+            release_prelock = threading.Event()
+            orig_lock = mesh_daemon.journal_append_lock
+            first_lock_for_d1 = [True]
+
+            def gated_lock(path, *args, **kwargs):
+                # 僅在 d1 掃描完 v2、準備第二次取鎖寫入前暫停，不持鎖等待
+                if threading.current_thread().name == "stale_d1" and first_lock_for_d1[0]:
+                    first_lock_for_d1[0] = False
+                elif threading.current_thread().name == "stale_d1":
+                    entered_prelock.set()
+                    release_prelock.wait(timeout=10)
+                return orig_lock(path, *args, **kwargs)
+
+            err: list[Exception] = []
+
+            def run_stale() -> None:
+                try:
+                    d1._get_local_portable_manifest(include_skills=False)
+                except Exception as exc:
+                    err.append(exc)
+
+            with mock.patch.object(mesh_daemon, "journal_append_lock", side_effect=gated_lock):
+                t = threading.Thread(target=run_stale, name="stale_d1")
+                t.start()
+                self.assertTrue(entered_prelock.wait(timeout=5))
+
+                agents_md.write_text("v3\n", encoding="utf-8")
+                mesh_daemon.invalidate_manifest_cache(root)
+                d2._get_local_portable_manifest(include_skills=False)
+                release_prelock.set()
+                t.join(timeout=10)
+
+            self.assertEqual(err, [])
+            expected_sha = hashlib.sha256(b"v3\n").hexdigest()[:16]
+            saved = json.loads(d1.vector_clock_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved["AGENTS.md"]["sha256"], expected_sha)
+
+    def test_duplicate_json_keys_in_vector_clock_triggers_corrupt(self) -> None:
+        """失敗條件：若解析向量時鐘 JSON 未拒絕重複鍵，json.loads 會靜默取後者
+        導致 vc 倒退且未報 vector_clock_corrupt。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / "AGENTS.md").write_text("# dup\n", encoding="utf-8")
+            d = self._make_daemon(root)
+            d.vector_clock_file.write_text(
+                '{"AGENTS.md": {"sha256": "1111", "vc": {"A": 9, "A": 1}}}',
+                encoding="utf-8",
+            )
+            with self.assertRaises(Exception) as ctx:
+                d._get_local_portable_manifest(include_skills=False)
+            self.assertIn("vector_clock_corrupt", str(ctx.exception))
+
+    def test_different_sha_vector_clocks_never_false_join(self) -> None:
+        """失敗條件：異 sha 更新若無 expected_record 必須拒絕；有 expected_record 則採呼叫端 vc，絕不做 max 偽因果合併。"""
+        from mesh.daemon import VectorClockConflictError
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            d = self._make_daemon(root)
+            old_rec = {"sha256": "aaaa1111bbbb2222", "vc": {"A": 5}}
+            d._save_vector_clocks({"rules/a.md": old_rec})
+
+            # 無 expected_record 時必須拒絕
+            with self.assertRaises(VectorClockConflictError):
+                d._update_vector_clock_record("rules/a.md", b"remote_different_content", {"B": 1})
+
+            # 傳入 expected_record 時應更新為 {"B": 1}，不得合併為 {"A": 5, "B": 1}
+            d._update_vector_clock_record(
+                "rules/a.md", b"remote_different_content", {"B": 1}, expected_record=old_rec
+            )
+            saved = json.loads(d.vector_clock_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved["rules/a.md"]["vc"], {"B": 1})
+
+    def test_negative_or_empty_key_in_vector_clock_rejected(self) -> None:
+        """失敗條件：若向量時鐘含負數、非整數或空裝置鍵未拒絕，會污染同步狀態。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            d = self._make_daemon(root)
+            for bad_vc in ({"A": -1}, {"A": "1"}, {"": 1}):
+                with self.assertRaises(ValueError):
+                    d._update_vector_clock_record("rules/a.md", b"x", bad_vc)  # type: ignore[arg-type]
+
+    def test_rollback_refuses_to_overwrite_external_user_edit(self) -> None:
+        """失敗條件：若 _apply_portable_with_clock 寫入後、存檔前被外部修改，回滾不得覆蓋使用者外部修改。"""
+        from mesh.daemon import VectorClockConflictError
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            dest = root / "rules" / "u.md"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text("original\n", encoding="utf-8")
+            d = self._make_daemon(root)
+
+            def checked_apply(replace_fn):
+                replace_fn()
+                # 模擬使用者外部修改
+                dest.write_text("user_external_edit\n", encoding="utf-8")
+
+            with mock.patch.object(d, "_save_vector_clocks", side_effect=OSError("disk error")):
+                with self.assertRaises(VectorClockConflictError):
+                    d._apply_portable_with_clock(
+                        "rules/u.md", b"incoming\n", {"B": 1}, None, dest, b"incoming\n", checked_apply
+                    )
+            self.assertEqual(dest.read_text(encoding="utf-8"), "user_external_edit\n")
+
 
 if __name__ == "__main__":
     unittest.main()
