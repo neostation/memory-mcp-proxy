@@ -172,6 +172,81 @@ class TestBug1112Adversarial(unittest.TestCase):
             e2 = ReplayEngine(memory_root=mem_dir)
             self.assertEqual(e1.db_path, e2.db_path)
 
+    def test_stale_manifest_snapshot_does_not_overwrite_newer_disk_and_vc(self) -> None:
+        """失敗條件：若過期掃描快照在取得向量時鐘鎖後仍被當成最新狀態寫入，
+        會把舊 sha 覆蓋到磁碟已更新為 v3 的向量時鐘上（在 d70ba34 上失敗）。"""
+        import hashlib
+        import mesh.daemon as mesh_daemon
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            agents_md = root / "AGENTS.md"
+            agents_md.write_text("v1\n", encoding="utf-8")
+            d1 = self._make_daemon(root, fp="D1111111")
+            d2 = self._make_daemon(root, fp="D2222222")
+            d1._get_local_portable_manifest(include_skills=False)
+
+            agents_md.write_text("v2\n", encoding="utf-8")
+            entered_load = threading.Event()
+            release_load = threading.Event()
+            orig_load = d1._load_vector_clocks
+
+            def paused_load():
+                entered_load.set()
+                release_load.wait(timeout=10)
+                return orig_load()
+
+            err: list[Exception] = []
+
+            def run_stale() -> None:
+                try:
+                    with mock.patch.object(d1, "_load_vector_clocks", side_effect=paused_load):
+                        d1._get_local_portable_manifest(include_skills=False)
+                except Exception as exc:
+                    err.append(exc)
+
+            t = threading.Thread(target=run_stale)
+            t.start()
+            self.assertTrue(entered_load.wait(timeout=5))
+
+            agents_md.write_text("v3\n", encoding="utf-8")
+            mesh_daemon.invalidate_manifest_cache(root)
+            d2._get_local_portable_manifest(include_skills=False)
+            release_load.set()
+            t.join(timeout=10)
+            self.assertEqual(err, [])
+
+            expected_sha = hashlib.sha256(b"v3\n").hexdigest()[:16]
+            saved = json.loads(d1.vector_clock_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved["AGENTS.md"]["sha256"], expected_sha)
+
+    def test_duplicate_json_keys_in_vector_clock_triggers_corrupt(self) -> None:
+        """失敗條件：若解析向量時鐘 JSON 未拒絕重複鍵，json.loads 會靜默取後者
+        導致 vc 倒退且未報 vector_clock_corrupt（在 d70ba34 上失敗）。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / "AGENTS.md").write_text("# dup\n", encoding="utf-8")
+            d = self._make_daemon(root)
+            d.vector_clock_file.write_text(
+                '{"AGENTS.md": {"sha256": "1111", "vc": {"A": 9, "A": 1}}}',
+                encoding="utf-8",
+            )
+            with self.assertRaises(Exception) as ctx:
+                d._get_local_portable_manifest(include_skills=False)
+            self.assertIn("vector_clock_corrupt", str(ctx.exception))
+
+    def test_different_sha_vector_clocks_never_false_join(self) -> None:
+        """失敗條件：若不同內容 sha 的向量時鐘仍做 max 合併，會產生偽因果
+        {A:5, B:1}（在 d70ba34 上失敗）。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            d = self._make_daemon(root)
+            d._save_vector_clocks({"rules/a.md": {"sha256": "aaaa1111bbbb2222", "vc": {"A": 5}}})
+
+            d._update_vector_clock_record("rules/a.md", b"remote_different_content", {"B": 1})
+            saved = json.loads(d.vector_clock_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved["rules/a.md"]["vc"], {"B": 1})
+
 
 if __name__ == "__main__":
     unittest.main()
