@@ -172,6 +172,36 @@ class TestBug1112Adversarial(unittest.TestCase):
             e2 = ReplayEngine(memory_root=mem_dir)
             self.assertEqual(e1.db_path, e2.db_path)
 
+    def test_corrupt_backup_excluded_from_portable_manifest(self) -> None:
+        """失敗條件：若 .corrupt 備份檔未被排除在可攜清單之外，損毀備份會被同步到對端。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / "rules").mkdir(parents=True, exist_ok=True)
+            (root / "rules" / "ok.md").write_text("ok\n", encoding="utf-8")
+            (root / "memory").mkdir(parents=True, exist_ok=True)
+            (root / "memory" / "sync_vectors_default.json.corrupt").write_bytes(b"{bad")
+            (root / "rules" / ".hidden.corrupt").write_bytes(b"{bad")
+
+            d = self._make_daemon(root)
+            mf = d._get_local_portable_manifest(include_skills=True)
+            self.assertIn("rules/ok.md", mf)
+            self.assertFalse(any("corrupt" in k for k in mf), f"corrupt 備份不應出現在同步清單: {list(mf)}")
+
+    def test_vector_clock_corrupt_surfaces_safe_error_code(self) -> None:
+        """失敗條件：若向量時鐘損毀時未回報固定錯誤碼 vector_clock_corrupt，
+        或洩漏本機路徑/內容，則不符合安全失敗規格。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / "AGENTS.md").write_text("# test\n", encoding="utf-8")
+            d = self._make_daemon(root)
+            d.vector_clock_file.write_bytes(b"{corrupt_secret_marker")
+
+            with self.assertRaises(Exception) as ctx:
+                d._get_local_portable_manifest(include_skills=False)
+            msg = str(ctx.exception)
+            self.assertIn("vector_clock_corrupt", msg)
+            self.assertNotIn("corrupt_secret_marker", msg)
+
 
 if __name__ == "__main__":
     unittest.main()
