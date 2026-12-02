@@ -106,20 +106,25 @@ class TestBug1112Adversarial(unittest.TestCase):
             self.assertIn("rules/keep.md", after, "暫時性讀取失敗不得清空既有向量時鐘")
 
     def test_corrupt_json_empty_and_non_utf8_vector_clocks(self) -> None:
-        """失敗條件：若向量時鐘檔案為損毀 JSON、空檔或非 UTF-8 位元組，
-        讀取或重建應安全處理而不得未預期崩潰。"""
+        """失敗條件（安全失敗規格）：若向量時鐘檔案為損毀 JSON、空檔、非 UTF-8 或型別錯誤，
+        寫入端不得以空字典覆蓋重建，必須保留原檔或 .corrupt 備份並報錯。"""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
             d = self._make_daemon(root)
             vc_file = d.vector_clock_file
 
-            for bad_bytes in (b"{not valid json", b"", b"\xff\xfe\x00\x81"):
+            for bad_bytes in (b"{not valid json", b"", b"\xff\xfe\x00\x81", b'["not_a_dict"]'):
                 vc_file.write_bytes(bad_bytes)
-                loaded = d._load_vector_clocks()
-                self.assertIsInstance(loaded, dict)
-                d._update_vector_clock_record("rules/ok.md", b"ok", {"OK": 1})
-                reloaded = json.loads(vc_file.read_text(encoding="utf-8"))
-                self.assertIn("rules/ok.md", reloaded)
+                with self.assertRaises(Exception):
+                    d._update_vector_clock_record("rules/ok.md", b"ok", {"OK": 1})
+                corrupt_backups = list(vc_file.parent.glob(f"{vc_file.name}*.corrupt*"))
+                preserved = (
+                    (vc_file.exists() and vc_file.read_bytes() == bad_bytes)
+                    or any(p.read_bytes() == bad_bytes for p in corrupt_backups)
+                )
+                self.assertTrue(preserved, f"損毀檔未保留原檔或 .corrupt 備份: {bad_bytes!r}")
+                for p in corrupt_backups:
+                    p.unlink()
 
     def test_interrupted_atomic_write_preserves_old_file(self) -> None:
         """失敗條件：若 _save_vector_clocks 未使用暫存檔原子替換，寫入中途失敗會毀損舊檔。"""
