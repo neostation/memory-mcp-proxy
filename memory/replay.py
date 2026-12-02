@@ -16,6 +16,7 @@ import sys
 import json
 import sqlite3
 import time
+import threading
 import uuid
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -31,9 +32,11 @@ except ImportError:  # pragma: no cover - Windows 專用
     except ImportError:
         msvcrt = None
 
-from memory.journal import JournalManager
+from memory.journal import JournalManager, journal_append_lock
 
 # SQLite 鎖等待秒數（busy_timeout），沿用 sqlite3.connect 的既有預設值
+_schema_lock = threading.Lock()
+_schema_ready: dict[tuple[str, int, int], int] = {}
 SQLITE_TIMEOUT_S = 5.0
 
 # Windows 上檔案正被開啟時，取代或讀取會暫時拋出 PermissionError；退避重試的次數與起始間隔（BUG-06）
@@ -98,6 +101,36 @@ class ReplayEngine:
         return conn
 
     def _init_db_schema(self):
+        """序列化冷啟動；同一實體資料庫已初始化則跳過重複 DDL。"""
+        with _schema_lock, journal_append_lock(self.db_path):
+            for attempt in range(5):
+                try:
+                    try:
+                        st = self.db_path.stat()
+                        key = (str(self.db_path), st.st_dev, st.st_ino)
+                        if key in _schema_ready:
+                            with closing(self._connect()) as conn:
+                                version = conn.execute("PRAGMA schema_version").fetchone()[0]
+                            if version == _schema_ready[key]:
+                                return
+                    except FileNotFoundError:
+                        pass
+                    self._initialize_schema()
+                    st = self.db_path.stat()
+                    with closing(self._connect()) as conn:
+                        version = conn.execute("PRAGMA schema_version").fetchone()[0]
+                        fts_count = conn.execute(
+                            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('observations_fts','memory_events_fts')"
+                        ).fetchone()[0]
+                    if fts_count == 2:
+                        _schema_ready[(str(self.db_path), st.st_dev, st.st_ino)] = version
+                    return
+                except sqlite3.OperationalError as exc:
+                    if attempt == 4 or not any(word in str(exc).lower() for word in ("locked", "busy")):
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
+
+    def _initialize_schema(self):
         """確保 SQLite 記憶表格結構就位 (包含 memory_events 與 observations / FTS)"""
         with closing(self._connect()) as conn, conn:
             # WAL 會持久寫入資料庫檔頭，讓 outbox worker、retain、recall 可同時讀寫
