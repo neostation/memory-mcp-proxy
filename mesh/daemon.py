@@ -558,6 +558,7 @@ class MeshDaemon:
         self._threads = []
         self._last_sync_times = {}
         self.last_sync_stats: Dict[str, Any] = self._empty_stats()
+        self._source_unreadable_seen: set[str] = set()
         self.last_sync_error: Optional[str] = None
         # OPT-05: 記憶體內清單雜湊與 journal 行數快取（不寫入同步目錄）
         self._cache_lock = threading.Lock()
@@ -592,6 +593,8 @@ class MeshDaemon:
             "outgoing_portable_unverified": 0,
             "source_unreadable": 0,
             "source_unreadable_files": [],
+            "source_unreadable_truncated": False,
+            "source_scan_at": None,
             "merged_auto": 0,
             "conflicts": [],
             "conflict_copies": [],
@@ -740,7 +743,7 @@ class MeshDaemon:
         encoded = json.dumps(clocks, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
         _atomic_write_bytes(self.vector_clock_file, encoded)
 
-    def _recover_pending_clocks(self, clocks: dict) -> None:
+    def _recover_pending_clocks(self, clocks: dict, on_unreadable=None) -> set[str]:
         """持有時鐘鎖時，依磁碟內容完成或撤銷中斷的寫入。"""
         # 專屬名稱讓時鐘寫入中斷留下的暫存檔可以安全辨識及回收。
         clock_prefix = f".{self.vector_clock_file.name}.mesh-clock-"
@@ -753,6 +756,7 @@ class MeshDaemon:
                     except OSError:
                         pass
         dirty = False
+        unreadable = set()
         for rel, record in list(clocks.items()):
             pending = record.get("pending")
             if pending is None:
@@ -765,17 +769,24 @@ class MeshDaemon:
                 raise VectorClockCorruptError("vector_clock_corrupt")
             unresolved = (self.skills_root / rel.removeprefix("skills/")
                           if rel.startswith("skills/") else self.agents_root / rel)
-            root = self.skills_root.resolve() if rel.startswith("skills/") else self.agents_root.resolve()
-            path = unresolved.resolve()
-            if unresolved.is_symlink() or not path.is_relative_to(root):
-                raise VectorClockConflictError("portable_file_changed")
+            path = None
             try:
+                root = self.skills_root.resolve() if rel.startswith("skills/") else self.agents_root.resolve()
+                path = unresolved.resolve()
+                if unresolved.is_symlink() or not path.is_relative_to(root):
+                    raise VectorClockConflictError("portable_file_changed")
                 if path.is_symlink():
                     raise VectorClockConflictError("portable_file_changed")
                 raw = path.read_bytes()
                 actual = hashlib.sha256(_normalize_portable_bytes_for_sync(rel, raw)).hexdigest()[:16]
             except FileNotFoundError:
                 actual = None
+            except OSError as exc:
+                # 不能判定檔案狀態：保留原 pending，其他檔案仍可處理。
+                unreadable.add(rel)
+                if on_unreadable is not None:
+                    on_unreadable(rel, exc)
+                continue
             if actual == pending["sha256"]:
                 clocks[rel] = {"sha256": pending["sha256"], "vc": pending["vc"]}
             elif pending["previous_missing"]:
@@ -784,12 +795,31 @@ class MeshDaemon:
                 clocks[rel] = {"sha256": record["sha256"], "vc": record["vc"]}
             dirty = True
             # 僅清除本程式專用、已超時的暫存檔，避免碰到進行中的寫入。
-            prefix = f".{path.name}.mesh-portable-"
-            for temp in path.parent.iterdir() if path.parent.is_dir() else ():
-                if temp.name.startswith(prefix):
-                    _cleanup_stale_portable_tmp(temp)
+            if path is not None:
+                prefix = f".{path.name}.mesh-portable-"
+                try:
+                    for temp in path.parent.iterdir() if path.parent.is_dir() else ():
+                        if temp.name.startswith(prefix):
+                            _cleanup_stale_portable_tmp(temp)
+                except OSError:
+                    pass  # 暫存檔清理失敗不改變已判定的 pending 狀態
         if dirty:
             self._save_vector_clocks(clocks, must_exist=True)
+        return unreadable
+
+    def _record_source_failure(self, rel: str, exc: OSError) -> None:
+        if isinstance(exc, FileNotFoundError):
+            return
+        path_hash = hashlib.sha256(rel.encode("utf-8", errors="surrogatepass")).hexdigest()
+        if path_hash in self._source_unreadable_seen:
+            return
+        self._source_unreadable_seen.add(path_hash)
+        stats = self.last_sync_stats
+        stats["source_unreadable"] = len(self._source_unreadable_seen)
+        if len(stats["source_unreadable_files"]) < 100:
+            stats["source_unreadable_files"].append({"path_hash": path_hash,
+                "error_type": "PermissionError" if isinstance(exc, PermissionError) else "OSError"})
+        stats["source_unreadable_truncated"] = stats["source_unreadable"] > len(stats["source_unreadable_files"])
 
     def _compute_skill_hash(self, skill_dir: Path) -> str:
         files_meta = []
@@ -828,22 +858,19 @@ class MeshDaemon:
 
     def _get_local_portable_manifest(self, *, include_skills: bool = True) -> dict[str, dict[str, Any]]:
         """收集可攜檔案清單並同步更新本地 Vector Clock。"""
-        unreadable: dict[str, dict[str, str]] = {}
+        self._source_unreadable_seen.clear()
         self.last_sync_stats["source_unreadable"] = 0
         self.last_sync_stats["source_unreadable_files"] = []
+        self.last_sync_stats["source_unreadable_truncated"] = False
+        self.last_sync_stats["source_scan_at"] = None
         def record_failure(rel: str, exc: OSError) -> None:
-            if isinstance(exc, FileNotFoundError):
-                return
-            path_hash = hashlib.sha256(rel.encode("utf-8", errors="surrogatepass")).hexdigest()
-            unreadable[path_hash] = {"path_hash": path_hash,
-                                     "error_type": "PermissionError" if isinstance(exc, PermissionError) else "OSError"}
+            self._record_source_failure(rel, exc)
 
         try:
             root_stat = self.agents_root.stat()
         except OSError as exc:
             record_failure(".", exc)
-            self.last_sync_stats["source_unreadable"] = len(unreadable)
-            self.last_sync_stats["source_unreadable_files"] = list(unreadable.values())
+            self.last_sync_stats["source_scan_at"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             return {}
         if not stat.S_ISDIR(root_stat.st_mode):
             return {}
@@ -879,13 +906,15 @@ class MeshDaemon:
         local_fp = self.pairing_mgr.local_fingerprint.upper()
         with journal_append_lock(self.vector_clock_file):
             expected_clocks = self._load_vector_clocks()
-            self._recover_pending_clocks(expected_clocks)
+            blocked_pending = self._recover_pending_clocks(expected_clocks, record_failure)
 
         def _record_entry(rel: str, sha: str, mtime_sec: int, fp: Path, signature: tuple) -> None:
             pending[rel] = (sha, mtime_sec, fp, signature)
 
         def _process_portable_file(rel: str, fp: Path, *, force: bool = False) -> None:
             if not _is_portable_rel_path(rel, include_skills=include_skills):
+                return
+            if rel in blocked_pending:
                 return
             try:
                 st = fp.stat()
@@ -954,10 +983,12 @@ class MeshDaemon:
             retry = []
             with journal_append_lock(self.vector_clock_file):
                 clocks = self._load_vector_clocks()
-                self._recover_pending_clocks(clocks)
+                blocked_pending.update(self._recover_pending_clocks(clocks, record_failure))
                 must_exist = bool(clocks)
                 clocks_dirty = False
                 for rel, (sha, mtime_sec, fp, signature) in pending.items():
+                    if rel in blocked_pending:
+                        continue
                     rec = clocks.get(rel)
                     try:
                         stable = not fp.is_symlink() and _cache_file_signature(fp.stat()) == signature
@@ -983,10 +1014,9 @@ class MeshDaemon:
             expected_clocks = {rel: rec for rel, _, rec in retry}
             for rel, fp, _ in retry:
                 _process_portable_file(rel, fp, force=True)
-                if rel not in pending and fp.exists() and hashlib.sha256(rel.encode("utf-8", errors="surrogatepass")).hexdigest() not in unreadable:
+                if rel not in pending and rel not in blocked_pending and fp.exists() and hashlib.sha256(rel.encode("utf-8", errors="surrogatepass")).hexdigest() not in self._source_unreadable_seen:
                     raise ManifestUnstableError()
-        self.last_sync_stats["source_unreadable"] = len(unreadable)
-        self.last_sync_stats["source_unreadable_files"] = list(unreadable.values())
+        self.last_sync_stats["source_scan_at"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         return manifest
 
     def _update_vector_clock_record(self, rel_posix: str, data: bytes, vc: Mapping[str, int], *, expected_record=_CLOCK_EXPECTED_UNSET, apply=None, rollback=None) -> None:
@@ -995,7 +1025,9 @@ class MeshDaemon:
         new_sha = hashlib.sha256(data).hexdigest()[:16]
         with journal_append_lock(self.vector_clock_file):
             clocks = self._load_vector_clocks()
-            self._recover_pending_clocks(clocks)
+            blocked_pending = self._recover_pending_clocks(clocks)
+            if rel_posix in blocked_pending:
+                raise VectorClockConflictError("pending_unreadable")
             must_exist = bool(clocks)
             previous = clocks.get(rel_posix)
             if expected_record is not _CLOCK_EXPECTED_UNSET and previous != expected_record:
@@ -1199,13 +1231,7 @@ class MeshDaemon:
                         raw = full.read_bytes()
                     except OSError as exc:
                         self._last_package_skipped_paths.add(rel)
-                        if not isinstance(exc, FileNotFoundError):
-                            path_hash = hashlib.sha256(rel.encode("utf-8", errors="surrogatepass")).hexdigest()
-                            failures = self.last_sync_stats.setdefault("source_unreadable_files", [])
-                            if not any(item.get("path_hash") == path_hash for item in failures):
-                                failures.append({"path_hash": path_hash,
-                                                 "error_type": "PermissionError" if isinstance(exc, PermissionError) else "OSError"})
-                            self.last_sync_stats["source_unreadable"] = len(failures)
+                        self._record_source_failure(rel, exc)
                         continue
                     if not self._contains_secret(raw):
                         zf.writestr(rel, _normalize_portable_bytes_for_sync(rel, raw))
@@ -2113,7 +2139,7 @@ class MeshDaemon:
             self.last_sync_error = exc.code
             return False
         except Exception as e:
-            print(f"[DEBUG] sync_with_peer crashed: {e}")
+            print(f"[DEBUG] sync_with_peer crashed: {type(e).__name__}")
             return False
         finally:
             _perf_end(self.agents_root, "client", "total", _perf_total)

@@ -1324,7 +1324,17 @@ class BackgroundP2PSyncManager:
         self._last_sync_times: dict[str, float] = {}
         self.last_sync_at: Optional[str] = None
         self.last_error: Optional[str] = None
-        self.source_unreadable: dict[str, Any] = {"count": 0, "files": []}
+        self.source_unreadable: dict[str, Any] = {"count": 0, "files": [], "truncated": False, "last_scan_at": None}
+
+    def _update_source_status(self, stats: Mapping[str, Any]) -> None:
+        """只以已完成的掃描取代狀態，避免連線失敗誤清舊結果。"""
+        scanned_at = stats.get("source_scan_at")
+        if scanned_at is None:
+            return
+        self.source_unreadable = {"count": stats.get("source_unreadable", 0),
+                                  "files": list(stats.get("source_unreadable_files", [])),
+                                  "truncated": bool(stats.get("source_unreadable_truncated", False)),
+                                  "last_scan_at": scanned_at}
 
     @property
     def is_listening(self) -> bool:
@@ -1627,14 +1637,12 @@ class BackgroundP2PSyncManager:
                         skills_needed_from_peer.append(s_name)
 
                 my_portable = _perf_call(self.agents_home, "server", "own_mf_portable", daemon._get_local_portable_manifest, include_skills=True)
-                self.source_unreadable = {"count": daemon.last_sync_stats.get("source_unreadable", 0),
-                                          "files": list(daemon.last_sync_stats.get("source_unreadable_files", []))}
+                self._update_source_status(daemon.last_sync_stats)
                 _perf_call(self.agents_home, "server", "seed_bases", daemon._seed_identical_bases, my_portable, peer_portable)
                 _select_start = _perf_start()
                 to_send_portable = daemon._select_server_portable_paths(my_portable, peer_portable)
                 server_portable_pkg = daemon._package_portable_files(to_send_portable)
-                self.source_unreadable = {"count": daemon.last_sync_stats.get("source_unreadable", 0),
-                                          "files": list(daemon.last_sync_stats.get("source_unreadable_files", []))}
+                self._update_source_status(daemon.last_sync_stats)
                 _perf_end(self.agents_home, "server", "select_package_portable", _select_start)
 
                 my_status = _perf_call(self.agents_home, "server", "own_mf_checkpoints", daemon._get_local_journal_checkpoints, )
@@ -1724,7 +1732,9 @@ class BackgroundP2PSyncManager:
                     if time.time() - self._last_sync_times.get(cache_key, 0.0) < max(30.0, self.auto_interval * 0.5):
                         continue
                     with self._sync_lock, self._layer1_lock:
-                        if daemon.sync_with_peer(info["ip"], int(info["sync_port"]), fp_u):
+                        sync_ok = daemon.sync_with_peer(info["ip"], int(info["sync_port"]), fp_u)
+                        self._update_source_status(daemon.last_sync_stats)
+                        if sync_ok:
                             daemon.pairing_mgr.update_device_ip(fp_u, info["ip"])
                             daemon.replay_engine.replay_all_journals()
                             self._last_sync_times[cache_key] = time.time()
@@ -1757,6 +1767,8 @@ class BackgroundP2PSyncManager:
                     if full_rescan:
                         self._mesh["invalidate_manifest_cache"](self.agents_home)
                     daemon._force_manifest_rescan = full_rescan
+                    portable = daemon._get_local_portable_manifest()
+                    self._update_source_status(daemon.last_sync_stats)
                     return {
                         "ok": True,
                         "via": "memory_mcp_proxy",
@@ -1776,7 +1788,7 @@ class BackgroundP2PSyncManager:
                         },
                         "local_inventory": {
                             "skills_count": len(daemon._get_local_skills_manifest()),
-                            "portable_files_count": len(daemon._get_local_portable_manifest()),
+                            "portable_files_count": len(portable),
                         },
                     }
             self.progress.set_group(group_name)  # dry-run 已在上面返回，不會改寫進行中同步的顯示
@@ -1884,8 +1896,7 @@ class BackgroundP2PSyncManager:
                 for peer_idx, (fp, ip, port) in enumerate(candidates):
                     self.progress.begin_peer(peer_idx, len(candidates))
                     sync_ok = daemon.sync_with_peer(ip, port, fp)
-                    self.source_unreadable = {"count": daemon.last_sync_stats.get("source_unreadable", 0),
-                                              "files": list(daemon.last_sync_stats.get("source_unreadable_files", []))}
+                    self._update_source_status(daemon.last_sync_stats)
                     if sync_ok:
                         self.progress.enter("replay")
                         daemon.pairing_mgr.update_device_ip(fp, ip)
@@ -2846,7 +2857,7 @@ class MemoryProxyService:
             "hindsight_configured": client is not None and cfg is not None,
             "hindsight_status": cfg_status,
             "p2p_error": self.p2p.last_error if self.p2p.last_error in ("vector_clock_corrupt", "manifest_unstable") else None,
-            "p2p_source_unreadable": getattr(self.p2p, "source_unreadable", {"count": 0, "files": []}),
+            "p2p_source_unreadable": getattr(self.p2p, "source_unreadable", {"count": 0, "files": [], "truncated": False, "last_scan_at": None}),
             "p2p_listening": self.p2p.is_listening,
             "p2p_sync_port": self.p2p.sync_port,
             "p2p_groups_count": self.p2p.groups_count(),
