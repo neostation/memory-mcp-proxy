@@ -299,6 +299,42 @@ class TestBug13Adversarial(unittest.TestCase):
             )
             self.assertLess(len(json.dumps(st).encode("utf-8")), 65536)
 
+    def test_unreadable_cap_boundary_100_vs_101(self) -> None:
+        """反例 1：恰好 100 個不可讀檔時不得標示 truncated=True；101 個時必須截斷為 100 並標示 truncated=True。"""
+        for total, expect_truncated in ((100, False), (101, True)):
+            with self.subTest(total=total), tempfile.TemporaryDirectory() as td:
+                root = Path(td).resolve()
+                rules = root / "rules"
+                rules.mkdir(parents=True, exist_ok=True)
+                for i in range(total):
+                    (rules / f"b_{i:04d}.md").write_bytes(b"x\n")
+                node = _make_node(root, "NODEA111")
+                orig_read_bytes = Path.read_bytes
+
+                def deny_rules(path_self: Path):
+                    if path_self.parent == rules:
+                        raise PermissionError(13, "denied")
+                    return orig_read_bytes(path_self)
+
+                with mock.patch.object(Path, "read_bytes", autospec=True, side_effect=deny_rules):
+                    node._get_local_portable_manifest(include_skills=False)
+
+                st = node.last_sync_stats
+                self.assertEqual(st.get("source_unreadable"), total)
+                self.assertEqual(len(st.get("source_unreadable_files", [])), 100)
+                self.assertIs(bool(st.get("source_unreadable_truncated")), expect_truncated)
+
+    def test_source_status_last_scan_at_preserved_when_unscanned(self) -> None:
+        """反例 2：未完成掃描（source_scan_at=None）時，_update_source_status 不得用 None 覆蓋既有的 last_scan_at。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            mgr = proxy_mod.BackgroundP2PSyncManager(agents_home=root, layer1_lock=threading.Lock())
+            mgr._update_source_status({"source_unreadable": 1, "source_unreadable_files": [], "source_scan_at": "2026-12-03T00:00:00Z"})
+            first_ts = mgr.source_unreadable.get("last_scan_at")
+            self.assertEqual(first_ts, "2026-12-03T00:00:00Z")
+            mgr._update_source_status({"source_unreadable": 0, "source_unreadable_files": [], "source_scan_at": None})
+            self.assertEqual(mgr.source_unreadable.get("last_scan_at"), first_ts)
+
 
 if __name__ == "__main__":
     unittest.main()
