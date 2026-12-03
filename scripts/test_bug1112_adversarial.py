@@ -595,7 +595,7 @@ class TestBug1112Adversarial(unittest.TestCase):
                 root = Path(td).resolve()
                 (root / "rules").mkdir(parents=True, exist_ok=True)
                 dest = root / "rules" / "ambiguous.md"
-                dest.write_text("old_local\n", encoding="utf-8")
+                dest.write_bytes(b"old_local\n")
                 d = self._make_daemon(root, fp="LOCAL111")
                 d._get_local_portable_manifest(include_skills=True)
                 old_rec = d._load_vector_clocks().get("rules/ambiguous.md")
