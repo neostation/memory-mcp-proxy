@@ -412,7 +412,7 @@ class TestBug1112Adversarial(unittest.TestCase):
                             b"remote_v2\n",
                             lambda fn: fn(),
                         )
-                    except (PermissionError, OSError):
+                    except (PermissionError, OSError, mesh_daemon.VectorClockConflictError):
                         pass
 
                 disk_content = dest.read_text(encoding="utf-8")
@@ -430,6 +430,126 @@ class TestBug1112Adversarial(unittest.TestCase):
             run_case({k})
         for k in range(1, total_calls):
             run_case({k, k + 1})
+
+    def test_apply_portable_ambiguous_fault_sweep(self) -> None:
+        """結果不明故障模擬掃描（單次與連續 2～3 次混合故障，含「呼叫已生效但仍回報失敗」）：
+        不變條件：任何時刻，磁碟與時鐘不一致時必有 pending 可恢復。
+        攔截 _apply_portable_with_clock 期間對目標檔與時鐘檔的 os.replace、Path.stat、os.unlink/Path.unlink，
+        驗證在「呼叫前失敗」(before) 與「呼叫已生效但仍回報失敗」(after) 的單次及 2～3 次混合序列下，
+        磁碟內容完整、不一致時必有 pending、且重掃後 VC 收斂正確（在 254671f 上必敗）。"""
+        import hashlib
+        import mesh.daemon as mesh_daemon
+
+        def run_case(fault_plan: dict[int, str]) -> int:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td).resolve()
+                (root / "rules").mkdir(parents=True, exist_ok=True)
+                dest = root / "rules" / "ambiguous.md"
+                dest.write_text("old_local\n", encoding="utf-8")
+                d = self._make_daemon(root, fp="LOCAL111")
+                d._get_local_portable_manifest(include_skills=True)
+                old_rec = d._load_vector_clocks().get("rules/ambiguous.md")
+
+                orig_stat = Path.stat
+                orig_replace = mesh_daemon.os.replace
+                orig_os_unlink = mesh_daemon.os.unlink
+                orig_path_unlink = Path.unlink
+                seq = [0]
+
+                def maybe_fault(op_name: str, fn, *args, **kwargs):
+                    seq[0] += 1
+                    idx = seq[0]
+                    mode = fault_plan.get(idx)
+                    if mode == "before":
+                        raise PermissionError(13, f"before fault at {op_name} #{idx}")
+                    res = fn(*args, **kwargs)
+                    if mode == "after":
+                        raise OSError(5, f"after-effect fault at {op_name} #{idx}")
+                    return res
+
+                def hook_stat(path_self: Path, *args, **kwargs):
+                    if path_self in (dest, d.vector_clock_file):
+                        return maybe_fault("stat", orig_stat, path_self, *args, **kwargs)
+                    return orig_stat(path_self, *args, **kwargs)
+
+                def hook_replace(src, dst, *args, **kwargs):
+                    dst_p = Path(dst)
+                    if dst_p in (dest, d.vector_clock_file):
+                        return maybe_fault("replace", orig_replace, src, dst, *args, **kwargs)
+                    return orig_replace(src, dst, *args, **kwargs)
+
+                def hook_os_unlink(path, *args, **kwargs):
+                    if Path(path) in (dest, d.vector_clock_file):
+                        return maybe_fault("os.unlink", orig_os_unlink, path, *args, **kwargs)
+                    return orig_os_unlink(path, *args, **kwargs)
+
+                def hook_path_unlink(path_self: Path, *args, **kwargs):
+                    if path_self in (dest, d.vector_clock_file):
+                        return maybe_fault("Path.unlink", orig_path_unlink, path_self, *args, **kwargs)
+                    return orig_path_unlink(path_self, *args, **kwargs)
+
+                with (
+                    mock.patch.object(Path, "stat", autospec=True, side_effect=hook_stat),
+                    mock.patch.object(mesh_daemon.os, "replace", side_effect=hook_replace),
+                    mock.patch.object(mesh_daemon.os, "unlink", side_effect=hook_os_unlink),
+                    mock.patch.object(Path, "unlink", autospec=True, side_effect=hook_path_unlink),
+                ):
+                    try:
+                        d._apply_portable_with_clock(
+                            "rules/ambiguous.md",
+                            b"remote_v2\n",
+                            {"PEER2222": 5},
+                            old_rec,
+                            dest,
+                            b"remote_v2\n",
+                            lambda fn: fn(),
+                        )
+                    except (PermissionError, OSError, mesh_daemon.VectorClockConflictError):
+                        pass
+
+                disk_bytes = dest.read_bytes()
+                disk_content = disk_bytes.decode("utf-8")
+                self.assertIn(disk_content, ("old_local\n", "remote_v2\n"), f"fault_plan={fault_plan}")
+
+                # 不變條件檢查：任何時刻，磁碟與時鐘不一致時必有 pending 可恢復
+                disk_sha = hashlib.sha256(disk_bytes).hexdigest()[:16]
+                clocks = d._load_vector_clocks()
+                rec = clocks.get("rules/ambiguous.md") or {}
+                if rec.get("sha256") != disk_sha:
+                    self.assertIn("pending", rec, f"磁碟與時鐘不一致卻無 pending: fault_plan={fault_plan}, rec={rec}")
+
+                mf = d._get_local_portable_manifest(include_skills=True)
+                if disk_content == "remote_v2\n":
+                    self.assertEqual(mf["rules/ambiguous.md"]["vc"], {"PEER2222": 5}, f"fault_plan={fault_plan}")
+                else:
+                    self.assertEqual(mf["rules/ambiguous.md"]["vc"], {"LOCAL111": 1}, f"fault_plan={fault_plan}")
+                return seq[0]
+
+        total_calls = run_case({})
+        self.assertGreater(total_calls, 2)
+
+        for k in range(1, total_calls + 1):
+            run_case({k: "before"})
+            run_case({k: "after"})
+
+        for k in range(1, total_calls + 1):
+            for j in range(k + 1, total_calls + 6):
+                for m1, m2 in (
+                    ("after", "before"),
+                    ("after", "after"),
+                    ("before", "after"),
+                    ("before", "before"),
+                ):
+                    run_case({k: m1, j: m2})
+
+        for k in range(1, total_calls + 1):
+            for m1, m2, m3 in (
+                ("after", "before", "before"),
+                ("after", "after", "before"),
+                ("after", "before", "after"),
+                ("before", "after", "before"),
+            ):
+                run_case({k: m1, k + 1: m2, k + 2: m3})
 
 
 if __name__ == "__main__":
