@@ -315,12 +315,12 @@ class TestBug1112Adversarial(unittest.TestCase):
                 replace_fn()
                 # 模擬使用者外部修改
                 dest.write_text("user_external_edit\n", encoding="utf-8")
+                raise OSError("apply failed")
 
-            with mock.patch.object(d, "_save_vector_clocks", side_effect=[None, OSError("disk error")]):
-                with self.assertRaises(VectorClockConflictError):
-                    d._apply_portable_with_clock(
-                        "rules/u.md", b"incoming\n", {"B": 1}, None, dest, b"incoming\n", checked_apply
-                    )
+            with self.assertRaises(VectorClockConflictError):
+                d._apply_portable_with_clock(
+                    "rules/u.md", b"incoming\n", {"B": 1}, None, dest, b"incoming\n", checked_apply
+                )
             self.assertEqual(dest.read_text(encoding="utf-8"), "user_external_edit\n")
 
     def test_manifest_unstable_never_silently_omits_file(self) -> None:
