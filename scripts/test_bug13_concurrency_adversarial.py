@@ -39,7 +39,7 @@ class TestBug13ConcurrencyAdversarial(unittest.TestCase):
     def test_concurrent_manifest_scans_isolated_per_thread(self) -> None:
         """(a) ≥8 個執行緒同時呼叫 _get_local_portable_manifest，各自對不同不可讀檔，結果必須完全隔離。"""
         n_threads = 8
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             root = Path(td).resolve()
             rules = root / "rules"
             rules.mkdir(parents=True, exist_ok=True)
@@ -74,6 +74,7 @@ class TestBug13ConcurrencyAdversarial(unittest.TestCase):
                     errors.append(exc)
 
             with mock.patch.object(Path, "read_bytes", autospec=True, side_effect=guarded_read):
+                d._force_manifest_rescan = True
                 threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_threads)]
                 for t in threads:
                     t.start()
@@ -90,7 +91,7 @@ class TestBug13ConcurrencyAdversarial(unittest.TestCase):
 
     def test_interleaved_scan_and_package_isolated(self) -> None:
         """(b) 掃描與打包在不同執行緒交錯執行時，_last_package_skipped_paths 不得互相覆蓋。"""
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             root = Path(td).resolve()
             rules = root / "rules"
             rules.mkdir(parents=True, exist_ok=True)
@@ -190,7 +191,7 @@ class TestBug13ConcurrencyAdversarial(unittest.TestCase):
 
     def test_last_sync_stats_snapshot_atomic_during_concurrent_scans(self) -> None:
         """(d) 掃描中途讀取 last_sync_stats 不得出現計數與清單長度不一致的中間狀態。"""
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             root = Path(td).resolve()
             rules = root / "rules"
             rules.mkdir(parents=True, exist_ok=True)
@@ -239,7 +240,7 @@ class TestBug13ConcurrencyAdversarial(unittest.TestCase):
 
     def test_concurrent_scans_preserve_perf02_cache_and_pending_recovery(self) -> None:
         """(e) 多執行緒並行掃描下，BUG-11 pending 恢復與 PERF-02 快取仍正確運作。"""
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             root = Path(td).resolve()
             rules = root / "rules"
             rules.mkdir(parents=True, exist_ok=True)
