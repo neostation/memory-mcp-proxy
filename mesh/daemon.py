@@ -558,6 +558,7 @@ class MeshDaemon:
         self._threads = []
         self._last_sync_times = {}
         self.last_sync_stats: Dict[str, Any] = self._empty_stats()
+        self._server_conn_lock = threading.Lock()  # ARCH-01：start() 路徑連線序列化
         # BUG-13：掃描結果與打包略過清單改為「每個執行緒各一份」。MeshDaemon 的 TCP 伺服器對每個連線開獨立執行緒，
         # 原本的 daemon 層級共用狀態會被並行掃描互相清空；不用鎖序列化整個同步，因為兩台設備同時互相同步時
         # 各自持鎖去連對方會互相死結。對外的 last_sync_stats 只在掃描／失敗記錄時以小鎖整組原子發布。
@@ -1958,6 +1959,13 @@ class MeshDaemon:
             except OSError:
                 pass
 
+    def _handle_sync_client_serialized(self, conn, addr):
+        """ARCH-01：直接啟動 MeshDaemon.start() 時，同一個 daemon 的多條連線逐一處理，
+        避免共用的 last_sync_stats／掃描狀態被並行連線交錯寫成混合快照。
+        正式服務路徑（BackgroundP2PSyncManager）每條連線自建 daemon 並在 _sync_lock 內執行，不經此處。"""
+        with self._server_conn_lock:
+            self._handle_sync_client(conn, addr)
+
     def _run_sync_server(self):
         self._server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1972,7 +1980,7 @@ class MeshDaemon:
         while self.is_running:
             try:
                 conn, addr = self._server_sock.accept()
-                t = threading.Thread(target=self._handle_sync_client, args=(conn, addr), daemon=True)
+                t = threading.Thread(target=self._handle_sync_client_serialized, args=(conn, addr), daemon=True)
                 t.start()
             except socket.timeout:
                 continue
