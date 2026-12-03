@@ -658,7 +658,7 @@ class TestBug1112Adversarial(unittest.TestCase):
                         pass
 
                 disk_bytes = dest.read_bytes()
-                disk_content = disk_bytes.decode("utf-8")
+                disk_content = dest.read_text(encoding="utf-8")
                 self.assertIn(disk_content, ("old_local\n", "remote_v2\n"), f"fault_plan={fault_plan}")
 
                 # 不變條件檢查：任何時刻，磁碟與時鐘不一致時必有 pending 可恢復
