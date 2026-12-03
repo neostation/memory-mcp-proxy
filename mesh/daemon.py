@@ -355,7 +355,8 @@ def _atomic_write_bytes(target: Path, data: bytes | _PreparedPortableWrite) -> N
     fd = -1
     tmp_path: Optional[Path] = None
     try:
-        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+        marker = "mesh-clock-" if target.name.startswith("sync_vectors_") else ""
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.{marker}", suffix=".tmp", dir=str(target.parent))
         tmp_path = Path(tmp_name)
         with os.fdopen(fd, "wb") as handle:
             fd = -1
@@ -739,6 +740,16 @@ class MeshDaemon:
 
     def _recover_pending_clocks(self, clocks: dict) -> None:
         """持有時鐘鎖時，依磁碟內容完成或撤銷中斷的寫入。"""
+        # 專屬名稱讓時鐘寫入中斷留下的暫存檔可以安全辨識及回收。
+        clock_prefix = f".{self.vector_clock_file.name}.mesh-clock-"
+        if self.vector_clock_file.parent.is_dir():
+            for temp in self.vector_clock_file.parent.iterdir():
+                if temp.name.startswith(clock_prefix) and temp.name.endswith('.tmp'):
+                    try:
+                        if not temp.is_symlink() and temp.is_file() and time.time() - temp.stat().st_mtime > 86400:
+                            temp.unlink()
+                    except OSError:
+                        pass
         dirty = False
         for rel, record in list(clocks.items()):
             pending = record.get("pending")
@@ -988,13 +999,25 @@ class MeshDaemon:
             restore = (stack.enter_context(_staged_portable_write(dest_file, previous_bytes))
                        if previous_bytes is not None else None)
             installed = [None]
+            replace_started = [False]
             def apply():
                 def replace():
+                    # replace 可能成功後才拋錯；進入前即記錄不確定狀態。
+                    replace_started[0] = True
                     commit()
                     installed[0] = _cache_file_signature(dest_file.stat())
                 checked_apply(replace)
             def rollback():
                 if installed[0] is None:
+                    if replace_started[0]:
+                        # 不能證明檔案仍為舊版，留下 pending 供重掃判定。
+                        raise VectorClockConflictError("portable_replace_unknown")
+                    try:
+                        current_bytes = dest_file.read_bytes()
+                    except FileNotFoundError:
+                        current_bytes = None
+                    if dest_file.is_symlink() or current_bytes != previous_bytes:
+                        raise VectorClockConflictError("portable_rollback_changed")
                     return
                 if dest_file.is_symlink() or _cache_file_signature(dest_file.stat()) != installed[0]:
                     raise VectorClockConflictError("portable_rollback_changed")
@@ -1002,6 +1025,12 @@ class MeshDaemon:
                     dest_file.unlink()
                 else:
                     restore()
+                try:
+                    current_bytes = dest_file.read_bytes()
+                except FileNotFoundError:
+                    current_bytes = None
+                if dest_file.is_symlink() or current_bytes != previous_bytes:
+                    raise VectorClockConflictError("portable_rollback_changed")
             self._update_vector_clock_record(rel, normalized, vc, expected_record=expected_record,
                                              apply=apply, rollback=rollback)
 
