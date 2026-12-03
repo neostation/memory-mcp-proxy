@@ -558,7 +558,11 @@ class MeshDaemon:
         self._threads = []
         self._last_sync_times = {}
         self.last_sync_stats: Dict[str, Any] = self._empty_stats()
-        self._source_unreadable_seen: set[str] = set()
+        # BUG-13：掃描結果與打包略過清單改為「每個執行緒各一份」。MeshDaemon 的 TCP 伺服器對每個連線開獨立執行緒，
+        # 原本的 daemon 層級共用狀態會被並行掃描互相清空；不用鎖序列化整個同步，因為兩台設備同時互相同步時
+        # 各自持鎖去連對方會互相死結。對外的 last_sync_stats 只在掃描／失敗記錄時以小鎖整組原子發布。
+        self._scan_tls = threading.local()
+        self._stats_publish_lock = threading.Lock()
         self.last_sync_error: Optional[str] = None
         # OPT-05: 記憶體內清單雜湊與 journal 行數快取（不寫入同步目錄）
         self._cache_lock = threading.Lock()
@@ -807,19 +811,63 @@ class MeshDaemon:
             self._save_vector_clocks(clocks, must_exist=True)
         return unreadable
 
+    def _scan_state(self) -> dict[str, Any]:
+        """目前執行緒的來源掃描狀態；尚未掃描過就建立空狀態。"""
+        st = getattr(self._scan_tls, "state", None)
+        if st is None:
+            st = self._new_scan_state()
+            self._scan_tls.state = st
+        return st
+
+    @staticmethod
+    def _new_scan_state() -> dict[str, Any]:
+        return {"seen": set(), "files": [], "scan_at": None}
+
+    def thread_scan_result(self) -> Optional[dict[str, Any]]:
+        """目前執行緒最近一次掃描的來源不可讀結果（去敏）；此執行緒尚未掃描過則回傳 None。"""
+        st = getattr(self._scan_tls, "state", None)
+        if st is None:
+            return None
+        return self._scan_snapshot(st)
+
+    @staticmethod
+    def _scan_snapshot(st: Mapping[str, Any]) -> dict[str, Any]:
+        files = list(st["files"])
+        total = len(st["seen"])
+        return {"source_unreadable": total, "source_unreadable_files": files,
+                "source_unreadable_truncated": total > len(files), "source_scan_at": st["scan_at"]}
+
+    def _publish_scan_state(self, st: Mapping[str, Any]) -> None:
+        """把目前執行緒的掃描結果整組發布到對外的 last_sync_stats（小鎖、整組更新，避免出現計數與清單不一致的中間狀態）。"""
+        snap = self._scan_snapshot(st)
+        with self._stats_publish_lock:
+            self.last_sync_stats.update(snap)
+
+    @property
+    def _last_package_skipped_paths(self) -> set[str]:
+        """打包時被略過的路徑；每個執行緒各一份，避免並行打包互相重設。"""
+        paths = getattr(self._scan_tls, "skipped_paths", None)
+        if paths is None:
+            paths = set()
+            self._scan_tls.skipped_paths = paths
+        return paths
+
+    @_last_package_skipped_paths.setter
+    def _last_package_skipped_paths(self, value: set[str]) -> None:
+        self._scan_tls.skipped_paths = value
+
     def _record_source_failure(self, rel: str, exc: OSError) -> None:
         if isinstance(exc, FileNotFoundError):
             return
         path_hash = hashlib.sha256(rel.encode("utf-8", errors="surrogatepass")).hexdigest()
-        if path_hash in self._source_unreadable_seen:
+        st = self._scan_state()
+        if path_hash in st["seen"]:
             return
-        self._source_unreadable_seen.add(path_hash)
-        stats = self.last_sync_stats
-        stats["source_unreadable"] = len(self._source_unreadable_seen)
-        if len(stats["source_unreadable_files"]) < 100:
-            stats["source_unreadable_files"].append({"path_hash": path_hash,
+        st["seen"].add(path_hash)
+        if len(st["files"]) < 100:
+            st["files"].append({"path_hash": path_hash,
                 "error_type": "PermissionError" if isinstance(exc, PermissionError) else "OSError"})
-        stats["source_unreadable_truncated"] = stats["source_unreadable"] > len(stats["source_unreadable_files"])
+        self._publish_scan_state(st)
 
     def _compute_skill_hash(self, skill_dir: Path) -> str:
         files_meta = []
@@ -858,11 +906,9 @@ class MeshDaemon:
 
     def _get_local_portable_manifest(self, *, include_skills: bool = True) -> dict[str, dict[str, Any]]:
         """收集可攜檔案清單並同步更新本地 Vector Clock。"""
-        self._source_unreadable_seen.clear()
-        self.last_sync_stats["source_unreadable"] = 0
-        self.last_sync_stats["source_unreadable_files"] = []
-        self.last_sync_stats["source_unreadable_truncated"] = False
-        self.last_sync_stats["source_scan_at"] = None
+        scan_state = self._new_scan_state()
+        self._scan_tls.state = scan_state
+        self._publish_scan_state(scan_state)
         def record_failure(rel: str, exc: OSError) -> None:
             self._record_source_failure(rel, exc)
 
@@ -870,7 +916,8 @@ class MeshDaemon:
             root_stat = self.agents_root.stat()
         except OSError as exc:
             record_failure(".", exc)
-            self.last_sync_stats["source_scan_at"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            scan_state["scan_at"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            self._publish_scan_state(scan_state)
             return {}
         if not stat.S_ISDIR(root_stat.st_mode):
             return {}
@@ -1014,9 +1061,10 @@ class MeshDaemon:
             expected_clocks = {rel: rec for rel, _, rec in retry}
             for rel, fp, _ in retry:
                 _process_portable_file(rel, fp, force=True)
-                if rel not in pending and rel not in blocked_pending and fp.exists() and hashlib.sha256(rel.encode("utf-8", errors="surrogatepass")).hexdigest() not in self._source_unreadable_seen:
+                if rel not in pending and rel not in blocked_pending and fp.exists() and hashlib.sha256(rel.encode("utf-8", errors="surrogatepass")).hexdigest() not in scan_state["seen"]:
                     raise ManifestUnstableError()
-        self.last_sync_stats["source_scan_at"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        scan_state["scan_at"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self._publish_scan_state(scan_state)
         return manifest
 
     def _update_vector_clock_record(self, rel_posix: str, data: bytes, vc: Mapping[str, int], *, expected_record=_CLOCK_EXPECTED_UNSET, apply=None, rollback=None) -> None:
