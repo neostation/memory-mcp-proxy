@@ -250,10 +250,12 @@ class TestBug13Adversarial(unittest.TestCase):
             fake_daemon.last_sync_stats = {
                 "source_unreadable": 1,
                 "source_unreadable_files": [{"path_hash": "a" * 64, "error_type": "PermissionError"}],
+                "source_scan_at": "2026-12-03T00:00:00Z",
             }
             fake_daemon.sync_with_peer.return_value = True
             fake_daemon.replay_engine.replay_all_journals.return_value = {}
-            fake_daemon.pairing_mgr.get_approved_devices.return_value = {"NODEB222": {"ip": "127.0.0.1", "sync_port": 49201}}
+            fake_daemon.pairing_mgr.local_fingerprint = "ZZZZ1111"
+            fake_daemon.discover_peers.return_value = {"NODEB222": {"ip": "127.0.0.1", "sync_port": 49201}}
             fake_daemon._get_local_portable_manifest.return_value = {}
 
             with (
@@ -264,7 +266,8 @@ class TestBug13Adversarial(unittest.TestCase):
                 self.assertEqual(mgr.source_unreadable.get("count"), 1, mgr.source_unreadable)
                 self.assertTrue(mgr.source_unreadable.get("last_scan_at"), mgr.source_unreadable)
 
-                fake_daemon.last_sync_stats = {"source_unreadable": 0, "source_unreadable_files": []}
+                mgr._last_sync_times.clear()
+                fake_daemon.last_sync_stats = {"source_unreadable": 0, "source_unreadable_files": [], "source_scan_at": "2026-12-03T00:01:00Z"}
                 mgr._run_auto_sync_pass()
                 self.assertEqual(mgr.source_unreadable.get("count"), 0, mgr.source_unreadable)
                 self.assertEqual(mgr.source_unreadable.get("files"), [], mgr.source_unreadable)
