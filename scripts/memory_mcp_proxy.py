@@ -478,7 +478,11 @@ def _render_group_progress(report: Mapping[str, Any], lines: list[str]) -> None:
         return
     for item in peers:
         st = item.get("stats") if isinstance(item.get("stats"), dict) else {}
-        lines.append(f"{_progress_bar(1, 1)}  對端 {item.get('fingerprint', '?')} ({item.get('ip', '?')}) 完成")
+        source_unreadable = _as_int(st.get("source_unreadable"))
+        state = "部分完成" if source_unreadable else "完成"
+        lines.append(f"{_progress_bar(99, 100) if source_unreadable else _progress_bar(1, 1)}  對端 {item.get('fingerprint', '?')} ({item.get('ip', '?')}) {state}")
+        if source_unreadable:
+            lines.append(f"  注意：{source_unreadable} 個本機來源項目無法讀取，尚未同步")
         # outgoing_portable_failed 已包含尚未到期的 deferred，不可再加一次；
         # 舊版對端無法確認落地的檔案（unverified）要計入總數，避免誤報 100%。
         # failed 與 unverified 是兩個彙總數，同一檔可能同時被計入（先失敗、重試時遇舊版 ACK），
@@ -691,7 +695,7 @@ def _report_partial(report: Mapping[str, Any]) -> Optional[str]:
     peers = report.get("synced_peers")
     for item in peers if isinstance(peers, list) else []:
         st = item.get("stats") if isinstance(item, dict) and isinstance(item.get("stats"), dict) else {}
-        if any(_as_int(st.get(k)) for k in ("outgoing_portable_failed", "incoming_portable_failed",
+        if any(_as_int(st.get(k)) for k in ("source_unreadable", "outgoing_portable_failed", "incoming_portable_failed",
                                             "outgoing_portable_unverified", "outgoing_portable_deferred")):
             return "files_incomplete"
     groups = report.get("groups")
@@ -1320,6 +1324,7 @@ class BackgroundP2PSyncManager:
         self._last_sync_times: dict[str, float] = {}
         self.last_sync_at: Optional[str] = None
         self.last_error: Optional[str] = None
+        self.source_unreadable: dict[str, Any] = {"count": 0, "files": []}
 
     @property
     def is_listening(self) -> bool:
@@ -1622,10 +1627,14 @@ class BackgroundP2PSyncManager:
                         skills_needed_from_peer.append(s_name)
 
                 my_portable = _perf_call(self.agents_home, "server", "own_mf_portable", daemon._get_local_portable_manifest, include_skills=True)
+                self.source_unreadable = {"count": daemon.last_sync_stats.get("source_unreadable", 0),
+                                          "files": list(daemon.last_sync_stats.get("source_unreadable_files", []))}
                 _perf_call(self.agents_home, "server", "seed_bases", daemon._seed_identical_bases, my_portable, peer_portable)
                 _select_start = _perf_start()
                 to_send_portable = daemon._select_server_portable_paths(my_portable, peer_portable)
                 server_portable_pkg = daemon._package_portable_files(to_send_portable)
+                self.source_unreadable = {"count": daemon.last_sync_stats.get("source_unreadable", 0),
+                                          "files": list(daemon.last_sync_stats.get("source_unreadable_files", []))}
                 _perf_end(self.agents_home, "server", "select_package_portable", _select_start)
 
                 my_status = _perf_call(self.agents_home, "server", "own_mf_checkpoints", daemon._get_local_journal_checkpoints, )
@@ -1874,7 +1883,10 @@ class BackgroundP2PSyncManager:
                 daemon.progress_cb = self.progress.enter
                 for peer_idx, (fp, ip, port) in enumerate(candidates):
                     self.progress.begin_peer(peer_idx, len(candidates))
-                    if daemon.sync_with_peer(ip, port, fp):
+                    sync_ok = daemon.sync_with_peer(ip, port, fp)
+                    self.source_unreadable = {"count": daemon.last_sync_stats.get("source_unreadable", 0),
+                                              "files": list(daemon.last_sync_stats.get("source_unreadable_files", []))}
+                    if sync_ok:
                         self.progress.enter("replay")
                         daemon.pairing_mgr.update_device_ip(fp, ip)
                         replayed = sum(_perf_call(self.agents_home, "client", "replay", daemon.replay_engine.replay_all_journals).values())
@@ -2834,6 +2846,7 @@ class MemoryProxyService:
             "hindsight_configured": client is not None and cfg is not None,
             "hindsight_status": cfg_status,
             "p2p_error": self.p2p.last_error if self.p2p.last_error in ("vector_clock_corrupt", "manifest_unstable") else None,
+            "p2p_source_unreadable": getattr(self.p2p, "source_unreadable", {"count": 0, "files": []}),
             "p2p_listening": self.p2p.is_listening,
             "p2p_sync_port": self.p2p.sync_port,
             "p2p_groups_count": self.p2p.groups_count(),

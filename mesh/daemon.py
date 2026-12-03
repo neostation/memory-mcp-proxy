@@ -590,6 +590,8 @@ class MeshDaemon:
             "outgoing_portable_failed": 0,
             "outgoing_portable_deferred": 0,
             "outgoing_portable_unverified": 0,
+            "source_unreadable": 0,
+            "source_unreadable_files": [],
             "merged_auto": 0,
             "conflicts": [],
             "conflict_copies": [],
@@ -826,26 +828,52 @@ class MeshDaemon:
 
     def _get_local_portable_manifest(self, *, include_skills: bool = True) -> dict[str, dict[str, Any]]:
         """收集可攜檔案清單並同步更新本地 Vector Clock。"""
-        if not self.agents_root.is_dir():
+        unreadable: dict[str, dict[str, str]] = {}
+        self.last_sync_stats["source_unreadable"] = 0
+        self.last_sync_stats["source_unreadable_files"] = []
+        def record_failure(rel: str, exc: OSError) -> None:
+            if isinstance(exc, FileNotFoundError):
+                return
+            path_hash = hashlib.sha256(rel.encode("utf-8", errors="surrogatepass")).hexdigest()
+            unreadable[path_hash] = {"path_hash": path_hash,
+                                     "error_type": "PermissionError" if isinstance(exc, PermissionError) else "OSError"}
+
+        try:
+            root_stat = self.agents_root.stat()
+        except OSError as exc:
+            record_failure(".", exc)
+            self.last_sync_stats["source_unreadable"] = len(unreadable)
+            self.last_sync_stats["source_unreadable_files"] = list(unreadable.values())
+            return {}
+        if not stat.S_ISDIR(root_stat.st_mode):
             return {}
         # 即使崩潰發生在時鐘轉正之後，下一次掃描也能清掉過期暫存檔。
-        for candidate in self.agents_root.iterdir():
-            _cleanup_stale_portable_tmp(candidate)
+        try:
+            for candidate in self.agents_root.iterdir():
+                _cleanup_stale_portable_tmp(candidate)
+        except OSError as exc:
+            record_failure(".", exc)
         manifest: dict[str, dict[str, Any]] = {}
         targets: list[Path] = []
         for top in _PORTABLE_TOP_FILES:
             p = self.agents_root / top
-            if p.is_file() and not p.is_symlink():
-                targets.append(p)
+            try:
+                if stat.S_ISREG(p.lstat().st_mode): targets.append(p)
+            except OSError as exc:
+                record_failure(top, exc)
         for mem_rel in _PORTABLE_MEMORY_FILES:
             p = self.agents_root / mem_rel
-            if p.is_file() and not p.is_symlink():
-                targets.append(p)
+            try:
+                if stat.S_ISREG(p.lstat().st_mode): targets.append(p)
+            except OSError as exc:
+                record_failure(mem_rel, exc)
         prefixes = (("skills",) + _PORTABLE_PREFIX_DIRS) if include_skills else _PORTABLE_PREFIX_DIRS
         for prefix in prefixes:
             d = self.skills_root if prefix == "skills" else (self.agents_root / prefix)
-            if d.is_dir() and not d.is_symlink():
-                targets.append(d)
+            try:
+                if stat.S_ISDIR(d.lstat().st_mode): targets.append(d)
+            except OSError as exc:
+                record_failure(prefix, exc)
 
         pending = {}
         local_fp = self.pairing_mgr.local_fingerprint.upper()
@@ -861,7 +889,8 @@ class MeshDaemon:
                 return
             try:
                 st = fp.stat()
-            except OSError:
+            except OSError as exc:
+                record_failure(rel, exc)
                 return
             signature = _cache_file_signature(st)
             key = (str(self.agents_root), rel)
@@ -869,13 +898,15 @@ class MeshDaemon:
             if cached is not None and cached[0] == signature:
                 if cached[2]:
                     return
+                # 快取信任期內不重讀；若對端需要此檔，打包讀取失敗時再記錄。
                 _record_entry(rel, cached[1], int(st.st_mtime), fp, signature)
                 return
             token = _cache_begin(_shared_manifest_cache, key)
             try:
                 try:
                     raw = fp.read_bytes()
-                except OSError:
+                except OSError as exc:
+                    record_failure(rel, exc)
                     return
                 secret = self._contains_secret(raw)
                 sha = "" if secret else hashlib.sha256(_normalize_portable_bytes_for_sync(rel, raw)).hexdigest()[:16]
@@ -899,7 +930,15 @@ class MeshDaemon:
                 _process_portable_file(rel, entry)
                 continue
             base_root = self.agents_root if entry != self.skills_root else self.skills_root.parent
-            for root, dirs, files in os.walk(entry):
+            def on_walk_error(exc):
+                try:
+                    failed_path = Path(exc.filename)
+                    rel = ("skills/" + failed_path.relative_to(self.skills_root).as_posix()
+                           if entry == self.skills_root else failed_path.relative_to(base_root).as_posix())
+                except (TypeError, ValueError):
+                    rel = entry.name
+                record_failure(rel, exc)
+            for root, dirs, files in os.walk(entry, onerror=on_walk_error):
                 dirs[:] = [d for d in dirs if not _is_excluded_part(d) and not (Path(root) / d).is_symlink()]
                 for fname in files:
                     fp = Path(root) / fname
@@ -944,8 +983,10 @@ class MeshDaemon:
             expected_clocks = {rel: rec for rel, _, rec in retry}
             for rel, fp, _ in retry:
                 _process_portable_file(rel, fp, force=True)
-                if rel not in pending and fp.exists():
+                if rel not in pending and fp.exists() and hashlib.sha256(rel.encode("utf-8", errors="surrogatepass")).hexdigest() not in unreadable:
                     raise ManifestUnstableError()
+        self.last_sync_stats["source_unreadable"] = len(unreadable)
+        self.last_sync_stats["source_unreadable_files"] = list(unreadable.values())
         return manifest
 
     def _update_vector_clock_record(self, rel_posix: str, data: bytes, vc: Mapping[str, int], *, expected_record=_CLOCK_EXPECTED_UNSET, apply=None, rollback=None) -> None:
@@ -1142,6 +1183,7 @@ class MeshDaemon:
 
     def _package_portable_files(self, rel_paths: Iterable[str]) -> Optional[str]:
         paths = [r for r in rel_paths if _is_portable_rel_path(r, include_skills=True)]
+        self._last_package_skipped_paths = set()
         if not paths:
             return None
         buf = io.BytesIO()
@@ -1149,10 +1191,22 @@ class MeshDaemon:
         try:
             with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
                 for rel in paths:
-                    full = self._resolve_local_portable_path(rel)
-                    if not full.is_file() or full.is_symlink():
+                    try:
+                        full = self._resolve_local_portable_path(rel)
+                        if not stat.S_ISREG(full.stat().st_mode) or full.is_symlink():
+                            self._last_package_skipped_paths.add(rel)
+                            continue
+                        raw = full.read_bytes()
+                    except OSError as exc:
+                        self._last_package_skipped_paths.add(rel)
+                        if not isinstance(exc, FileNotFoundError):
+                            path_hash = hashlib.sha256(rel.encode("utf-8", errors="surrogatepass")).hexdigest()
+                            failures = self.last_sync_stats.setdefault("source_unreadable_files", [])
+                            if not any(item.get("path_hash") == path_hash for item in failures):
+                                failures.append({"path_hash": path_hash,
+                                                 "error_type": "PermissionError" if isinstance(exc, PermissionError) else "OSError"})
+                            self.last_sync_stats["source_unreadable"] = len(failures)
                         continue
-                    raw = full.read_bytes()
                     if not self._contains_secret(raw):
                         zf.writestr(rel, _normalize_portable_bytes_for_sync(rel, raw))
                         written += 1
@@ -1978,14 +2032,18 @@ class MeshDaemon:
             self.last_sync_stats["outgoing_skills"] += len(client_skills_packages)
 
             client_portable_pkg = _perf_call(self.agents_root, "client", "package_portable", self._package_portable_files, push_back_paths)
+            skipped_sources = getattr(self, "_last_package_skipped_paths", set())
             # 清單只是候選；打包失敗時沒有傳送任何檔案，不得宣稱同步成功。
-            if push_back_paths and not client_portable_pkg:
+            if push_back_paths and not client_portable_pkg and not set(push_back_paths) <= skipped_sources:
                 return False
+            packaged_paths = set()
             if client_portable_pkg:
                 with zipfile.ZipFile(io.BytesIO(base64.b64decode(client_portable_pkg))) as zf:
                     packaged_paths = set(zf.namelist())
-                if packaged_paths != set(push_back_paths):
+                if set(push_back_paths) - packaged_paths - skipped_sources or packaged_paths - set(push_back_paths):
                     return False
+            push_back_paths = sorted(packaged_paths)
+            updated_vcs = {rel: vc for rel, vc in updated_vcs.items() if rel in packaged_paths}
 
             push_payload = {
                 "type": "delta_push",
