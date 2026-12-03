@@ -185,6 +185,120 @@ class TestBug13Adversarial(unittest.TestCase):
             self.assertTrue(report.get("ok"), report)
             self.assertIsNone(proxy_mod._report_partial(report), f"FileNotFoundError 不應誤報為 partial: {report}")
 
+    def test_pending_target_unreadable_isolates_and_preserves_pending_without_leaking_path(self) -> None:
+        """P1-A：pending 恢復時目標檔不可讀，必須隔離單檔、保留 pending、不中止同步，且日誌與結果不得洩漏檔名。"""
+        import contextlib
+        import hashlib
+        import io
+
+        with tempfile.TemporaryDirectory() as td_a, tempfile.TemporaryDirectory() as td_b:
+            root_a = Path(td_a).resolve()
+            root_b = Path(td_b).resolve()
+            (root_a / "rules").mkdir(parents=True, exist_ok=True)
+            good = root_a / "rules" / "good.md"
+            pending_file = root_a / "rules" / "pending_secret_xyz.md"
+            good.write_bytes(b"good content\n")
+            pending_file.write_bytes(b"pending body\n")
+
+            node_a = _make_node(root_a, "NODEA111")
+            node_b = _make_node(root_b, "NODEB222")
+            node_a.pairing_mgr.approve_device("NODEB222", "peer-b")
+            node_b.pairing_mgr.approve_device("NODEA111", "peer-a")
+
+            sha = hashlib.sha256(b"pending body\n").hexdigest()[:16]
+            clocks = {
+                "rules/pending_secret_xyz.md": {
+                    "sha256": "",
+                    "vc": {},
+                    "pending": {"sha256": sha, "vc": {"NODEB222": 3}, "previous_missing": True},
+                }
+            }
+            node_a._save_vector_clocks(clocks, must_exist=False)
+
+            orig_read_bytes = Path.read_bytes
+
+            def flaky_read_bytes(path_self: Path):
+                if path_self == pending_file:
+                    raise PermissionError(13, f"denied: {pending_file}")
+                return orig_read_bytes(path_self)
+
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.object(Path, "read_bytes", autospec=True, side_effect=flaky_read_bytes),
+                contextlib.redirect_stdout(out_buf),
+                contextlib.redirect_stderr(err_buf),
+            ):
+                report = _sync_pair(node_a, node_b)
+
+            self.assertTrue(report.get("ok"), f"pending 目標檔不可讀不應中止整次同步: {report}")
+            self.assertTrue((root_b / "rules" / "good.md").exists(), "其他可讀檔應照常同步")
+            self.assertIsNotNone(proxy_mod._report_partial(report), f"應回報 partial: {report}")
+            saved = node_a._load_vector_clocks().get("rules/pending_secret_xyz.md") or {}
+            self.assertIn("pending", saved, f"pending 紀錄必須保留: {saved}")
+            for text in (out_buf.getvalue(), err_buf.getvalue(), json.dumps(report, ensure_ascii=False)):
+                self.assertNotIn("pending_secret_xyz.md", text, "日誌與結果不得洩漏不可讀檔名")
+
+    def test_auto_sync_pass_updates_clears_source_unreadable_with_timestamp(self) -> None:
+        """P1-B：背景自動同步 _run_auto_sync_pass 必須更新並清除 manager.source_unreadable 且附 last_scan_at。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / "security").mkdir(parents=True, exist_ok=True)
+            (root / "memory").mkdir(parents=True, exist_ok=True)
+            (root / "skills").mkdir(parents=True, exist_ok=True)
+            mgr = proxy_mod.BackgroundP2PSyncManager(agents_home=root, layer1_lock=threading.Lock())
+            fake_daemon = mock.MagicMock()
+            fake_daemon.last_sync_stats = {
+                "source_unreadable": 1,
+                "source_unreadable_files": [{"path_hash": "a" * 64, "error_type": "PermissionError"}],
+            }
+            fake_daemon.sync_with_peer.return_value = True
+            fake_daemon.replay_engine.replay_all_journals.return_value = {}
+            fake_daemon.pairing_mgr.get_approved_devices.return_value = {"NODEB222": {"ip": "127.0.0.1", "port": 49201}}
+            fake_daemon._get_local_portable_manifest.return_value = {}
+
+            with (
+                mock.patch.object(mgr, "_load_group_specs", return_value=([{}], None)),
+                mock.patch.object(mgr, "_make_daemon", return_value=fake_daemon),
+            ):
+                mgr._run_auto_sync_pass()
+                self.assertEqual(mgr.source_unreadable.get("count"), 1, mgr.source_unreadable)
+                self.assertTrue(mgr.source_unreadable.get("last_scan_at"), mgr.source_unreadable)
+
+                fake_daemon.last_sync_stats = {"source_unreadable": 0, "source_unreadable_files": []}
+                mgr._run_auto_sync_pass()
+                self.assertEqual(mgr.source_unreadable.get("count"), 0, mgr.source_unreadable)
+                self.assertEqual(mgr.source_unreadable.get("files"), [], mgr.source_unreadable)
+                self.assertTrue(mgr.source_unreadable.get("last_scan_at"), mgr.source_unreadable)
+
+    def test_many_unreadable_files_bounded_and_truncated(self) -> None:
+        """容量上限：大量不可讀檔時逐檔清單必須有上限且帶 truncated 標示，總大小有界。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            rules = root / "rules"
+            rules.mkdir(parents=True, exist_ok=True)
+            for i in range(250):
+                (rules / f"f_{i:04d}.md").write_bytes(b"x\n")
+            node = _make_node(root, "NODEA111")
+
+            orig_read_bytes = Path.read_bytes
+
+            def deny_rules(path_self: Path):
+                if path_self.parent == rules:
+                    raise PermissionError(13, "denied")
+                return orig_read_bytes(path_self)
+
+            with mock.patch.object(Path, "read_bytes", autospec=True, side_effect=deny_rules):
+                node._get_local_portable_manifest(include_skills=False)
+
+            st = node.last_sync_stats
+            self.assertEqual(st.get("source_unreadable"), 250)
+            self.assertLessEqual(len(st.get("source_unreadable_files", [])), 100)
+            self.assertTrue(
+                st.get("source_unreadable_truncated") or st.get("truncated"),
+                f"超過上限時應有 truncated 標示: {list(st.keys())}",
+            )
+            self.assertLess(len(json.dumps(st).encode("utf-8")), 65536)
+
 
 if __name__ == "__main__":
     unittest.main()
