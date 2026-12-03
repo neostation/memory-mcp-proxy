@@ -363,6 +363,74 @@ class TestBug1112Adversarial(unittest.TestCase):
             mf = d._get_local_portable_manifest(include_skills=True)
             self.assertEqual(mf["rules/statfail.md"]["vc"], {"PEER2222": 5})
 
+    def test_apply_portable_systematic_fault_sweep(self) -> None:
+        """系統性逐次故障模擬掃描（k=1..N 單次故障與 (k, k+1) 連續兩次故障）：
+        攔截 _apply_portable_with_clock 期間對目標檔與時鐘檔的 Path.stat 與 os.replace，
+        驗證任何故障點後磁碟完整且重掃後 VC 不遺失也不倒退（在 8070cee 上必敗）。"""
+        import mesh.daemon as mesh_daemon
+
+        def run_case(fail_steps: set[int]) -> int:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td).resolve()
+                (root / "rules").mkdir(parents=True, exist_ok=True)
+                dest = root / "rules" / "sweep.md"
+                dest.write_text("old_local\n", encoding="utf-8")
+                d = self._make_daemon(root, fp="LOCAL111")
+                d._get_local_portable_manifest(include_skills=True)
+                old_rec = d._load_vector_clocks().get("rules/sweep.md")
+
+                orig_stat = Path.stat
+                orig_replace = mesh_daemon.os.replace
+                seq = [0]
+
+                def hook_stat(path_self: Path, *args, **kwargs):
+                    if path_self in (dest, d.vector_clock_file):
+                        seq[0] += 1
+                        if seq[0] in fail_steps:
+                            raise PermissionError(13, f"fault at stat #{seq[0]}")
+                    return orig_stat(path_self, *args, **kwargs)
+
+                def hook_replace(src, dst, *args, **kwargs):
+                    dst_p = Path(dst)
+                    if dst_p in (dest, d.vector_clock_file):
+                        seq[0] += 1
+                        if seq[0] in fail_steps:
+                            raise PermissionError(13, f"fault at replace #{seq[0]}")
+                    return orig_replace(src, dst, *args, **kwargs)
+
+                with (
+                    mock.patch.object(Path, "stat", autospec=True, side_effect=hook_stat),
+                    mock.patch.object(mesh_daemon.os, "replace", side_effect=hook_replace),
+                ):
+                    try:
+                        d._apply_portable_with_clock(
+                            "rules/sweep.md",
+                            b"remote_v2\n",
+                            {"PEER2222": 5},
+                            old_rec,
+                            dest,
+                            b"remote_v2\n",
+                            lambda fn: fn(),
+                        )
+                    except (PermissionError, OSError):
+                        pass
+
+                disk_content = dest.read_text(encoding="utf-8")
+                self.assertIn(disk_content, ("old_local\n", "remote_v2\n"), f"fail_steps={fail_steps}")
+                mf = d._get_local_portable_manifest(include_skills=True)
+                if disk_content == "remote_v2\n":
+                    self.assertEqual(mf["rules/sweep.md"]["vc"], {"PEER2222": 5}, f"fail_steps={fail_steps}")
+                else:
+                    self.assertEqual(mf["rules/sweep.md"]["vc"], {"LOCAL111": 1}, f"fail_steps={fail_steps}")
+                return seq[0]
+
+        total_calls = run_case(set())
+        self.assertGreater(total_calls, 2)
+        for k in range(1, total_calls + 1):
+            run_case({k})
+        for k in range(1, total_calls):
+            run_case({k, k + 1})
+
 
 if __name__ == "__main__":
     unittest.main()
