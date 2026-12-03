@@ -253,7 +253,7 @@ class TestBug13Adversarial(unittest.TestCase):
             }
             fake_daemon.sync_with_peer.return_value = True
             fake_daemon.replay_engine.replay_all_journals.return_value = {}
-            fake_daemon.pairing_mgr.get_approved_devices.return_value = {"NODEB222": {"ip": "127.0.0.1", "port": 49201}}
+            fake_daemon.pairing_mgr.get_approved_devices.return_value = {"NODEB222": {"ip": "127.0.0.1", "sync_port": 49201}}
             fake_daemon._get_local_portable_manifest.return_value = {}
 
             with (
