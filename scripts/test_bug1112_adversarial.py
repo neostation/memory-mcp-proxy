@@ -562,7 +562,7 @@ class TestBug1112Adversarial(unittest.TestCase):
                             b"remote_v2\n",
                             lambda fn: fn(),
                         )
-                    except (PermissionError, OSError):
+                    except (PermissionError, OSError, mesh_daemon.VectorClockConflictError):
                         pass
 
                 disk_content = dest.read_text(encoding="utf-8")
