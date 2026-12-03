@@ -968,6 +968,7 @@ class MeshDaemon:
             else:
                 next_vc = dict(vc)
             pending_written = False
+            final_write_started = False
             try:
                 if apply is not None:
                     clocks[rel_posix] = {**(previous or {"sha256": "", "vc": {}}),
@@ -977,8 +978,25 @@ class MeshDaemon:
                     pending_written = True
                     apply()
                 clocks[rel_posix] = {"sha256": new_sha, "vc": next_vc}
+                final_write_started = True
                 self._save_vector_clocks(clocks, must_exist=must_exist or apply is not None)
             except BaseException:
+                if apply is not None and final_write_started:
+                    # 不變條件：磁碟與時鐘不一致時必須保有 pending 供恢復。
+                    # 轉正可能已生效，即使呼叫拋錯也不能再回復目標檔；
+                    # 讀回實際狀態，若暫時無法讀取，同樣維持原狀等待重掃。
+                    try:
+                        observed = self._load_vector_clocks().get(rel_posix)
+                    except Exception:
+                        observed = None
+                    if observed is not None and observed not in (
+                        {"sha256": new_sha, "vc": next_vc},
+                        {**(previous or {"sha256": "", "vc": {}}),
+                         "pending": {"sha256": new_sha, "vc": next_vc,
+                                     "previous_missing": previous is None}},
+                    ):
+                        raise VectorClockConflictError("vector_clock_changed")
+                    raise
                 if rollback is not None:
                     rollback()
                 if pending_written:
