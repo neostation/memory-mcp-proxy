@@ -325,6 +325,44 @@ class TestBug1112Adversarial(unittest.TestCase):
             with self.assertRaises(Exception):
                 d._update_vector_clock_record("rules/p.md", b"stale_remote\n", {"CLI22222": 1})
 
+    def test_post_replace_stat_permission_error_preserves_pending_and_remote_vc(self) -> None:
+        """失敗條件：若 _apply_portable_with_clock 成功 replace 後 dest_file.stat() 拋 PermissionError，
+        卻清除 pending 並恢復舊時鐘，重掃會把遠端內容當本機新變更而遺失遠端 VC（在 8070cee 上失敗）。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / "rules").mkdir(parents=True, exist_ok=True)
+            dest = root / "rules" / "statfail.md"
+            dest.write_text("old_local\n", encoding="utf-8")
+            d = self._make_daemon(root, fp="LOCAL111")
+            d._get_local_portable_manifest(include_skills=True)
+            old_rec = d._load_vector_clocks().get("rules/statfail.md")
+
+            orig_stat = Path.stat
+            inject_armed = [False]
+            injected = [False]
+
+            def flaky_stat(path_self: Path, *args, **kwargs):
+                if inject_armed[0] and not injected[0] and path_self == dest:
+                    injected[0] = True
+                    raise PermissionError(13, "simulated post-replace stat denied")
+                return orig_stat(path_self, *args, **kwargs)
+
+            def checked_apply(replace_fn):
+                replace_fn()
+                inject_armed[0] = True
+
+            with mock.patch.object(Path, "stat", autospec=True, side_effect=flaky_stat):
+                try:
+                    d._apply_portable_with_clock(
+                        "rules/statfail.md", b"remote_v2\n", {"PEER2222": 5}, old_rec, dest, b"remote_v2\n", checked_apply
+                    )
+                except PermissionError:
+                    pass
+
+            self.assertEqual(dest.read_text(encoding="utf-8"), "remote_v2\n")
+            mf = d._get_local_portable_manifest(include_skills=True)
+            self.assertEqual(mf["rules/statfail.md"]["vc"], {"PEER2222": 5})
+
 
 if __name__ == "__main__":
     unittest.main()
