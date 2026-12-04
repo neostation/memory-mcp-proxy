@@ -11,6 +11,7 @@ memory/journal.py - 裝置隔離的 Append-Only 增量記憶日誌管理器
 
 from __future__ import annotations
 
+import errno
 import os
 import sys
 import json
@@ -36,6 +37,11 @@ except ImportError:  # pragma: no cover - Windows 專用
 
 
 _WINDOWS_LOCK_TIMEOUT = 10.0  # 與 LK_LOCK 的 10 次×1 秒相同的總逾時
+# msvcrt.locking(LK_NBLCK) 遇到他人持鎖時拋出的錯誤碼
+_LOCK_CONTENTION_ERRNOS = frozenset(
+    code for code in (getattr(errno, name, None) for name in ("EACCES", "EDEADLOCK", "EDEADLK"))
+    if code is not None
+)
 
 
 def _msvcrt_lock_with_backoff(fd: int, *, timeout: float = _WINDOWS_LOCK_TIMEOUT,
@@ -51,8 +57,9 @@ def _msvcrt_lock_with_backoff(fd: int, *, timeout: float = _WINDOWS_LOCK_TIMEOUT
         try:
             locking(fd, nb_flag, 1)
             return
-        except OSError:
-            if _monotonic() >= deadline:
+        except OSError as exc:
+            # 只有鎖競爭（EACCES／EDEADLOCK）才重試；無效描述符、I/O 錯誤等立即拋出
+            if exc.errno not in _LOCK_CONTENTION_ERRNOS or _monotonic() >= deadline:
                 raise
             _sleep(delay)
             delay = min(delay * 2, 0.05)
