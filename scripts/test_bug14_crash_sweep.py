@@ -65,35 +65,57 @@ def _check_pre_recovery_invariant(
         tc.assertEqual(rec.get("sha256"), hashlib.sha256(pre_disk).hexdigest()[:16], f"{ctx}: rec={rec}")
 
 
-def _assert_no_new_sha_without_pending(
+def _assert_strict_clock_contract(
     tc: unittest.TestCase,
     d: MeshDaemon,
     dest: Path,
     rel: str,
-    new_bytes: bytes,
-    new_sha: str,
-    *,
-    require_clock_entry: bool,
     ctx: str,
 ) -> None:
-    """驗證當目標檔尚未成為新內容時，在無 pending 狀態下實際時鐘檔絕不能轉為新 sha。"""
-    vc_path = d.vector_clock_file
-    if require_clock_entry:
-        tc.assertTrue(vc_path.exists(), f"{ctx}: 時鐘檔不存在: {vc_path}")
-    if not vc_path.exists():
+    """統一嚴格不變條件（所有案例無條件執行、不得提前返回）：
+    - 若 disp 存在，則必有 pending
+    - 無 pending：(時鐘有 rel 紀錄) ⇔ (目標檔存在)，且存在時紀錄 sha256 == normalize(磁碟內容)[:16]
+    - 有 pending：磁碟內容 sha ∈ {紀錄 sha（previous_missing 為真時改為「檔案不存在」）, pending.sha256}
+    """
+    vc_data = (
+        json.loads(d.vector_clock_file.read_text(encoding="utf-8"))
+        if d.vector_clock_file.exists()
+        else {}
+    )
+    has_rec = rel in vc_data
+    rec = vc_data.get(rel) or {}
+    disps = list(dest.parent.glob(f".{dest.name}.mesh-disp-*.tmp"))
+    if disps:
+        tc.assertIn("pending", rec, f"{ctx}: disp 存在但時鐘無 pending: disps={disps}, rec={rec}")
+
+    def _norm_sha(raw: bytes) -> str:
+        return hashlib.sha256(mesh_daemon._normalize_portable_bytes_for_sync(rel, raw)).hexdigest()[:16]
+
+    if "pending" not in rec:
+        tc.assertEqual(
+            has_rec,
+            dest.exists(),
+            f"{ctx}: 無 pending 時 (時鐘有紀錄={has_rec}) != (目標檔存在={dest.exists()})",
+        )
+        if dest.exists():
+            disk_sha = _norm_sha(dest.read_bytes())
+            tc.assertEqual(rec.get("sha256"), disk_sha, f"{ctx}: 無 pending 但 sha 不符: rec={rec}, disk_sha={disk_sha}")
         return
-    vc_data = json.loads(vc_path.read_text(encoding="utf-8"))
-    if require_clock_entry:
-        tc.assertIn(rel, vc_data, f"{ctx}: 時鐘檔缺少 {rel}: keys={list(vc_data.keys())}")
-    if rel not in vc_data:
-        return
-    rec = vc_data[rel]
-    dest_is_new = dest.exists() and dest.read_bytes() == new_bytes
-    if "pending" not in rec and not dest_is_new:
-        tc.assertNotEqual(
-            rec.get("sha256"),
-            new_sha,
-            f"{ctx}: 目標非新內容且無 pending 卻轉為新 sha: rec={rec}",
+
+    pend = rec["pending"]
+    prev_missing = bool(pend.get("previous_missing"))
+    allowed_shas = {pend.get("sha256")} if prev_missing else {rec.get("sha256"), pend.get("sha256")}
+    if dest.exists():
+        disk_sha = _norm_sha(dest.read_bytes())
+        tc.assertIn(disk_sha, allowed_shas, f"{ctx}: 有 pending 但磁碟 sha={disk_sha} 不在允許集合 {allowed_shas}")
+    elif disps:
+        tc.assertEqual(len(disps), 1, f"{ctx}: 發現多個 disp: {disps}")
+        disp_sha = _norm_sha(disps[0].read_bytes())
+        tc.assertIn(disp_sha, allowed_shas, f"{ctx}: 有 pending 但 disp sha={disp_sha} 不在允許集合 {allowed_shas}")
+    else:
+        tc.assertTrue(
+            prev_missing,
+            f"{ctx}: 有 pending 且目標與 disp 皆不存在，但 previous_missing 為假: rec={rec}",
         )
 
 
@@ -533,14 +555,11 @@ class TestBug14CrashSweep(unittest.TestCase):
                         self.assertEqual(report["applied"], 0, f"entry {scenario} fail_at={fail_at} 不應 applied")
                         self.assertEqual(report["failed_count"], 1, f"entry {scenario} fail_at={fail_at} 應 failed_count=1")
                         _check_pre_recovery_invariant(self, dest, d, "AGENTS.md", allowed, f"entry {scenario} k={fail_at}")
-                        _assert_no_new_sha_without_pending(
+                        _assert_strict_clock_contract(
                             self,
                             d,
                             dest,
                             "AGENTS.md",
-                            b"remote\n",
-                            new_sha,
-                            require_clock_entry=(scenario == "existing"),
                             ctx=f"entry {scenario} k={fail_at}",
                         )
                         d._get_local_portable_manifest(include_skills=False)
@@ -614,14 +633,11 @@ class TestBug14CrashSweep(unittest.TestCase):
                     if fail_at is not None:
                         self.assertEqual(rb_injected[0], 1, f"entry rb {scenario} fail_at={fail_at} 未觸發回滾注入")
                     _check_pre_recovery_invariant(self, dest, d, "AGENTS.md", allowed, f"entry rb {scenario} k={fail_at}")
-                    _assert_no_new_sha_without_pending(
+                    _assert_strict_clock_contract(
                         self,
                         d,
                         dest,
                         "AGENTS.md",
-                        b"remote\n",
-                        new_sha,
-                        require_clock_entry=(scenario == "existing"),
                         ctx=f"entry rb {scenario} k={fail_at}",
                     )
                     d._get_local_portable_manifest(include_skills=False)
@@ -635,29 +651,56 @@ class TestBug14CrashSweep(unittest.TestCase):
                     run_entry_rb(k, mode)
 
     def test_clock_new_sha_without_pending_self_check(self) -> None:
-        """反向自我測試：故意把實際時鐘檔改成新 sha 且無 pending，確認檢查必定失敗。"""
+        """反向自我測試：驗證無 pending sha 不符、無 pending 紀錄存在而檔案不存在、有 pending 磁碟兩者皆非，皆須失敗。"""
+        old_sha = hashlib.sha256(b"old\n").hexdigest()[:16]
+        new_sha = hashlib.sha256(b"remote\n").hexdigest()[:16]
+
+        # 1. 無 pending 但 sha 不符
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
             dest = root / "AGENTS.md"
             dest.write_bytes(b"old\n")
             d = _make_daemon(root)
-            new_sha = hashlib.sha256(b"remote\n").hexdigest()[:16]
             d.vector_clock_file.parent.mkdir(parents=True, exist_ok=True)
             d.vector_clock_file.write_text(
                 json.dumps({"AGENTS.md": {"sha256": new_sha, "vc": {"LOCAL111": 2}}}),
                 encoding="utf-8",
             )
             with self.assertRaises(AssertionError):
-                _assert_no_new_sha_without_pending(
-                    self,
-                    d,
-                    dest,
-                    "AGENTS.md",
-                    b"remote\n",
-                    new_sha,
-                    require_clock_entry=True,
-                    ctx="self_check_bad_clock",
-                )
+                _assert_strict_clock_contract(self, d, dest, "AGENTS.md", "self_check_sha_mismatch")
+
+        # 2. 無 pending 但紀錄存在而檔案不存在
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            dest = root / "AGENTS.md"
+            d = _make_daemon(root)
+            d.vector_clock_file.parent.mkdir(parents=True, exist_ok=True)
+            d.vector_clock_file.write_text(
+                json.dumps({"AGENTS.md": {"sha256": old_sha, "vc": {"LOCAL111": 1}}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(AssertionError):
+                _assert_strict_clock_contract(self, d, dest, "AGENTS.md", "self_check_record_without_file")
+
+        # 3. 有 pending 但磁碟內容兩者皆非
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            dest = root / "AGENTS.md"
+            dest.write_bytes(b"corrupted\n")
+            d = _make_daemon(root)
+            d.vector_clock_file.parent.mkdir(parents=True, exist_ok=True)
+            d.vector_clock_file.write_text(
+                json.dumps({
+                    "AGENTS.md": {
+                        "sha256": old_sha,
+                        "vc": {"LOCAL111": 1},
+                        "pending": {"sha256": new_sha, "vc": {"LOCAL111": 1, "PEER": 5}, "previous_missing": False},
+                    }
+                }),
+                encoding="utf-8",
+            )
+            with self.assertRaises(AssertionError):
+                _assert_strict_clock_contract(self, d, dest, "AGENTS.md", "self_check_pending_bad_disk")
 
 
 if __name__ == "__main__":
