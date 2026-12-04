@@ -488,8 +488,30 @@ def _preserve_displaced(disp: Path, dest: Path) -> Path:
     raise FileExistsError("無法建立本機衝突副本")
 
 
-def _finalize_displaced(disp: Path, dest: Path, expected: bytes) -> None:
-    """BUG-14：移走的舊檔在刪除前再驗證一次；內容仍為預期才刪除，否則保留為本機衝突副本。"""
+_DISPLACED_KEEP_SECONDS = 7 * 86400
+
+
+def _prune_displaced_archive(archive: Path) -> None:
+    """清除保留區中超過保留期限的舊檔（盡力而為）。"""
+    try:
+        entries = list(archive.iterdir())
+    except OSError:
+        return
+    cutoff = time.time() - _DISPLACED_KEEP_SECONDS
+    for entry in entries:
+        try:
+            if not entry.is_symlink() and entry.is_file() and entry.stat().st_mtime < cutoff:
+                entry.unlink()
+        except OSError:
+            pass
+
+
+def _finalize_displaced(disp: Path, dest: Path, expected: bytes, archive: Optional[Path] = None) -> None:
+    """BUG-14：處理移走的舊檔。
+    內容已不是預期舊版（移走期間被寫入）→ 保留為使用者可見的本機衝突副本。
+    內容仍為預期 → 不直接刪除，而是改名搬到保留區（archive，同一檔案系統）：
+    若仍有程式透過已開啟的控制代碼寫入，資料落在同一個 inode，搬移後仍可找回，不會因刪除而遺失。
+    保留區無法使用（未提供或跨檔案系統）時才退回刪除。"""
     try:
         current = disp.read_bytes()
     except FileNotFoundError:
@@ -497,23 +519,37 @@ def _finalize_displaced(disp: Path, dest: Path, expected: bytes) -> None:
     if disp.is_symlink() or current != expected:
         _preserve_displaced(disp, dest)
         return
+    if archive is not None:
+        try:
+            _mkdir_durable(archive)
+            kept = archive / f"{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}-{dest.name}"
+            os.rename(str(disp), str(kept))
+            _fsync_dir(archive)
+            _prune_displaced_archive(archive)
+            return
+        except OSError as exc:
+            if getattr(exc, "errno", None) != errno.EXDEV and disp.exists():
+                raise
+            if not disp.exists():
+                return
     disp.unlink()
 
 
-def _restore_displaced(disp: Path, dest: Path, expected: bytes) -> None:
+def _restore_displaced(disp: Path, dest: Path, expected: bytes, archive: Optional[Path] = None) -> None:
     """BUG-14：把移走的檔搬回原位，不覆蓋期間出現的新 dest；
     若 dest 已被他人重建，disp 依內容決定刪除（仍為預期舊版）或保留為衝突副本。"""
     try:
         _link_no_clobber(disp, dest)
     except FileExistsError:
-        _finalize_displaced(disp, dest, expected)
+        _finalize_displaced(disp, dest, expected, archive)
         _fsync_dir(dest.parent)
         return
     disp.unlink()
     _fsync_dir(dest.parent)
 
 
-def _install_no_clobber(staged: Path, dest: Path, expected_old: Optional[bytes], disp: Path) -> None:
+def _install_no_clobber(staged: Path, dest: Path, expected_old: Optional[bytes], disp: Path,
+                        archive: Optional[Path] = None) -> None:
     """BUG-14 方案 A：以「移走 → 驗證 → 不覆蓋安裝」取代直接 os.replace，
     使用者在檢查與替換之間的存檔（原地寫入、原子改名儲存、經已開啟控制代碼寫入）都不會被覆蓋。
 
@@ -532,15 +568,17 @@ def _install_no_clobber(staged: Path, dest: Path, expected_old: Optional[bytes],
     # 1. 移走：之後 dest 路徑暫時不存在（實測 p50 約 0.4–0.7 ms）
     _retry_on_permission_error(lambda: os.replace(str(dest), str(disp)))
     try:
+        # DUR-01：disp 的檔名先持久，斷電後 pending 恢復一定找得到舊內容
+        _fsync_dir(dest.parent)
         # 2. 驗證：移走的必須仍是預期的舊版（同一路徑被原子改名儲存或原地改寫都會不符）
         if disp.is_symlink() or disp.read_bytes() != expected_old:
-            _restore_displaced(disp, dest, expected_old)
+            _restore_displaced(disp, dest, expected_old, archive)
             raise VectorClockConflictError("portable_file_changed")
         # 3. 不覆蓋安裝：空檔期間使用者建立了新檔 → 保留使用者檔
         try:
             _link_no_clobber(staged, dest)
         except FileExistsError:
-            _finalize_displaced(disp, dest, expected_old)
+            _finalize_displaced(disp, dest, expected_old, archive)
             _fsync_dir(dest.parent)
             raise VectorClockConflictError("portable_file_changed") from None
     except VectorClockConflictError:
@@ -549,29 +587,30 @@ def _install_no_clobber(staged: Path, dest: Path, expected_old: Optional[bytes],
         # 其他失敗（例如檔案系統不支援 link）：盡力把舊檔搬回，再拋出原錯誤
         if disp.exists() and not dest.exists():
             try:
-                _restore_displaced(disp, dest, expected_old)
+                _restore_displaced(disp, dest, expected_old, archive)
             except OSError:
                 pass  # 搬回失敗時 disp 仍在，pending 恢復流程會處理
         raise
-    # 4. 刪除前再驗證：移走期間經已開啟控制代碼寫入的內容會落在 disp，須保留
-    _finalize_displaced(disp, dest, expected_old)
+    # 4. 收尾：移走期間經已開啟控制代碼寫入的內容會落在 disp，保留為衝突副本或搬到保留區，不刪除
+    _finalize_displaced(disp, dest, expected_old, archive)
     _fsync_dir(dest.parent)
 
 
-def _remove_no_clobber(dest: Path, expected: bytes, disp: Path) -> None:
+def _remove_no_clobber(dest: Path, expected: bytes, disp: Path, archive: Optional[Path] = None) -> None:
     """BUG-14：回滾刪除剛安裝的新檔時，同樣先移走再驗證，避免刪掉使用者在其後的修改。"""
     if dest.is_symlink():
         raise VectorClockConflictError("portable_rollback_changed")
     _retry_on_permission_error(lambda: os.replace(str(dest), str(disp)))
     try:
+        _fsync_dir(dest.parent)
         ok = not disp.is_symlink() and disp.read_bytes() == expected
     except BaseException:
-        _restore_displaced(disp, dest, expected)
+        _restore_displaced(disp, dest, expected, archive)
         raise
     if not ok:
-        _restore_displaced(disp, dest, expected)
+        _restore_displaced(disp, dest, expected, archive)
         raise VectorClockConflictError("portable_rollback_changed")
-    _finalize_displaced(disp, dest, expected)
+    _finalize_displaced(disp, dest, expected, archive)
     _fsync_dir(dest.parent)
 
 
@@ -1026,6 +1065,11 @@ class MeshDaemon:
             self._save_vector_clocks(clocks, must_exist=True)
         return unreadable
 
+    @property
+    def _displaced_archive(self) -> Path:
+        """BUG-14：被移走舊檔的保留區（與同步根目錄同一檔案系統；保留 7 天）。"""
+        return self.memory_root / "backups" / "displaced"
+
     def _recover_displaced(self, rel: str, path: Path, record: Mapping[str, Any], pending: Mapping[str, Any]) -> None:
         """BUG-14：持有時鐘鎖時處理崩潰遺留的移走檔（disp 存在 ⇒ pending 存在）。
         - 目標不存在（崩潰於移走後、安裝前）：不覆蓋地搬回，之後依磁碟內容照常判定 pending。
@@ -1041,7 +1085,7 @@ class MeshDaemon:
             raw = disp.read_bytes()
             sha = hashlib.sha256(_normalize_portable_bytes_for_sync(rel, raw)).hexdigest()[:16]
             if sha in (record.get("sha256"), pending["sha256"]):
-                disp.unlink()
+                _finalize_displaced(disp, path, raw, self._displaced_archive)
             else:
                 _preserve_displaced(disp, path)
             _fsync_dir(path.parent)
@@ -1383,7 +1427,7 @@ class MeshDaemon:
                 def replace():
                     # replace 可能成功後才拋錯；進入前即記錄不確定狀態。
                     replace_started[0] = True
-                    _install_no_clobber(commit.staged, dest_file, previous_bytes, disp)
+                    _install_no_clobber(commit.staged, dest_file, previous_bytes, disp, self._displaced_archive)
                     installed[0] = _cache_file_signature(dest_file.stat())
                 checked_apply(replace)
             def rollback():
@@ -1403,9 +1447,9 @@ class MeshDaemon:
                 # BUG-14：回滾同樣「移走 → 驗證 → 不覆蓋安裝／刪除」，不覆蓋使用者在安裝後的修改
                 try:
                     if restore is None:
-                        _remove_no_clobber(dest_file, final_bytes, disp)
+                        _remove_no_clobber(dest_file, final_bytes, disp, self._displaced_archive)
                     else:
-                        _install_no_clobber(restore.staged, dest_file, final_bytes, disp)
+                        _install_no_clobber(restore.staged, dest_file, final_bytes, disp, self._displaced_archive)
                 except VectorClockConflictError:
                     raise VectorClockConflictError("portable_rollback_changed") from None
                 try:
