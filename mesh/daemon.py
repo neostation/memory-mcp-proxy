@@ -1231,6 +1231,13 @@ class MeshDaemon:
                 _cleanup_stale_portable_tmp(candidate)
         except OSError as exc:
             record_failure(".", exc)
+        # BUG-14：pending 恢復（含把崩潰遺留的 disp 搬回原位）必須在收集掃描目標之前，
+        # 否則被搬回的頂層檔案不會出現在這次清單中。
+        pending = {}
+        local_fp = self.pairing_mgr.local_fingerprint.upper()
+        with journal_append_lock(self.vector_clock_file):
+            expected_clocks = self._load_vector_clocks()
+            blocked_pending = self._recover_pending_clocks(expected_clocks, record_failure)
         manifest: dict[str, dict[str, Any]] = {}
         targets: list[Path] = []
         for top in _PORTABLE_TOP_FILES:
@@ -1253,11 +1260,6 @@ class MeshDaemon:
             except OSError as exc:
                 record_failure(prefix, exc)
 
-        pending = {}
-        local_fp = self.pairing_mgr.local_fingerprint.upper()
-        with journal_append_lock(self.vector_clock_file):
-            expected_clocks = self._load_vector_clocks()
-            blocked_pending = self._recover_pending_clocks(expected_clocks, record_failure)
 
         def _record_entry(rel: str, sha: str, mtime_sec: int, fp: Path, signature: tuple) -> None:
             pending[rel] = (sha, mtime_sec, fp, signature)
