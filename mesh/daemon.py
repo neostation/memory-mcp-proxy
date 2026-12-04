@@ -1991,7 +1991,7 @@ class MeshDaemon:
             try:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 sock.bind(("0.0.0.0", self.sync_port))
-                sock.listen(5)
+                sock.listen(32)  # ARCH-02：backlog 大於排隊上限 16，突發連線由上限邏輯拒絕而非核心 RST
                 sock.settimeout(1.0)
             except Exception as e:
                 sock.close()
