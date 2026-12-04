@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -62,6 +63,38 @@ def _check_pre_recovery_invariant(
     tc.assertIn(pre_disk, allowed_contents, f"{ctx}: pre_disk={pre_disk!r}")
     if "pending" not in rec:
         tc.assertEqual(rec.get("sha256"), hashlib.sha256(pre_disk).hexdigest()[:16], f"{ctx}: rec={rec}")
+
+
+def _assert_no_new_sha_without_pending(
+    tc: unittest.TestCase,
+    d: MeshDaemon,
+    dest: Path,
+    rel: str,
+    new_bytes: bytes,
+    new_sha: str,
+    *,
+    require_clock_entry: bool,
+    ctx: str,
+) -> None:
+    """驗證當目標檔尚未成為新內容時，在無 pending 狀態下實際時鐘檔絕不能轉為新 sha。"""
+    vc_path = d.vector_clock_file
+    if require_clock_entry:
+        tc.assertTrue(vc_path.exists(), f"{ctx}: 時鐘檔不存在: {vc_path}")
+    if not vc_path.exists():
+        return
+    vc_data = json.loads(vc_path.read_text(encoding="utf-8"))
+    if require_clock_entry:
+        tc.assertIn(rel, vc_data, f"{ctx}: 時鐘檔缺少 {rel}: keys={list(vc_data.keys())}")
+    if rel not in vc_data:
+        return
+    rec = vc_data[rel]
+    dest_is_new = dest.exists() and dest.read_bytes() == new_bytes
+    if "pending" not in rec and not dest_is_new:
+        tc.assertNotEqual(
+            rec.get("sha256"),
+            new_sha,
+            f"{ctx}: 目標非新內容且無 pending 卻轉為新 sha: rec={rec}",
+        )
 
 
 class TestBug14CrashSweep(unittest.TestCase):
@@ -146,19 +179,32 @@ class TestBug14CrashSweep(unittest.TestCase):
                     self.assertEqual(trig, {k}, f"{scenario} k={k}, mode={mode} 未觸發")
 
             reachable_pairs = 0
-            for k in range(1, total):
+            unreachable_pairs = 0
+            for i in range(1, total):
                 for m1 in ("before", "after"):
-                    _, _, post_first = run_case({k: m1})
-                    for m2 in ("before", "after"):
-                        if (m1, m2) == ("before", "before"):
-                            continue
-                        if (k + 1) in post_first:
-                            reachable_pairs += 1
-                            _, trig, _ = run_case({k: m1, k + 1: m2})
-                            self.assertEqual(trig, {k, k + 1}, f"{scenario} 可達組合 k={k}, modes={(m1, m2)} 未兩點皆觸發: {trig}")
-                        else:
-                            with self.subTest(scenario=scenario, k=k, modes=(m1, m2), skipped_unreachable=True):
-                                pass
+                    _, _, post_first = run_case({i: m1})
+                    for j in range(i + 1, total + 1):
+                        for m2 in ("before", "after"):
+                            if j in post_first:
+                                reachable_pairs += 1
+                                _, trig, _ = run_case({i: m1, j: m2})
+                                self.assertEqual(
+                                    trig,
+                                    {i, j},
+                                    f"{scenario} 可達組合 i={i}, j={j}, modes={(m1, m2)} 未兩點皆觸發: {trig}",
+                                )
+                            else:
+                                unreachable_pairs += 1
+                                with self.subTest(
+                                    scenario=scenario,
+                                    i=i,
+                                    j=j,
+                                    modes=(m1, m2),
+                                    skipped_unreachable=True,
+                                ):
+                                    pass
+            expected_total_pairs = (total * (total - 1) // 2) * 4
+            self.assertEqual(reachable_pairs + unreachable_pairs, expected_total_pairs)
             self.assertGreater(reachable_pairs, 0, f"{scenario} 至少應有一組可達混合故障")
 
     def test_rollback_path_fault_and_crash_sweep(self) -> None:
@@ -487,15 +533,16 @@ class TestBug14CrashSweep(unittest.TestCase):
                         self.assertEqual(report["applied"], 0, f"entry {scenario} fail_at={fail_at} 不應 applied")
                         self.assertEqual(report["failed_count"], 1, f"entry {scenario} fail_at={fail_at} 應 failed_count=1")
                         _check_pre_recovery_invariant(self, dest, d, "AGENTS.md", allowed, f"entry {scenario} k={fail_at}")
-                        vc_path = root / "memory" / "vector_clocks.json"
-                        if vc_path.exists():
-                            vc_data = json.loads(vc_path.read_text(encoding="utf-8"))
-                            if "AGENTS.md" not in vc_data.get("pending_apply", {}):
-                                rec = vc_data.get("files", {}).get("AGENTS.md", {})
-                                self.assertNotEqual(
-                                    rec.get("sha256"), new_sha,
-                                    f"entry {scenario} k={fail_at} 無 pending 卻轉為新 sha",
-                                )
+                        _assert_no_new_sha_without_pending(
+                            self,
+                            d,
+                            dest,
+                            "AGENTS.md",
+                            b"remote\n",
+                            new_sha,
+                            require_clock_entry=(scenario == "existing"),
+                            ctx=f"entry {scenario} k={fail_at}",
+                        )
                         d._get_local_portable_manifest(include_skills=False)
                         self.assertEqual(list(root.glob(".AGENTS.md.mesh-disp-*.tmp")), [])
                     else:
@@ -567,15 +614,16 @@ class TestBug14CrashSweep(unittest.TestCase):
                     if fail_at is not None:
                         self.assertEqual(rb_injected[0], 1, f"entry rb {scenario} fail_at={fail_at} 未觸發回滾注入")
                     _check_pre_recovery_invariant(self, dest, d, "AGENTS.md", allowed, f"entry rb {scenario} k={fail_at}")
-                    vc_path = root / "memory" / "vector_clocks.json"
-                    if vc_path.exists():
-                        vc_data = json.loads(vc_path.read_text(encoding="utf-8"))
-                        if "AGENTS.md" not in vc_data.get("pending_apply", {}):
-                            rec = vc_data.get("files", {}).get("AGENTS.md", {})
-                            self.assertNotEqual(
-                                rec.get("sha256"), new_sha,
-                                f"entry rb {scenario} k={fail_at} 無 pending 卻轉為新 sha",
-                            )
+                    _assert_no_new_sha_without_pending(
+                        self,
+                        d,
+                        dest,
+                        "AGENTS.md",
+                        b"remote\n",
+                        new_sha,
+                        require_clock_entry=(scenario == "existing"),
+                        ctx=f"entry rb {scenario} k={fail_at}",
+                    )
                     d._get_local_portable_manifest(include_skills=False)
                     self.assertEqual(list(root.glob(".AGENTS.md.mesh-disp-*.tmp")), [])
                     return seq[0]
@@ -585,6 +633,31 @@ class TestBug14CrashSweep(unittest.TestCase):
             for k in range(1, rb_total + 1):
                 for mode in ("before", "after"):
                     run_entry_rb(k, mode)
+
+    def test_clock_new_sha_without_pending_self_check(self) -> None:
+        """反向自我測試：故意把實際時鐘檔改成新 sha 且無 pending，確認檢查必定失敗。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            dest = root / "AGENTS.md"
+            dest.write_bytes(b"old\n")
+            d = _make_daemon(root)
+            new_sha = hashlib.sha256(b"remote\n").hexdigest()[:16]
+            d.vector_clock_file.parent.mkdir(parents=True, exist_ok=True)
+            d.vector_clock_file.write_text(
+                json.dumps({"AGENTS.md": {"sha256": new_sha, "vc": {"LOCAL111": 2}}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(AssertionError):
+                _assert_no_new_sha_without_pending(
+                    self,
+                    d,
+                    dest,
+                    "AGENTS.md",
+                    b"remote\n",
+                    new_sha,
+                    require_clock_entry=True,
+                    ctx="self_check_bad_clock",
+                )
 
 
 if __name__ == "__main__":
