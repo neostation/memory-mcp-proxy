@@ -403,19 +403,21 @@ def _mkdir_durable(directory: Path) -> None:
     以「本行程已確認持久的目錄身分」判斷，而非看目錄是否存在：
     上層 fsync 失敗（例如 EIO）時不記入，下次重新 fsync；並行建立各自確認；
     目錄被刪除或改名後在同一路徑重建，身分不同，會重新做屏障。
-    每個行程第一次遇到某目錄時，會對其尚未確認的祖先各做一次一般 fsync（成本很低）。
+    每次呼叫都逐層 stat 到根目錄；只對尚未確認的層做一般 fsync（成本很低）。
     Windows 無目錄 fsync（見 _fsync_dir），只建立目錄。"""
     directory.mkdir(parents=True, exist_ok=True)
     if os.name == "nt":
         return
+    # 每次都檢查到根目錄（每層一次 stat），不因某層已確認就停止：
+    # 外部重建祖先後把子目錄移回原路徑時，子目錄身分不變，但新祖先仍需要屏障。
     chain = []
     probe = directory
     while probe != probe.parent:
         ident = _dir_identity(probe)
         with _durable_dirs_lock:
-            if ident in _durable_dirs:
-                break
-        chain.append(ident)
+            confirmed = ident in _durable_dirs
+        if not confirmed:
+            chain.append(ident)
         probe = probe.parent
     for ident in reversed(chain):  # 由上而下：上層目錄項目先持久，再處理下一層
         _fsync_dir(Path(ident[0]).parent)
