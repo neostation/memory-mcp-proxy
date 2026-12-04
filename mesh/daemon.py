@@ -2268,11 +2268,19 @@ class MeshDaemon:
         self.last_sync_stats = self._empty_stats()
         self.is_running = True
         self._serve_once_mode = True
-        self._server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._server_sock.bind(("0.0.0.0", self.sync_port))
-        self._server_sock.listen(5)
-        self._server_sock.settimeout(0.5)
+        # ARCH-02：持有自己的 socket 區域參照；stop() 會在鎖下把共用參照清為 None，
+        # 這裡不再經由 self._server_sock 存取，避免 AttributeError。
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("0.0.0.0", self.sync_port))
+            sock.listen(5)
+            sock.settimeout(0.5)
+        except Exception:
+            sock.close()
+            raise
+        with self._server_sock_lock:
+            self._server_sock = sock
 
         t_disc = threading.Thread(target=self._run_discovery_listener, daemon=True)
         t_disc.start()
@@ -2293,7 +2301,7 @@ class MeshDaemon:
                 if grace_deadline is not None and time.time() >= grace_deadline:
                     break
                 try:
-                    conn, addr = self._server_sock.accept()
+                    conn, addr = sock.accept()
                     self._handle_sync_client(conn, addr)
                     handled = True
                     role = "server"
@@ -2303,6 +2311,9 @@ class MeshDaemon:
                     continue
                 except socket.timeout:
                     pass
+                except OSError:
+                    # socket 已被 stop() 關閉：結束接收窗口
+                    break
 
                 now = time.time()
                 if (candidates or probe_ips) and (now - last_probe) >= 1.5:
@@ -2335,6 +2346,10 @@ class MeshDaemon:
                         break
         finally:
             self.stop()
+            try:
+                sock.close()
+            except OSError:
+                pass
         return handled, role
 
     def handle_discovered_peer(self, peer_ip: str, peer_port: int, peer_fp: str):
