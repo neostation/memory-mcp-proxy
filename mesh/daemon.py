@@ -2558,13 +2558,12 @@ class MeshDaemon:
             generation = self._server_generation
 
         server_ready = threading.Event()
-        t_server = threading.Thread(target=self._run_sync_server, args=(generation, server_ready), daemon=True)
         disc_ready = threading.Event()
-        t_disc = threading.Thread(target=self._run_discovery_listener, args=(generation, disc_ready), daemon=True)
-        t_hb = threading.Thread(target=self._run_heartbeat_loop, args=(generation,), daemon=True)
-
-        self._threads = [t_server, t_disc, t_hb]
         try:
+            t_server = threading.Thread(target=self._run_sync_server, args=(generation, server_ready), daemon=True)
+            t_disc = threading.Thread(target=self._run_discovery_listener, args=(generation, disc_ready), daemon=True)
+            t_hb = threading.Thread(target=self._run_heartbeat_loop, args=(generation,), daemon=True)
+            self._threads = [t_server, t_disc, t_hb]
             for t in self._threads:
                 t.start()
         except Exception:
@@ -2611,10 +2610,11 @@ class MeshDaemon:
             self.is_running = False
             sock, self._server_sock = self._server_sock, None
             udp, self._udp_sock = self._udp_sock, None
-        for owned in (sock, udp):
-            if owned:
-                try:
-                    owned.close()
-                except OSError:
-                    pass
+            # 在鎖內關閉：stop() 返回前埠已釋放，緊接著的 start() 不會因舊 socket 仍佔用而綁定失敗
+            for owned in (sock, udp):
+                if owned:
+                    try:
+                        owned.close()
+                    except OSError:
+                        pass
         print("🛑 [MeshDaemon] 守護程序已安全停止。")
