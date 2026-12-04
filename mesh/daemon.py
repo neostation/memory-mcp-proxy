@@ -491,16 +491,27 @@ def _preserve_displaced(disp: Path, dest: Path) -> Path:
 _DISPLACED_KEEP_SECONDS = 7 * 86400
 
 
+_DISPLACED_TS_FORMAT = "%Y%m%dT%H%M%SZ"
+
+
 def _prune_displaced_archive(archive: Path) -> None:
-    """清除保留區中超過保留期限的舊檔（盡力而為）。"""
+    """清除保留區中搬入超過保留期限的舊檔（盡力而為）。
+    以檔名前綴的「搬入時間」判斷，而非檔案 mtime：很久沒改過的舊檔剛搬入也能保留滿 7 天。
+    檔名不符格式者一律不動。"""
     try:
         entries = list(archive.iterdir())
     except OSError:
         return
-    cutoff = time.time() - _DISPLACED_KEEP_SECONDS
+    now = dt.datetime.now(dt.timezone.utc)
     for entry in entries:
         try:
-            if not entry.is_symlink() and entry.is_file() and entry.stat().st_mtime < cutoff:
+            moved_at = dt.datetime.strptime(entry.name.split("-", 1)[0], _DISPLACED_TS_FORMAT).replace(tzinfo=dt.timezone.utc)
+        except ValueError:
+            continue
+        if (now - moved_at).total_seconds() < _DISPLACED_KEEP_SECONDS:
+            continue
+        try:
+            if not entry.is_symlink() and entry.is_file():
                 entry.unlink()
         except OSError:
             pass
@@ -520,18 +531,19 @@ def _finalize_displaced(disp: Path, dest: Path, expected: bytes, archive: Option
         _preserve_displaced(disp, dest)
         return
     if archive is not None:
+        _mkdir_durable(archive)
+        kept = archive / f"{dt.datetime.now(dt.timezone.utc).strftime(_DISPLACED_TS_FORMAT)}-{uuid.uuid4().hex[:8]}-{dest.name}"
         try:
-            _mkdir_durable(archive)
-            kept = archive / f"{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}-{dest.name}"
             os.rename(str(disp), str(kept))
-            _fsync_dir(archive)
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+            # 保留區在不同檔案系統，無法以改名保留同一 inode：退回刪除（README 記載此限制）
+        else:
+            _fsync_dir(archive)  # 改名已生效；目錄 fsync 失敗照常拋出
+            _fsync_dir(dest.parent)
             _prune_displaced_archive(archive)
             return
-        except OSError as exc:
-            if getattr(exc, "errno", None) != errno.EXDEV and disp.exists():
-                raise
-            if not disp.exists():
-                return
     disp.unlink()
 
 
