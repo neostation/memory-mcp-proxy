@@ -306,6 +306,44 @@ class TestArch02PendingLimitAndStop(unittest.TestCase):
 
             self.assertEqual(calls, 2, f"舊世代排隊連線不得呼叫 _handle_sync_client，實際 calls={calls}")
 
+    def test_delayed_old_generation_server_does_not_clobber_new_server_sock(self) -> None:
+        """start()->stop()->start() 後，延遲的舊世代 _run_sync_server(old_gen) 必須立即返回且不覆寫新 _server_sock。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            port = _free_port()
+            d = _make_daemon(root, port)
+
+            handled = threading.Event()
+
+            def handler(conn: socket.socket, _addr) -> None:
+                conn.close()
+                handled.set()
+
+            with mock.patch.object(d, "_handle_sync_client", side_effect=handler):
+                d.start()
+                old_gen = d._server_gen
+                d.stop()
+                self.assertIsNone(d._server_sock, "stop() 後 _server_sock 應為 None")
+
+                d.start()
+                try:
+                    deadline = time.monotonic() + 5.0
+                    while d._server_sock is None and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    new_sock = d._server_sock
+                    self.assertIsNotNone(new_sock)
+
+                    # 模擬延遲啟動的舊世代伺服器執行緒
+                    d._run_sync_server(old_gen)
+                    self.assertIs(d._server_sock, new_sock, "舊世代不得覆寫或清除新伺服器的 _server_sock")
+
+                    with socket.create_connection(("127.0.0.1", port), timeout=5):
+                        pass
+                    self.assertTrue(handled.wait(timeout=5), "新伺服器應仍可接受連線")
+                finally:
+                    d.stop()
+                    self.assertIsNone(d._server_sock, "stop() 後 _server_sock 應為 None")
+
 
 if __name__ == "__main__":
     unittest.main()
