@@ -2354,12 +2354,11 @@ class MeshDaemon:
                     if handled and multi_peer_grace <= 0:
                         break
         finally:
-            # 只在世代仍是自己時才停止整個 daemon；之後已 stop／start 的新伺服器不受影響
+            # 只在世代仍是自己時才停止（stop 內於同一把鎖原子檢查）；之後已 stop／start 的新伺服器不受影響
+            self.stop(generation)
             with self._server_sock_lock:
-                owner = generation == self._server_generation
-            if owner:
-                self.stop()
-                self._serve_once_mode = False
+                if generation == self._server_generation:
+                    self._serve_once_mode = False
             try:
                 sock.close()
             except OSError:
@@ -2521,36 +2520,52 @@ class MeshDaemon:
                 time.sleep(1)
 
     def start(self, background: bool = True):
+        # ARCH-02：生命週期轉換（start／stop／serve_once 進出）一律在 _server_sock_lock 內完成，並以世代區分。
         with self._server_sock_lock:
             if self.is_running:
                 return
             self.is_running = True
             self._server_generation += 1
+            generation = self._server_generation
 
         server_ready = threading.Event()
-        t_server = threading.Thread(target=self._run_sync_server, args=(self._server_generation, server_ready), daemon=True)
+        t_server = threading.Thread(target=self._run_sync_server, args=(generation, server_ready), daemon=True)
         t_disc = threading.Thread(target=self._run_discovery_listener, daemon=True)
         t_hb = threading.Thread(target=self._run_heartbeat_loop, daemon=True)
 
         self._threads = [t_server, t_disc, t_hb]
-        for t in self._threads:
-            t.start()
-        # ARCH-02：等伺服器開始監聽（或綁定失敗）才返回，呼叫端不會在監聽前連線而被拒；最多 2 秒
+        try:
+            for t in self._threads:
+                t.start()
+        except Exception:
+            # 執行緒啟動失敗：只停止本世代（已啟動的執行緒會因 is_running／世代不符自行結束）
+            self.stop(generation)
+            raise
+        # 等伺服器開始監聽（或綁定失敗）才返回，呼叫端不會在監聽前連線而被拒；最多 2 秒
         server_ready.wait(timeout=2.0)
+        with self._server_sock_lock:
+            listening = self._server_sock is not None and generation == self._server_generation
 
         self.broadcast_hello()
-        print(f"🌐 [MeshDaemon] 守護程序已就緒 (Fingerprint: {self.pairing_mgr.local_fingerprint}, Port: {self.sync_port})")
+        if listening:
+            print(f"🌐 [MeshDaemon] 守護程序已就緒 (Fingerprint: {self.pairing_mgr.local_fingerprint}, Port: {self.sync_port})")
+        else:
+            print(f"⚠️ [MeshDaemon] TCP 同步伺服器未就緒（綁定失敗或逾時），Port: {self.sync_port}")
 
         if not background:
             try:
-                while self.is_running:
+                while self.is_running and generation == self._server_generation:
                     time.sleep(1)
             except KeyboardInterrupt:
-                self.stop()
+                self.stop(generation)
 
-    def stop(self):
-        self.is_running = False
+    def stop(self, generation: Optional[int] = None):
+        """停止 daemon。指定 generation 時，只有世代仍相符才停止（檢查與停止在同一把鎖內原子完成），
+        已被 stop／start 取代的舊呼叫者不會停掉新伺服器。"""
         with self._server_sock_lock:
+            if generation is not None and generation != self._server_generation:
+                return
+            self.is_running = False
             sock, self._server_sock = self._server_sock, None
         if sock:
             try:
