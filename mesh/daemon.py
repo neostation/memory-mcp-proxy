@@ -345,37 +345,59 @@ class _PreparedPortableWrite:
         self.path = path
 
 
+# DUR-01：代表「此檔案系統／平台不支援該操作」的錯誤碼；只有這些才退回較弱的保證，其餘（含 EIO）一律拋出。
+_FSYNC_UNSUPPORTED_ERRNOS = frozenset(
+    code for code in (getattr(errno, name, None) for name in ("EINVAL", "ENOTSUP", "EOPNOTSUPP", "ENOTTY"))
+    if code is not None
+)
+
+
 def _fsync_fd(fd: int, *, full: bool = False) -> None:
     """DUR-01：把檔案內容落盤。
     macOS 的 fsync 不會清空磁碟快取；full=True 時改用 F_FULLFSYNC（較慢，約數毫秒），
     它會清空整顆磁碟快取，因此也是先前所有寫入（含內容檔）的持久化屏障。
-    只用在向量時鐘檔（含 BUG-11/12 的 pending 恢復紀錄），內容檔用一般 fsync。"""
+    只用在向量時鐘檔（含 BUG-11/12 的 pending 恢復紀錄），內容檔用一般 fsync。
+    F_FULLFSYNC 僅在「不支援」時退回一般 fsync；I/O 錯誤直接拋出。"""
     if full and sys.platform == "darwin":
-        try:
-            import fcntl
-            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
-            return
-        except (ImportError, AttributeError, OSError):
-            pass  # 檔案系統不支援時退回一般 fsync
+        import fcntl
+        op = getattr(fcntl, "F_FULLFSYNC", None)
+        if op is not None:
+            try:
+                fcntl.fcntl(fd, op)
+                return
+            except OSError as exc:
+                if exc.errno not in _FSYNC_UNSUPPORTED_ERRNOS:
+                    raise
     os.fsync(fd)
 
 
 def _fsync_dir(directory: Path) -> None:
-    """DUR-01：POSIX 上在 rename 後 fsync 所在目錄，讓目錄項目（新檔名）在斷電後仍存在。
-    Windows 無法以此方式開啟目錄，NTFS 的 rename 由檔案系統日誌保障，略過。
-    這是盡力而為：目錄 fsync 失敗不改變已完成的替換，只記為無法確保持久。"""
+    """DUR-01：POSIX 上在 rename／unlink／mkdir 後 fsync 所在目錄，讓目錄項目在斷電後仍存在。
+    檔案系統不支援目錄 fsync 時略過；其他錯誤（含 EIO）拋出，呼叫端依既有流程保留 pending 或回報失敗。
+    Windows 無法以此方式開啟目錄，略過：NTFS 以檔案系統日誌保障 rename 的原子性，
+    但不保證最近一次 rename 在斷電後一定已落盤（見 README 限制說明）。"""
     if os.name == "nt":
         return
-    try:
-        fd = os.open(str(directory), os.O_RDONLY)
-    except OSError:
-        return
+    fd = os.open(str(directory), os.O_RDONLY)
     try:
         os.fsync(fd)
-    except OSError:
-        pass
+    except OSError as exc:
+        if exc.errno not in _FSYNC_UNSUPPORTED_ERRNOS:
+            raise
     finally:
         os.close(fd)
+
+
+def _mkdir_durable(directory: Path) -> None:
+    """DUR-01：建立目錄（含缺少的上層），並對每個新建目錄的上層 fsync，讓新目錄本身也能持久。"""
+    missing = []
+    probe = directory
+    while not probe.exists() and probe != probe.parent:
+        missing.append(probe)
+        probe = probe.parent
+    directory.mkdir(parents=True, exist_ok=True)
+    for created in reversed(missing):
+        _fsync_dir(created.parent)
 
 
 def _atomic_write_bytes(target: Path, data: bytes | _PreparedPortableWrite) -> None:
@@ -385,7 +407,7 @@ def _atomic_write_bytes(target: Path, data: bytes | _PreparedPortableWrite) -> N
         _retry_on_permission_error(lambda: os.replace(str(data.path), str(target)))
         _fsync_dir(target.parent)
         return
-    target.parent.mkdir(parents=True, exist_ok=True)
+    _mkdir_durable(target.parent)
     fd = -1
     tmp_path: Optional[Path] = None
     try:
@@ -413,7 +435,7 @@ def _staged_portable_write(target: Path, data: bytes):
     """先在鎖外完整寫好同目錄暫存檔，臨界區只執行原子替換。"""
     if target.is_symlink():
         raise ValueError("target is a symlink")
-    target.parent.mkdir(parents=True, exist_ok=True)
+    _mkdir_durable(target.parent)
     fd, name = tempfile.mkstemp(prefix=f".{target.name}.mesh-portable-", suffix=".tmp", dir=str(target.parent))
     staged = Path(name)
     try:
@@ -775,6 +797,9 @@ class MeshDaemon:
                 with os.fdopen(fd, "wb") as out:
                     fd = -1
                     out.write(raw)
+                    out.flush()
+                    _fsync_fd(out.fileno(), full=True)  # DUR-01：損毀證據在任何後續動作前先落盤
+                _fsync_dir(backup.parent)
             except BaseException:
                 backup.unlink(missing_ok=True)
                 raise
@@ -1205,6 +1230,7 @@ class MeshDaemon:
                     raise VectorClockConflictError("portable_rollback_changed")
                 if restore is None:
                     dest_file.unlink()
+                    _fsync_dir(dest_file.parent)  # DUR-01：刪除也要持久，否則斷電後新檔可能復活
                 else:
                     restore()
                 try:
