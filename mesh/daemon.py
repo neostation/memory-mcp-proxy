@@ -1978,26 +1978,31 @@ class MeshDaemon:
         finally:
             self._server_pending.release()
 
-    def _run_sync_server(self, generation=None):
+    def _run_sync_server(self, generation=None, ready: Optional[threading.Event] = None):
         # ARCH-02：世代在伺服器執行緒建立時就固定，舊伺服器迴圈不會把連線標成新世代
         if generation is None:
             generation = self._server_generation
         # ARCH-02：socket 先建在區域變數；只有世代仍相符時才在小鎖下發布到 self._server_sock。
         # 延遲啟動的舊伺服器執行緒不會覆寫新伺服器的 socket，也不會搶先綁定埠。
-        with self._server_sock_lock:
-            if not self.is_running or generation != self._server_generation:
-                return
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            try:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                sock.bind(("0.0.0.0", self.sync_port))
-                sock.listen(32)  # ARCH-02：backlog 大於排隊上限 16，突發連線由上限邏輯拒絕而非核心 RST
-                sock.settimeout(1.0)
-            except Exception as e:
-                sock.close()
-                print(f"❌ [MeshDaemon] TCP 同步伺服器綁定失敗 ({self.sync_port}): {e}")
-                return
-            self._server_sock = sock
+        try:
+            with self._server_sock_lock:
+                if not self.is_running or generation != self._server_generation:
+                    return
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    sock.bind(("0.0.0.0", self.sync_port))
+                    sock.listen(32)  # ARCH-02：backlog 大於排隊上限 16，突發連線由上限邏輯拒絕而非核心 RST
+                    sock.settimeout(1.0)
+                except Exception as e:
+                    sock.close()
+                    print(f"❌ [MeshDaemon] TCP 同步伺服器綁定失敗 ({self.sync_port}): {e}")
+                    return
+                self._server_sock = sock
+        finally:
+            # 已開始監聽、綁定失敗或世代已過期，都通知 start() 不必再等
+            if ready is not None:
+                ready.set()
 
         try:
             self._serve_accept_loop(sock, generation)
@@ -2522,13 +2527,16 @@ class MeshDaemon:
             self.is_running = True
             self._server_generation += 1
 
-        t_server = threading.Thread(target=self._run_sync_server, args=(self._server_generation,), daemon=True)
+        server_ready = threading.Event()
+        t_server = threading.Thread(target=self._run_sync_server, args=(self._server_generation, server_ready), daemon=True)
         t_disc = threading.Thread(target=self._run_discovery_listener, daemon=True)
         t_hb = threading.Thread(target=self._run_heartbeat_loop, daemon=True)
 
         self._threads = [t_server, t_disc, t_hb]
         for t in self._threads:
             t.start()
+        # ARCH-02：等伺服器開始監聽（或綁定失敗）才返回，呼叫端不會在監聽前連線而被拒；最多 2 秒
+        server_ready.wait(timeout=2.0)
 
         self.broadcast_hello()
         print(f"🌐 [MeshDaemon] 守護程序已就緒 (Fingerprint: {self.pairing_mgr.local_fingerprint}, Port: {self.sync_port})")
