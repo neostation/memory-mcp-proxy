@@ -420,7 +420,9 @@ def _mkdir_durable(directory: Path) -> None:
     levels.reverse()  # 由上而下
     with _durable_dirs_lock:
         first = next((i for i, ident in enumerate(levels) if ident not in _durable_dirs), None)
-    chain = [] if first is None else levels[first:]
+        chain = [] if first is None else levels[first:]
+        # 先撤銷整條鏈的確認，每層成功後才重新記入；中途失敗時其下各層維持未確認，下次重試會補做。
+        _durable_dirs.difference_update(chain)
     for ident in chain:  # 由上而下：上層目錄項目先持久，再處理下一層
         _fsync_dir(Path(ident[0]).parent)
         with _durable_dirs_lock:
