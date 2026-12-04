@@ -168,23 +168,44 @@ class TestBug14NoClobber(unittest.TestCase):
                 d = _make_daemon(root)
                 d._get_local_portable_manifest(include_skills=False)
 
+                marker = root / f"crashed_{stage}.flag"
                 hook_target = "os.replace" if stage == "after_displace" else "mesh.daemon._link_no_clobber"
-                child = (
-                    "import os, sys; from pathlib import Path; from unittest import mock; "
-                    f"sys.path.insert(0, {str(REPO_ROOT)!r}); "
-                    "import mesh.daemon as md; "
-                    f"root = Path({str(root)!r}); "
-                    "d = md.MeshDaemon(cluster_token=b'test_bug14_token', security_root=root/'security', "
-                    "memory_root=root/'memory', skills_root=root/'skills', agents_root=root, local_fingerprint='LOCAL111'); "
-                    "old_rec = d._load_vector_clocks()['rules/crash.md']; "
-                    "dest = root / 'rules' / 'crash.md'; "
-                    f"orig = {hook_target}; "
-                    "def crash_fn(*a, **kw): res = orig(*a, **kw); os._exit(1)\n"
-                    f"with mock.patch({hook_target!r}, side_effect=crash_fn): "
-                    "d._apply_portable_with_clock('rules/crash.md', b'remote_v2\\n', {'PEER2222': 5}, old_rec, dest, b'remote_v2\\n', lambda fn: fn())"
-                )
-                proc = subprocess.run([sys.executable, "-c", child], capture_output=True)
-                self.assertNotEqual(proc.returncode, 0)
+                child = "\n".join([
+                    "import os, sys",
+                    "from pathlib import Path",
+                    "from unittest import mock",
+                    f"sys.path.insert(0, {str(REPO_ROOT)!r})",
+                    "import mesh.daemon as md",
+                    f"root = Path({str(root)!r})",
+                    "d = md.MeshDaemon(",
+                    "    cluster_token=b'test_bug14_token',",
+                    "    security_root=root / 'security',",
+                    "    memory_root=root / 'memory',",
+                    "    skills_root=root / 'skills',",
+                    "    agents_root=root,",
+                    "    local_fingerprint='LOCAL111',",
+                    ")",
+                    "old_rec = d._load_vector_clocks()['rules/crash.md']",
+                    "dest = root / 'rules' / 'crash.md'",
+                    f"marker = Path({str(marker)!r})",
+                    f"orig = {hook_target}",
+                    "def crash_fn(src, dst, *a, **kw):",
+                    "    res = orig(src, dst, *a, **kw)",
+                    f"    hit = (Path(src) == dest) if {stage == 'after_displace'!r} else (Path(dst) == dest)",
+                    "    if hit:",
+                    "        marker.write_bytes(b'1')",
+                    "        os._exit(42)",
+                    "    return res",
+                    f"with mock.patch({hook_target!r}, side_effect=crash_fn):",
+                    "    d._apply_portable_with_clock(",
+                    "        'rules/crash.md', b'remote_v2\\n', {'PEER2222': 5}, old_rec, dest, b'remote_v2\\n', lambda fn: fn()",
+                    "    )",
+                ])
+                proc = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 42, f"stderr={proc.stderr}")
+                self.assertTrue(marker.exists(), "子行程未觸發預期崩潰掛點")
+                self.assertNotIn("Traceback", proc.stderr)
+                self.assertNotIn("SyntaxError", proc.stderr)
 
                 mf = d._get_local_portable_manifest(include_skills=False)
                 leftover_disp = list((root / "rules").glob("*.mesh-disp-*"))
