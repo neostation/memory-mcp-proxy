@@ -560,6 +560,7 @@ class MeshDaemon:
         self.last_sync_stats: Dict[str, Any] = self._empty_stats()
         self._server_conn_lock = threading.Lock()  # ARCH-01：start() 路徑連線序列化
         self._server_generation = 0  # ARCH-02：每次 start() 遞增，舊世代的排隊連線不得開始同步
+        self.discovery_listening = False  # ARCH-02：start() 後 UDP 探索監聽是否確實啟動
         self._server_sock_lock = threading.Lock()  # ARCH-02：保護 _server_sock 的建立／發布／關閉
         self._server_pending = threading.BoundedSemaphore(16)  # ARCH-02：start() 路徑排隊／處理中連線上限
         # BUG-13：掃描結果與打包略過清單改為「每個執行緒各一份」。MeshDaemon 的 TCP 伺服器對每個連線開獨立執行緒，
@@ -2461,23 +2462,27 @@ class MeshDaemon:
             pass
         return found
 
-    def _run_discovery_listener(self, generation: Optional[int] = None):
+    def _run_discovery_listener(self, generation: Optional[int] = None, ready: Optional[threading.Event] = None):
         # ARCH-02：與 TCP 伺服器相同——區域 socket、世代相符才在鎖下發布、結束時只清自己的參照
         if generation is None:
             generation = self._server_generation
-        with self._server_sock_lock:
-            if not self.is_running or generation != self._server_generation:
-                return
-            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            try:
-                udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                udp.bind(("0.0.0.0", self.discovery_port))
-                udp.settimeout(1.0)
-            except Exception as e:
-                udp.close()
-                print(f"❌ [MeshDaemon] UDP 探針監聽綁定失敗 ({self.discovery_port}): {e}")
-                return
-            self._udp_sock = udp
+        try:
+            with self._server_sock_lock:
+                if not self.is_running or generation != self._server_generation:
+                    return
+                udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    udp.bind(("0.0.0.0", self.discovery_port))
+                    udp.settimeout(1.0)
+                except Exception as e:
+                    udp.close()
+                    print(f"❌ [MeshDaemon] UDP 探針監聽綁定失敗 ({self.discovery_port}): {e}")
+                    return
+                self._udp_sock = udp
+        finally:
+            if ready is not None:
+                ready.set()
 
         try:
             while self.is_running and generation == self._server_generation:
@@ -2528,11 +2533,18 @@ class MeshDaemon:
             except OSError:
                 pass
 
-    def _run_heartbeat_loop(self):
-        while self.is_running:
+    def _run_heartbeat_loop(self, generation: Optional[int] = None):
+        # ARCH-02：舊世代的心跳執行緒在 stop／start 後自行結束，不與新世代重複廣播
+        if generation is None:
+            generation = self._server_generation
+
+        def alive() -> bool:
+            return self.is_running and generation == self._server_generation
+
+        while alive():
             self.broadcast_hello()
             for _ in range(30):
-                if not self.is_running:
+                if not alive():
                     break
                 time.sleep(1)
 
@@ -2548,8 +2560,9 @@ class MeshDaemon:
 
         server_ready = threading.Event()
         t_server = threading.Thread(target=self._run_sync_server, args=(generation, server_ready), daemon=True)
-        t_disc = threading.Thread(target=self._run_discovery_listener, args=(generation,), daemon=True)
-        t_hb = threading.Thread(target=self._run_heartbeat_loop, daemon=True)
+        disc_ready = threading.Event()
+        t_disc = threading.Thread(target=self._run_discovery_listener, args=(generation, disc_ready), daemon=True)
+        t_hb = threading.Thread(target=self._run_heartbeat_loop, args=(generation,), daemon=True)
 
         self._threads = [t_server, t_disc, t_hb]
         try:
@@ -2561,15 +2574,21 @@ class MeshDaemon:
             raise
         # 等伺服器開始監聽（或綁定失敗）才返回，呼叫端不會在監聽前連線而被拒；最多 2 秒
         server_ready.wait(timeout=2.0)
+        disc_ready.wait(timeout=2.0)
         with self._server_sock_lock:
             listening = self._server_sock is not None and generation == self._server_generation
+            # 探索監聽為輔助功能：綁定失敗不阻止 TCP 同步，但如實記錄並回報，呼叫端可查詢此屬性
+            self.discovery_listening = self._udp_sock is not None and generation == self._server_generation
 
         if not listening:
             # TCP 綁定失敗或逾時：停止本世代，讓呼叫端可直接重試 start()
             self.stop(generation)
             raise RuntimeError(f"MeshDaemon TCP 同步伺服器未就緒（綁定失敗或逾時），Port: {self.sync_port}")
         self.broadcast_hello()
-        print(f"🌐 [MeshDaemon] 守護程序已就緒 (Fingerprint: {self.pairing_mgr.local_fingerprint}, Port: {self.sync_port})")
+        if self.discovery_listening:
+            print(f"🌐 [MeshDaemon] 守護程序已就緒 (Fingerprint: {self.pairing_mgr.local_fingerprint}, Port: {self.sync_port})")
+        else:
+            print(f"⚠️ [MeshDaemon] TCP 同步已就緒，但 UDP 探索監聽未啟動 (Fingerprint: {self.pairing_mgr.local_fingerprint}, Port: {self.sync_port}, Discovery: {self.discovery_port})")
 
         if not background:
             try:
