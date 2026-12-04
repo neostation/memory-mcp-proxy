@@ -2303,7 +2303,7 @@ class MeshDaemon:
         grace_deadline: Optional[float] = None
 
         try:
-            t_disc = threading.Thread(target=self._run_discovery_listener, daemon=True)
+            t_disc = threading.Thread(target=self._run_discovery_listener, args=(generation,), daemon=True)
             t_disc.start()
             self.broadcast_hello()
             while self.is_running and time.time() < deadline:
@@ -2461,55 +2461,72 @@ class MeshDaemon:
             pass
         return found
 
-    def _run_discovery_listener(self):
-        self._udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            self._udp_sock.bind(("0.0.0.0", self.discovery_port))
-            self._udp_sock.settimeout(1.0)
-        except Exception as e:
-            print(f"❌ [MeshDaemon] UDP 探針監聽綁定失敗 ({self.discovery_port}): {e}")
-            return
-
-        while self.is_running:
+    def _run_discovery_listener(self, generation: Optional[int] = None):
+        # ARCH-02：與 TCP 伺服器相同——區域 socket、世代相符才在鎖下發布、結束時只清自己的參照
+        if generation is None:
+            generation = self._server_generation
+        with self._server_sock_lock:
+            if not self.is_running or generation != self._server_generation:
+                return
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
-                data, addr = self._udp_sock.recvfrom(4096)
-                valid, pkt, _ = verify_discovery_packet(
-                    data, self.cluster_token, seen_nonces=self.seen_nonces, expected_key_id=self.key_id,
-                )
-                if valid and pkt:
-                    peer_fp = str(pkt.get("device_id", "")).upper()
-                    peer_port = pkt.get("sync_port", DEFAULT_SYNC_PORT)
-                    pkt_type = pkt.get("type", "hello")
-                    peer_ip = addr[0]
+                udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                udp.bind(("0.0.0.0", self.discovery_port))
+                udp.settimeout(1.0)
+            except Exception as e:
+                udp.close()
+                print(f"❌ [MeshDaemon] UDP 探針監聽綁定失敗 ({self.discovery_port}): {e}")
+                return
+            self._udp_sock = udp
 
-                    if peer_fp and peer_fp != self.pairing_mgr.local_fingerprint.upper():
-                        if self.pairing_mgr.is_trusted(peer_fp):
-                            self.pairing_mgr.update_device_ip(peer_fp, peer_ip)
+        try:
+            while self.is_running and generation == self._server_generation:
+                try:
+                    data, addr = udp.recvfrom(4096)
+                    valid, pkt, _ = verify_discovery_packet(
+                        data, self.cluster_token, seen_nonces=self.seen_nonces, expected_key_id=self.key_id,
+                    )
+                    if valid and pkt:
+                        peer_fp = str(pkt.get("device_id", "")).upper()
+                        peer_port = pkt.get("sync_port", DEFAULT_SYNC_PORT)
+                        pkt_type = pkt.get("type", "hello")
+                        peer_ip = addr[0]
 
-                        if pkt_type in ("hello", "probe"):
-                            try:
-                                reply_pkt = create_discovery_packet(
-                                    device_id=self.pairing_mgr.local_fingerprint,
-                                    token=self.cluster_token,
-                                    sync_port=self.sync_port,
-                                    pkt_type="probe_reply",
-                                    key_id=self.key_id,
-                                )
-                                self._udp_sock.sendto(reply_pkt, addr)
-                            except Exception:
-                                pass
+                        if peer_fp and peer_fp != self.pairing_mgr.local_fingerprint.upper():
+                            if self.pairing_mgr.is_trusted(peer_fp):
+                                self.pairing_mgr.update_device_ip(peer_fp, peer_ip)
 
-                        if pkt_type != "probe_reply" and self.is_running and not self._serve_once_mode:
-                            threading.Thread(
-                                target=self.handle_discovered_peer,
-                                args=(peer_ip, peer_port, peer_fp),
-                                daemon=True,
-                            ).start()
-            except socket.timeout:
-                continue
+                            if pkt_type in ("hello", "probe"):
+                                try:
+                                    reply_pkt = create_discovery_packet(
+                                        device_id=self.pairing_mgr.local_fingerprint,
+                                        token=self.cluster_token,
+                                        sync_port=self.sync_port,
+                                        pkt_type="probe_reply",
+                                        key_id=self.key_id,
+                                    )
+                                    udp.sendto(reply_pkt, addr)
+                                except Exception:
+                                    pass
+
+                            if pkt_type != "probe_reply" and self.is_running and not self._serve_once_mode:
+                                threading.Thread(
+                                    target=self.handle_discovered_peer,
+                                    args=(peer_ip, peer_port, peer_fp),
+                                    daemon=True,
+                                ).start()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+        finally:
+            with self._server_sock_lock:
+                if self._udp_sock is udp:
+                    self._udp_sock = None
+            try:
+                udp.close()
             except OSError:
-                break
+                pass
 
     def _run_heartbeat_loop(self):
         while self.is_running:
@@ -2525,12 +2542,13 @@ class MeshDaemon:
             if self.is_running:
                 return
             self.is_running = True
+            self._serve_once_mode = False  # start() 為常駐模式；舊 serve_once 殘留的模式旗標不得影響本世代
             self._server_generation += 1
             generation = self._server_generation
 
         server_ready = threading.Event()
         t_server = threading.Thread(target=self._run_sync_server, args=(generation, server_ready), daemon=True)
-        t_disc = threading.Thread(target=self._run_discovery_listener, daemon=True)
+        t_disc = threading.Thread(target=self._run_discovery_listener, args=(generation,), daemon=True)
         t_hb = threading.Thread(target=self._run_heartbeat_loop, daemon=True)
 
         self._threads = [t_server, t_disc, t_hb]
@@ -2546,11 +2564,12 @@ class MeshDaemon:
         with self._server_sock_lock:
             listening = self._server_sock is not None and generation == self._server_generation
 
+        if not listening:
+            # TCP 綁定失敗或逾時：停止本世代，讓呼叫端可直接重試 start()
+            self.stop(generation)
+            raise RuntimeError(f"MeshDaemon TCP 同步伺服器未就緒（綁定失敗或逾時），Port: {self.sync_port}")
         self.broadcast_hello()
-        if listening:
-            print(f"🌐 [MeshDaemon] 守護程序已就緒 (Fingerprint: {self.pairing_mgr.local_fingerprint}, Port: {self.sync_port})")
-        else:
-            print(f"⚠️ [MeshDaemon] TCP 同步伺服器未就緒（綁定失敗或逾時），Port: {self.sync_port}")
+        print(f"🌐 [MeshDaemon] 守護程序已就緒 (Fingerprint: {self.pairing_mgr.local_fingerprint}, Port: {self.sync_port})")
 
         if not background:
             try:
@@ -2567,14 +2586,11 @@ class MeshDaemon:
                 return
             self.is_running = False
             sock, self._server_sock = self._server_sock, None
-        if sock:
-            try:
-                sock.close()
-            except OSError:
-                pass
-        if self._udp_sock:
-            try:
-                self._udp_sock.close()
-            except OSError:
-                pass
+            udp, self._udp_sock = self._udp_sock, None
+        for owned in (sock, udp):
+            if owned:
+                try:
+                    owned.close()
+                except OSError:
+                    pass
         print("🛑 [MeshDaemon] 守護程序已安全停止。")
