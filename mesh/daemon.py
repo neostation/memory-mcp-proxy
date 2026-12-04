@@ -1968,15 +1968,19 @@ class MeshDaemon:
         try:
             with self._server_conn_lock:
                 if not self.is_running or (generation is not None and generation != self._server_generation):
-                    # ARCH-02：停止後（含停止後立即重啟）才輪到的排隊連線直接關閉，不再開始同步；
-                    # 已開始的同步不會被中斷。
+                    # ARCH-02：停止後（含停止後立即重啟）才輪到的排隊連線直接關閉，不再開始同步。
+                    # 設計語意：stop() 不中斷已通過此檢查的同步（與停止時已在進行中的同步相同），
+                    # 否則 stop() 必須等待同步結束。
                     conn.close()
                     return
                 self._handle_sync_client(conn, addr)
         finally:
             self._server_pending.release()
 
-    def _run_sync_server(self):
+    def _run_sync_server(self, generation=None):
+        # ARCH-02：世代在伺服器執行緒建立時就固定，舊伺服器迴圈不會把連線標成新世代
+        if generation is None:
+            generation = self._server_generation
         self._server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
@@ -1987,7 +1991,7 @@ class MeshDaemon:
             print(f"❌ [MeshDaemon] TCP 同步伺服器綁定失敗 ({self.sync_port}): {e}")
             return
 
-        while self.is_running:
+        while self.is_running and generation == self._server_generation:
             try:
                 conn, addr = self._server_sock.accept()
                 # ARCH-02：排隊中的連線數有上限，超過時直接拒絕，避免無上限累積執行緒
@@ -1999,7 +2003,7 @@ class MeshDaemon:
                     continue
                 try:
                     t = threading.Thread(target=self._handle_sync_client_serialized,
-                                         args=(conn, addr, self._server_generation), daemon=True)
+                                         args=(conn, addr, generation), daemon=True)
                     t.start()
                 except Exception:
                     # 執行緒建立／啟動失敗：釋放名額並關閉連線，伺服器迴圈繼續運作
@@ -2472,7 +2476,7 @@ class MeshDaemon:
         self.is_running = True
         self._server_generation += 1
 
-        t_server = threading.Thread(target=self._run_sync_server, daemon=True)
+        t_server = threading.Thread(target=self._run_sync_server, args=(self._server_generation,), daemon=True)
         t_disc = threading.Thread(target=self._run_discovery_listener, daemon=True)
         t_hb = threading.Thread(target=self._run_heartbeat_loop, daemon=True)
 
