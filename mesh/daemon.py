@@ -560,6 +560,7 @@ class MeshDaemon:
         self.last_sync_stats: Dict[str, Any] = self._empty_stats()
         self._server_conn_lock = threading.Lock()  # ARCH-01：start() 路徑連線序列化
         self._server_generation = 0  # ARCH-02：每次 start() 遞增，舊世代的排隊連線不得開始同步
+        self._server_sock_lock = threading.Lock()  # ARCH-02：保護 _server_sock 的建立／發布／關閉
         self._server_pending = threading.BoundedSemaphore(16)  # ARCH-02：start() 路徑排隊／處理中連線上限
         # BUG-13：掃描結果與打包略過清單改為「每個執行緒各一份」。MeshDaemon 的 TCP 伺服器對每個連線開獨立執行緒，
         # 原本的 daemon 層級共用狀態會被並行掃描互相清空；不用鎖序列化整個同步，因為兩台設備同時互相同步時
@@ -1981,19 +1982,39 @@ class MeshDaemon:
         # ARCH-02：世代在伺服器執行緒建立時就固定，舊伺服器迴圈不會把連線標成新世代
         if generation is None:
             generation = self._server_generation
-        self._server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            self._server_sock.bind(("0.0.0.0", self.sync_port))
-            self._server_sock.listen(5)
-            self._server_sock.settimeout(1.0)
-        except Exception as e:
-            print(f"❌ [MeshDaemon] TCP 同步伺服器綁定失敗 ({self.sync_port}): {e}")
-            return
+        # ARCH-02：socket 先建在區域變數；只有世代仍相符時才在小鎖下發布到 self._server_sock。
+        # 延遲啟動的舊伺服器執行緒不會覆寫新伺服器的 socket，也不會搶先綁定埠。
+        with self._server_sock_lock:
+            if not self.is_running or generation != self._server_generation:
+                return
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind(("0.0.0.0", self.sync_port))
+                sock.listen(5)
+                sock.settimeout(1.0)
+            except Exception as e:
+                sock.close()
+                print(f"❌ [MeshDaemon] TCP 同步伺服器綁定失敗 ({self.sync_port}): {e}")
+                return
+            self._server_sock = sock
 
+        try:
+            self._serve_accept_loop(sock, generation)
+        finally:
+            # 自己建立的 socket 一律由自己關閉；只在仍是目前發布者時才清除共用參照
+            with self._server_sock_lock:
+                if self._server_sock is sock:
+                    self._server_sock = None
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def _serve_accept_loop(self, sock, generation):
         while self.is_running and generation == self._server_generation:
             try:
-                conn, addr = self._server_sock.accept()
+                conn, addr = sock.accept()
                 # ARCH-02：排隊中的連線數有上限，超過時直接拒絕，避免無上限累積執行緒
                 if not self._server_pending.acquire(blocking=False):
                     try:
@@ -2496,9 +2517,11 @@ class MeshDaemon:
 
     def stop(self):
         self.is_running = False
-        if self._server_sock:
+        with self._server_sock_lock:
+            sock, self._server_sock = self._server_sock, None
+        if sock:
             try:
-                self._server_sock.close()
+                sock.close()
             except OSError:
                 pass
         if self._udp_sock:
