@@ -2265,26 +2265,27 @@ class MeshDaemon:
         multi_peer_grace: float = 0.0,
     ) -> tuple[bool, Optional[str]]:
         """開立接收窗口（支援多台同 Key 設備與指紋防死鎖協商）。"""
-        self.last_sync_stats = self._empty_stats()
-        self.is_running = True
-        self._serve_once_mode = True
-        # ARCH-02：持有自己的 socket 區域參照；stop() 會在鎖下把共用參照清為 None，
-        # 這裡不再經由 self._server_sock 存取，避免 AttributeError。
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind(("0.0.0.0", self.sync_port))
-            sock.listen(5)
-            sock.settimeout(0.5)
-        except Exception:
-            sock.close()
-            raise
+        # ARCH-02：serve_once() 與 start() 互斥；進入時在 _server_sock_lock 下完成
+        # 「標記執行中→遞增世代→綁定→發布 socket」，stop() 無法插在綁定與發布之間。
+        # 持有自己的 socket 區域參照，stop() 清除共用參照後不會 AttributeError。
         with self._server_sock_lock:
+            if self.is_running:
+                raise RuntimeError("MeshDaemon 已在執行中，serve_once() 不可與 start() 並用")
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind(("0.0.0.0", self.sync_port))
+                sock.listen(5)
+                sock.settimeout(0.5)
+            except Exception:
+                sock.close()
+                raise
+            self.last_sync_stats = self._empty_stats()
+            self._server_generation += 1
+            generation = self._server_generation
+            self.is_running = True
+            self._serve_once_mode = True
             self._server_sock = sock
-
-        t_disc = threading.Thread(target=self._run_discovery_listener, daemon=True)
-        t_disc.start()
-        self.broadcast_hello()
 
         local_fp = self.pairing_mgr.local_fingerprint.upper()
         candidates = list(active_probe_candidates or [])
@@ -2297,6 +2298,9 @@ class MeshDaemon:
         grace_deadline: Optional[float] = None
 
         try:
+            t_disc = threading.Thread(target=self._run_discovery_listener, daemon=True)
+            t_disc.start()
+            self.broadcast_hello()
             while self.is_running and time.time() < deadline:
                 if grace_deadline is not None and time.time() >= grace_deadline:
                     break
@@ -2345,7 +2349,12 @@ class MeshDaemon:
                     if handled and multi_peer_grace <= 0:
                         break
         finally:
-            self.stop()
+            # 只在世代仍是自己時才停止整個 daemon；之後已 stop／start 的新伺服器不受影響
+            with self._server_sock_lock:
+                owner = generation == self._server_generation
+            if owner:
+                self.stop()
+                self._serve_once_mode = False
             try:
                 sock.close()
             except OSError:
@@ -2507,10 +2516,11 @@ class MeshDaemon:
                 time.sleep(1)
 
     def start(self, background: bool = True):
-        if self.is_running:
-            return
-        self.is_running = True
-        self._server_generation += 1
+        with self._server_sock_lock:
+            if self.is_running:
+                return
+            self.is_running = True
+            self._server_generation += 1
 
         t_server = threading.Thread(target=self._run_sync_server, args=(self._server_generation,), daemon=True)
         t_disc = threading.Thread(target=self._run_discovery_listener, daemon=True)
