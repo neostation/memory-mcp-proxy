@@ -532,18 +532,24 @@ def _finalize_displaced(disp: Path, dest: Path, expected: bytes, archive: Option
         return
     if archive is not None:
         _mkdir_durable(archive)
-        kept = archive / f"{dt.datetime.now(dt.timezone.utc).strftime(_DISPLACED_TS_FORMAT)}-{uuid.uuid4().hex[:8]}-{dest.name}"
-        try:
-            os.rename(str(disp), str(kept))
-        except OSError as exc:
-            if exc.errno != errno.EXDEV:
-                raise
-            # 保留區在不同檔案系統，無法以改名保留同一 inode：退回刪除（README 記載此限制）
-        else:
-            _fsync_dir(archive)  # 改名已生效；目錄 fsync 失敗照常拋出
+        # 以不覆蓋的 link 建立保留名（同一 inode），成功後才刪除 disp；名稱碰撞時換名重試，絕不覆蓋既有保留檔
+        for _ in range(5):
+            kept = archive / f"{dt.datetime.now(dt.timezone.utc).strftime(_DISPLACED_TS_FORMAT)}-{uuid.uuid4().hex}-{dest.name}"
+            try:
+                _link_no_clobber(disp, kept)
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+                break  # 保留區在不同檔案系統，無法保留同一 inode：退回刪除（README 記載此限制）
+            disp.unlink()
+            _fsync_dir(archive)  # 保留名已建立；目錄 fsync 失敗照常拋出
             _fsync_dir(dest.parent)
             _prune_displaced_archive(archive)
             return
+        else:
+            raise FileExistsError("無法建立移走舊檔的保留名稱")
     disp.unlink()
 
 
