@@ -170,6 +170,7 @@ class TestBug14NoClobber(unittest.TestCase):
 
                 marker = root / f"crashed_{stage}.flag"
                 hook_target = "os.replace" if stage == "after_displace" else "mesh.daemon._link_no_clobber"
+                orig_expr = "os.replace" if stage == "after_displace" else "md._link_no_clobber"
                 child = "\n".join([
                     "import os, sys",
                     "from pathlib import Path",
@@ -188,7 +189,7 @@ class TestBug14NoClobber(unittest.TestCase):
                     "old_rec = d._load_vector_clocks()['rules/crash.md']",
                     "dest = root / 'rules' / 'crash.md'",
                     f"marker = Path({str(marker)!r})",
-                    f"orig = {hook_target}",
+                    f"orig = {orig_expr}",
                     "def crash_fn(src, dst, *a, **kw):",
                     "    res = orig(src, dst, *a, **kw)",
                     f"    hit = (Path(src) == dest) if {stage == 'after_displace'!r} else (Path(dst) == dest)",
