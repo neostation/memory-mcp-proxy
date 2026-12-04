@@ -345,13 +345,98 @@ class _PreparedPortableWrite:
         self.path = path
 
 
+# DUR-01：代表「此檔案系統／平台不支援該操作」的錯誤碼；只有這些才退回較弱的保證，其餘（含 EIO）一律拋出。
+_FSYNC_UNSUPPORTED_ERRNOS = frozenset(
+    code for code in (getattr(errno, name, None) for name in ("EINVAL", "ENOTSUP", "EOPNOTSUPP", "ENOTTY"))
+    if code is not None
+)
+
+
+def _fsync_fd(fd: int, *, full: bool = False) -> None:
+    """DUR-01：把檔案內容落盤。
+    macOS 的 fsync 不會清空磁碟快取；full=True 時改用 F_FULLFSYNC（較慢，約數毫秒），
+    它會清空整顆磁碟快取，因此也是先前所有寫入（含內容檔）的持久化屏障。
+    只用在向量時鐘檔（含 BUG-11/12 的 pending 恢復紀錄），內容檔用一般 fsync。
+    F_FULLFSYNC 僅在「不支援」時退回一般 fsync；I/O 錯誤直接拋出。"""
+    if full and sys.platform == "darwin":
+        import fcntl
+        op = getattr(fcntl, "F_FULLFSYNC", None)
+        if op is not None:
+            try:
+                fcntl.fcntl(fd, op)
+                return
+            except OSError as exc:
+                if exc.errno not in _FSYNC_UNSUPPORTED_ERRNOS:
+                    raise
+    os.fsync(fd)
+
+
+def _fsync_dir(directory: Path) -> None:
+    """DUR-01：POSIX 上在 rename／unlink／mkdir 後 fsync 所在目錄，讓目錄項目在斷電後仍存在。
+    檔案系統不支援目錄 fsync 時略過；其他錯誤（含 EIO）拋出，呼叫端依既有流程保留 pending 或回報失敗。
+    Windows 無法以此方式開啟目錄，略過：NTFS 以檔案系統日誌保障 rename 的原子性，
+    但不保證最近一次 rename 在斷電後一定已落盤（見 README 限制說明）。"""
+    if os.name == "nt":
+        return
+    fd = os.open(str(directory), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in _FSYNC_UNSUPPORTED_ERRNOS:
+            raise
+    finally:
+        os.close(fd)
+
+
+_durable_dirs: set[tuple] = set()
+_durable_dirs_lock = threading.Lock()
+
+
+def _dir_identity(path: Path) -> tuple:
+    """目錄身分：路徑＋裝置號＋inode（macOS 另加建立時間），同一路徑刪除後重建會得到不同身分。"""
+    st = os.stat(path)
+    return (str(path), st.st_dev, st.st_ino, getattr(st, "st_birthtime", None))
+
+
+def _mkdir_durable(directory: Path) -> None:
+    """DUR-01：建立目錄（含缺少的上層），並確保每一層的目錄項目已持久。
+    以「本行程已確認持久的目錄身分」判斷，而非看目錄是否存在：
+    上層 fsync 失敗（例如 EIO）時不記入，下次重新 fsync；並行建立各自確認；
+    目錄被刪除或改名後在同一路徑重建，身分不同，會重新做屏障。
+    每次呼叫都逐層 stat 到根目錄；只對尚未確認的層做一般 fsync（成本很低）。
+    Windows 無目錄 fsync（見 _fsync_dir），只建立目錄。"""
+    directory.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        return
+    # 每次都檢查到根目錄（每層一次 stat），不因某層已確認就停止：
+    # 外部重建祖先後把子目錄移回原路徑時，子目錄身分不變，但新祖先仍需要屏障。
+    # 一旦某層未確認（新建、重建或身分改變），其下每一層的目錄項目也可能是新的（例如子目錄被移入新祖先），
+    # 因此從最上層未確認者開始，往下全部重新確認。
+    levels = []
+    probe = directory
+    while probe != probe.parent:
+        levels.append(_dir_identity(probe))
+        probe = probe.parent
+    levels.reverse()  # 由上而下
+    with _durable_dirs_lock:
+        first = next((i for i, ident in enumerate(levels) if ident not in _durable_dirs), None)
+        chain = [] if first is None else levels[first:]
+        # 先撤銷整條鏈的確認，每層成功後才重新記入；中途失敗時其下各層維持未確認，下次重試會補做。
+        _durable_dirs.difference_update(chain)
+    for ident in chain:  # 由上而下：上層目錄項目先持久，再處理下一層
+        _fsync_dir(Path(ident[0]).parent)
+        with _durable_dirs_lock:
+            _durable_dirs.add(ident)
+
+
 def _atomic_write_bytes(target: Path, data: bytes | _PreparedPortableWrite) -> None:
     if target.is_symlink():
         raise RuntimeError(f"refuse symlink target: {target}")
     if isinstance(data, _PreparedPortableWrite):
         _retry_on_permission_error(lambda: os.replace(str(data.path), str(target)))
+        _fsync_dir(target.parent)
         return
-    target.parent.mkdir(parents=True, exist_ok=True)
+    _mkdir_durable(target.parent)
     fd = -1
     tmp_path: Optional[Path] = None
     try:
@@ -362,8 +447,11 @@ def _atomic_write_bytes(target: Path, data: bytes | _PreparedPortableWrite) -> N
             fd = -1
             handle.write(data)
             handle.flush()
+            # DUR-01：替換前先把內容落盤；否則斷電後可能出現「新檔名、空內容」
+            _fsync_fd(handle.fileno(), full=bool(marker))
         _retry_on_permission_error(lambda: os.replace(str(tmp_path), str(target)))
         tmp_path = None
+        _fsync_dir(target.parent)
     finally:
         if fd >= 0:
             os.close(fd)
@@ -376,7 +464,7 @@ def _staged_portable_write(target: Path, data: bytes):
     """先在鎖外完整寫好同目錄暫存檔，臨界區只執行原子替換。"""
     if target.is_symlink():
         raise ValueError("target is a symlink")
-    target.parent.mkdir(parents=True, exist_ok=True)
+    _mkdir_durable(target.parent)
     fd, name = tempfile.mkstemp(prefix=f".{target.name}.mesh-portable-", suffix=".tmp", dir=str(target.parent))
     staged = Path(name)
     try:
@@ -384,6 +472,8 @@ def _staged_portable_write(target: Path, data: bytes):
             fd = -1
             out.write(data)
             out.flush()
+            # DUR-01：暫存檔內容在鎖外先落盤，臨界區只做替換（＋目錄 fsync）
+            _fsync_fd(out.fileno())
         def commit():
             _atomic_write_bytes(target, _PreparedPortableWrite(staged))
         yield commit
@@ -559,6 +649,9 @@ class MeshDaemon:
         self._last_sync_times = {}
         self.last_sync_stats: Dict[str, Any] = self._empty_stats()
         self._server_conn_lock = threading.Lock()  # ARCH-01：start() 路徑連線序列化
+        self._server_generation = 0  # ARCH-02：每次 start() 遞增，舊世代的排隊連線不得開始同步
+        self._server_sock_lock = threading.Lock()  # ARCH-02：保護 _server_sock 的建立／發布／關閉
+        self._server_pending = threading.BoundedSemaphore(16)  # ARCH-02：start() 路徑排隊／處理中連線上限
         # BUG-13：掃描結果與打包略過清單改為「每個執行緒各一份」。MeshDaemon 的 TCP 伺服器對每個連線開獨立執行緒，
         # 原本的 daemon 層級共用狀態會被並行掃描互相清空；不用鎖序列化整個同步，因為兩台設備同時互相同步時
         # 各自持鎖去連對方會互相死結。對外的 last_sync_stats 只在掃描／失敗記錄時以小鎖整組原子發布。
@@ -733,6 +826,9 @@ class MeshDaemon:
                 with os.fdopen(fd, "wb") as out:
                     fd = -1
                     out.write(raw)
+                    out.flush()
+                    _fsync_fd(out.fileno(), full=True)  # DUR-01：損毀證據在任何後續動作前先落盤
+                _fsync_dir(backup.parent)
             except BaseException:
                 backup.unlink(missing_ok=True)
                 raise
@@ -1163,6 +1259,7 @@ class MeshDaemon:
                     raise VectorClockConflictError("portable_rollback_changed")
                 if restore is None:
                     dest_file.unlink()
+                    _fsync_dir(dest_file.parent)  # DUR-01：刪除也要持久，否則斷電後新檔可能復活
                 else:
                     restore()
                 try:
@@ -1189,7 +1286,7 @@ class MeshDaemon:
             return None
 
     def _write_merge_base(self, rel_posix: str, data: bytes) -> None:
-        self.sync_base_dir.mkdir(parents=True, exist_ok=True)
+        _mkdir_durable(self.sync_base_dir)  # DUR-01
         base_file = self.sync_base_dir / rel_posix
         base_resolved = self.sync_base_dir.resolve()
         dest = base_file.resolve()
@@ -1652,7 +1749,7 @@ class MeshDaemon:
         target_dir = self.skills_root / skill_name
         try:
             raw_zip = base64.b64decode(b64_pkg)
-            target_dir.mkdir(parents=True, exist_ok=True)
+            _mkdir_durable(target_dir)  # DUR-01
             with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
                 for member in zf.infolist():
                     member_path = Path(member.filename)
@@ -1662,9 +1759,9 @@ class MeshDaemon:
                     if not str(dest_file).startswith(str(target_dir.resolve())):
                         continue
                     if member.is_dir():
-                        dest_file.mkdir(parents=True, exist_ok=True)
+                        _mkdir_durable(dest_file)
                     else:
-                        dest_file.parent.mkdir(parents=True, exist_ok=True)
+                        _mkdir_durable(dest_file.parent)
                         with zf.open(member) as src:
                             _atomic_write_bytes(dest_file, src.read())
             return True
@@ -1959,29 +2056,83 @@ class MeshDaemon:
             except OSError:
                 pass
 
-    def _handle_sync_client_serialized(self, conn, addr):
+    def _handle_sync_client_serialized(self, conn, addr, generation=None):
         """ARCH-01：直接啟動 MeshDaemon.start() 時，同一個 daemon 的多條連線逐一處理，
         避免共用的 last_sync_stats／掃描狀態被並行連線交錯寫成混合快照。
         正式服務路徑（BackgroundP2PSyncManager）每條連線自建 daemon 並在 _sync_lock 內執行，不經此處。"""
-        with self._server_conn_lock:
-            self._handle_sync_client(conn, addr)
-
-    def _run_sync_server(self):
-        self._server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
-            self._server_sock.bind(("0.0.0.0", self.sync_port))
-            self._server_sock.listen(5)
-            self._server_sock.settimeout(1.0)
-        except Exception as e:
-            print(f"❌ [MeshDaemon] TCP 同步伺服器綁定失敗 ({self.sync_port}): {e}")
-            return
+            with self._server_conn_lock:
+                if not self.is_running or (generation is not None and generation != self._server_generation):
+                    # ARCH-02：停止後（含停止後立即重啟）才輪到的排隊連線直接關閉，不再開始同步。
+                    # 設計語意：stop() 不中斷已通過此檢查的同步（與停止時已在進行中的同步相同），
+                    # 否則 stop() 必須等待同步結束。
+                    conn.close()
+                    return
+                self._handle_sync_client(conn, addr)
+        finally:
+            self._server_pending.release()
 
-        while self.is_running:
+    def _run_sync_server(self, generation=None, ready: Optional[threading.Event] = None):
+        # ARCH-02：世代在伺服器執行緒建立時就固定，舊伺服器迴圈不會把連線標成新世代
+        if generation is None:
+            generation = self._server_generation
+        # ARCH-02：socket 先建在區域變數；只有世代仍相符時才在小鎖下發布到 self._server_sock。
+        # 延遲啟動的舊伺服器執行緒不會覆寫新伺服器的 socket，也不會搶先綁定埠。
+        try:
+            with self._server_sock_lock:
+                if not self.is_running or generation != self._server_generation:
+                    return
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    sock.bind(("0.0.0.0", self.sync_port))
+                    sock.listen(32)  # ARCH-02：backlog 大於排隊上限 16，突發連線由上限邏輯拒絕而非核心 RST
+                    sock.settimeout(1.0)
+                except Exception as e:
+                    sock.close()
+                    print(f"❌ [MeshDaemon] TCP 同步伺服器綁定失敗 ({self.sync_port}): {e}")
+                    return
+                self._server_sock = sock
+        finally:
+            # 已開始監聽、綁定失敗或世代已過期，都通知 start() 不必再等
+            if ready is not None:
+                ready.set()
+
+        try:
+            self._serve_accept_loop(sock, generation)
+        finally:
+            # 自己建立的 socket 一律由自己關閉；只在仍是目前發布者時才清除共用參照
+            with self._server_sock_lock:
+                if self._server_sock is sock:
+                    self._server_sock = None
             try:
-                conn, addr = self._server_sock.accept()
-                t = threading.Thread(target=self._handle_sync_client_serialized, args=(conn, addr), daemon=True)
-                t.start()
+                sock.close()
+            except OSError:
+                pass
+
+    def _serve_accept_loop(self, sock, generation):
+        while self.is_running and generation == self._server_generation:
+            try:
+                conn, addr = sock.accept()
+                # ARCH-02：排隊中的連線數有上限，超過時直接拒絕，避免無上限累積執行緒
+                if not self._server_pending.acquire(blocking=False):
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                    continue
+                try:
+                    t = threading.Thread(target=self._handle_sync_client_serialized,
+                                         args=(conn, addr, generation), daemon=True)
+                    t.start()
+                except Exception:
+                    # 執行緒建立／啟動失敗：釋放名額並關閉連線，伺服器迴圈繼續運作
+                    self._server_pending.release()
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                    continue
             except socket.timeout:
                 continue
             except OSError:
@@ -2213,18 +2364,27 @@ class MeshDaemon:
         multi_peer_grace: float = 0.0,
     ) -> tuple[bool, Optional[str]]:
         """開立接收窗口（支援多台同 Key 設備與指紋防死鎖協商）。"""
-        self.last_sync_stats = self._empty_stats()
-        self.is_running = True
-        self._serve_once_mode = True
-        self._server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._server_sock.bind(("0.0.0.0", self.sync_port))
-        self._server_sock.listen(5)
-        self._server_sock.settimeout(0.5)
-
-        t_disc = threading.Thread(target=self._run_discovery_listener, daemon=True)
-        t_disc.start()
-        self.broadcast_hello()
+        # ARCH-02：serve_once() 與 start() 互斥；進入時在 _server_sock_lock 下完成
+        # 「標記執行中→遞增世代→綁定→發布 socket」，stop() 無法插在綁定與發布之間。
+        # 持有自己的 socket 區域參照，stop() 清除共用參照後不會 AttributeError。
+        with self._server_sock_lock:
+            if self.is_running:
+                raise RuntimeError("MeshDaemon 已在執行中，serve_once() 不可與 start() 並用")
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind(("0.0.0.0", self.sync_port))
+                sock.listen(5)
+                sock.settimeout(0.5)
+            except Exception:
+                sock.close()
+                raise
+            self.last_sync_stats = self._empty_stats()
+            self._server_generation += 1
+            generation = self._server_generation
+            self.is_running = True
+            self._serve_once_mode = True
+            self._server_sock = sock
 
         local_fp = self.pairing_mgr.local_fingerprint.upper()
         candidates = list(active_probe_candidates or [])
@@ -2237,11 +2397,14 @@ class MeshDaemon:
         grace_deadline: Optional[float] = None
 
         try:
+            t_disc = threading.Thread(target=self._run_discovery_listener, args=(generation,), daemon=True)
+            t_disc.start()
+            self.broadcast_hello()
             while self.is_running and time.time() < deadline:
                 if grace_deadline is not None and time.time() >= grace_deadline:
                     break
                 try:
-                    conn, addr = self._server_sock.accept()
+                    conn, addr = sock.accept()
                     self._handle_sync_client(conn, addr)
                     handled = True
                     role = "server"
@@ -2251,6 +2414,9 @@ class MeshDaemon:
                     continue
                 except socket.timeout:
                     pass
+                except OSError:
+                    # socket 已被 stop() 關閉：結束接收窗口
+                    break
 
                 now = time.time()
                 if (candidates or probe_ips) and (now - last_probe) >= 1.5:
@@ -2282,7 +2448,15 @@ class MeshDaemon:
                     if handled and multi_peer_grace <= 0:
                         break
         finally:
-            self.stop()
+            # 只在世代仍是自己時才停止（stop 內於同一把鎖原子檢查）；之後已 stop／start 的新伺服器不受影響
+            self.stop(generation)
+            with self._server_sock_lock:
+                if generation == self._server_generation:
+                    self._serve_once_mode = False
+            try:
+                sock.close()
+            except OSError:
+                pass
         return handled, role
 
     def handle_discovered_peer(self, peer_ip: str, peer_port: int, peer_fp: str):
@@ -2381,97 +2555,163 @@ class MeshDaemon:
             pass
         return found
 
-    def _run_discovery_listener(self):
-        self._udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    def _run_discovery_listener(self, generation: Optional[int] = None, ready: Optional[threading.Event] = None):
+        # ARCH-02：與 TCP 伺服器相同——區域 socket、世代相符才在鎖下發布、結束時只清自己的參照
+        if generation is None:
+            generation = self._server_generation
         try:
-            self._udp_sock.bind(("0.0.0.0", self.discovery_port))
-            self._udp_sock.settimeout(1.0)
-        except Exception as e:
-            print(f"❌ [MeshDaemon] UDP 探針監聽綁定失敗 ({self.discovery_port}): {e}")
-            return
+            with self._server_sock_lock:
+                if not self.is_running or generation != self._server_generation:
+                    return
+                udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    udp.bind(("0.0.0.0", self.discovery_port))
+                    udp.settimeout(1.0)
+                except Exception as e:
+                    udp.close()
+                    print(f"❌ [MeshDaemon] UDP 探針監聽綁定失敗 ({self.discovery_port}): {e}")
+                    return
+                self._udp_sock = udp
+        finally:
+            if ready is not None:
+                ready.set()
 
-        while self.is_running:
+        try:
+            while self.is_running and generation == self._server_generation:
+                try:
+                    data, addr = udp.recvfrom(4096)
+                    valid, pkt, _ = verify_discovery_packet(
+                        data, self.cluster_token, seen_nonces=self.seen_nonces, expected_key_id=self.key_id,
+                    )
+                    if valid and pkt:
+                        peer_fp = str(pkt.get("device_id", "")).upper()
+                        peer_port = pkt.get("sync_port", DEFAULT_SYNC_PORT)
+                        pkt_type = pkt.get("type", "hello")
+                        peer_ip = addr[0]
+
+                        if peer_fp and peer_fp != self.pairing_mgr.local_fingerprint.upper():
+                            if self.pairing_mgr.is_trusted(peer_fp):
+                                self.pairing_mgr.update_device_ip(peer_fp, peer_ip)
+
+                            if pkt_type in ("hello", "probe"):
+                                try:
+                                    reply_pkt = create_discovery_packet(
+                                        device_id=self.pairing_mgr.local_fingerprint,
+                                        token=self.cluster_token,
+                                        sync_port=self.sync_port,
+                                        pkt_type="probe_reply",
+                                        key_id=self.key_id,
+                                    )
+                                    udp.sendto(reply_pkt, addr)
+                                except Exception:
+                                    pass
+
+                            if pkt_type != "probe_reply" and self.is_running and not self._serve_once_mode:
+                                threading.Thread(
+                                    target=self.handle_discovered_peer,
+                                    args=(peer_ip, peer_port, peer_fp),
+                                    daemon=True,
+                                ).start()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+        finally:
+            with self._server_sock_lock:
+                if self._udp_sock is udp:
+                    self._udp_sock = None
             try:
-                data, addr = self._udp_sock.recvfrom(4096)
-                valid, pkt, _ = verify_discovery_packet(
-                    data, self.cluster_token, seen_nonces=self.seen_nonces, expected_key_id=self.key_id,
-                )
-                if valid and pkt:
-                    peer_fp = str(pkt.get("device_id", "")).upper()
-                    peer_port = pkt.get("sync_port", DEFAULT_SYNC_PORT)
-                    pkt_type = pkt.get("type", "hello")
-                    peer_ip = addr[0]
-
-                    if peer_fp and peer_fp != self.pairing_mgr.local_fingerprint.upper():
-                        if self.pairing_mgr.is_trusted(peer_fp):
-                            self.pairing_mgr.update_device_ip(peer_fp, peer_ip)
-
-                        if pkt_type in ("hello", "probe"):
-                            try:
-                                reply_pkt = create_discovery_packet(
-                                    device_id=self.pairing_mgr.local_fingerprint,
-                                    token=self.cluster_token,
-                                    sync_port=self.sync_port,
-                                    pkt_type="probe_reply",
-                                    key_id=self.key_id,
-                                )
-                                self._udp_sock.sendto(reply_pkt, addr)
-                            except Exception:
-                                pass
-
-                        if pkt_type != "probe_reply" and self.is_running and not self._serve_once_mode:
-                            threading.Thread(
-                                target=self.handle_discovered_peer,
-                                args=(peer_ip, peer_port, peer_fp),
-                                daemon=True,
-                            ).start()
-            except socket.timeout:
-                continue
+                udp.close()
             except OSError:
-                break
+                pass
 
-    def _run_heartbeat_loop(self):
-        while self.is_running:
+    def _run_heartbeat_loop(self, generation: Optional[int] = None):
+        # ARCH-02：舊世代的心跳執行緒在 stop／start 後自行結束，不與新世代重複廣播
+        if generation is None:
+            generation = self._server_generation
+
+        def alive() -> bool:
+            return self.is_running and generation == self._server_generation
+
+        while alive():
             self.broadcast_hello()
             for _ in range(30):
-                if not self.is_running:
+                if not alive():
                     break
                 time.sleep(1)
 
     def start(self, background: bool = True):
-        if self.is_running:
-            return
-        self.is_running = True
+        # ARCH-02：生命週期轉換（start／stop／serve_once 進出）一律在 _server_sock_lock 內完成，並以世代區分。
+        with self._server_sock_lock:
+            if self.is_running:
+                return
+            self.is_running = True
+            self._serve_once_mode = False  # start() 為常駐模式；舊 serve_once 殘留的模式旗標不得影響本世代
+            self._server_generation += 1
+            generation = self._server_generation
 
-        t_server = threading.Thread(target=self._run_sync_server, daemon=True)
-        t_disc = threading.Thread(target=self._run_discovery_listener, daemon=True)
-        t_hb = threading.Thread(target=self._run_heartbeat_loop, daemon=True)
+        server_ready = threading.Event()
+        disc_ready = threading.Event()
+        try:
+            t_server = threading.Thread(target=self._run_sync_server, args=(generation, server_ready), daemon=True)
+            t_disc = threading.Thread(target=self._run_discovery_listener, args=(generation, disc_ready), daemon=True)
+            t_hb = threading.Thread(target=self._run_heartbeat_loop, args=(generation,), daemon=True)
+            threads = [t_server, t_disc, t_hb]  # 區域清單：並行的另一次 start() 不會讓這裡啟動到別的世代的執行緒
+            for t in threads:
+                t.start()
+            with self._server_sock_lock:
+                if generation == self._server_generation:
+                    self._threads = threads
+        except Exception:
+            # 執行緒啟動失敗：只停止本世代（已啟動的執行緒會因 is_running／世代不符自行結束）
+            self.stop(generation)
+            raise
+        # 等伺服器開始監聽（或綁定失敗）才返回，呼叫端不會在監聽前連線而被拒；最多 2 秒
+        server_ready.wait(timeout=2.0)
+        disc_ready.wait(timeout=2.0)
+        with self._server_sock_lock:
+            listening = self._server_sock is not None and generation == self._server_generation
+            # 探索監聽為輔助功能：綁定失敗不阻止 TCP 同步，但如實回報；即時狀態可查 discovery_listening
+            discovery_ok = self._udp_sock is not None and generation == self._server_generation
 
-        self._threads = [t_server, t_disc, t_hb]
-        for t in self._threads:
-            t.start()
-
+        if not listening:
+            # TCP 綁定失敗或逾時：停止本世代，讓呼叫端可直接重試 start()
+            self.stop(generation)
+            raise RuntimeError(f"MeshDaemon TCP 同步伺服器未就緒（綁定失敗或逾時），Port: {self.sync_port}")
         self.broadcast_hello()
-        print(f"🌐 [MeshDaemon] 守護程序已就緒 (Fingerprint: {self.pairing_mgr.local_fingerprint}, Port: {self.sync_port})")
+        if discovery_ok:
+            print(f"🌐 [MeshDaemon] 守護程序已就緒 (Fingerprint: {self.pairing_mgr.local_fingerprint}, Port: {self.sync_port})")
+        else:
+            print(f"⚠️ [MeshDaemon] TCP 同步已就緒，但 UDP 探索監聽未啟動 (Fingerprint: {self.pairing_mgr.local_fingerprint}, Port: {self.sync_port}, Discovery: {self.discovery_port})")
 
         if not background:
             try:
-                while self.is_running:
+                while self.is_running and generation == self._server_generation:
                     time.sleep(1)
             except KeyboardInterrupt:
-                self.stop()
+                self.stop(generation)
 
-    def stop(self):
-        self.is_running = False
-        if self._server_sock:
-            try:
-                self._server_sock.close()
-            except OSError:
-                pass
-        if self._udp_sock:
-            try:
-                self._udp_sock.close()
-            except OSError:
-                pass
+    @property
+    def discovery_listening(self) -> bool:
+        """ARCH-02：UDP 探索監聽目前是否確實在執行（即時由持有的 socket 判斷，stop／執行緒退出後即為 False）。"""
+        with self._server_sock_lock:
+            return self.is_running and self._udp_sock is not None
+
+    def stop(self, generation: Optional[int] = None):
+        """停止 daemon。指定 generation 時，只有世代仍相符才停止（檢查與停止在同一把鎖內原子完成），
+        已被 stop／start 取代的舊呼叫者不會停掉新伺服器。"""
+        with self._server_sock_lock:
+            if generation is not None and generation != self._server_generation:
+                return
+            self.is_running = False
+            sock, self._server_sock = self._server_sock, None
+            udp, self._udp_sock = self._udp_sock, None
+            # 在鎖內關閉：stop() 返回前埠已釋放，緊接著的 start() 不會因舊 socket 仍佔用而綁定失敗
+            for owned in (sock, udp):
+                if owned:
+                    try:
+                        owned.close()
+                    except OSError:
+                        pass
         print("🛑 [MeshDaemon] 守護程序已安全停止。")

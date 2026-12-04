@@ -11,6 +11,7 @@ memory/journal.py - 裝置隔離的 Append-Only 增量記憶日誌管理器
 
 from __future__ import annotations
 
+import errno
 import os
 import sys
 import json
@@ -35,6 +36,35 @@ except ImportError:  # pragma: no cover - Windows 專用
         msvcrt = None
 
 
+_WINDOWS_LOCK_TIMEOUT = 10.0  # 與 LK_LOCK 的 10 次×1 秒相同的總逾時
+# msvcrt.locking(LK_NBLCK) 遇到他人持鎖時拋出的錯誤碼
+_LOCK_CONTENTION_ERRNOS = frozenset(
+    code for code in (getattr(errno, name, None) for name in ("EACCES", "EDEADLOCK", "EDEADLK"))
+    if code is not None
+)
+
+
+def _msvcrt_lock_with_backoff(fd: int, *, timeout: float = _WINDOWS_LOCK_TIMEOUT,
+                              _locking=None, _sleep=time.sleep, _monotonic=time.monotonic) -> None:
+    """BUG-15：以非阻塞嘗試＋指數退避（5→50 ms）取得 Windows 位元組鎖，逾時拋出原本的 OSError。
+    _locking／_sleep／_monotonic 供測試注入（非 Windows 平台也能驗證退避邏輯）。"""
+    locking = _locking or msvcrt.locking
+    nb_flag = getattr(msvcrt, "LK_NBLCK", 2) if msvcrt is not None else 2
+    deadline = _monotonic() + timeout
+    delay = 0.005
+    while True:
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            locking(fd, nb_flag, 1)
+            return
+        except OSError as exc:
+            # 只有鎖競爭（EACCES／EDEADLOCK）才重試；無效描述符、I/O 錯誤等立即拋出
+            if exc.errno not in _LOCK_CONTENTION_ERRNOS or _monotonic() >= deadline:
+                raise
+            _sleep(delay)
+            delay = min(delay * 2, 0.05)
+
+
 @contextmanager
 def journal_append_lock(journal_path: Path) -> Iterator[None]:
     """序列化同一個 journal 的追加寫入（BUG-05）。
@@ -44,6 +74,9 @@ def journal_append_lock(journal_path: Path) -> Iterator[None]:
     - 「先讀已有 event_id 再追加」的去重流程，兩個寫入者同時執行會重複寫入（任何平台）。
     鎖檔為同目錄的 `.<journal 檔名>.lock`，以「.」開頭，mesh 同步與 list_all_journals 都會略過。
     Unix 用 fcntl.flock；Windows 用 msvcrt.locking（約 10 秒取不到鎖即拋出 OSError）。
+    BUG-15：Windows 的 LK_LOCK 取不到鎖時固定睡 1 秒才重試，多個等待者時延遲累積到數秒
+    （並行掃描因此超過 5 秒期限而 manifest_unstable）；改用 LK_NBLCK 非阻塞嘗試＋短退避（5→50 ms），
+    總逾時維持 10 秒。
     """
     journal_path = Path(journal_path)
     journal_path.parent.mkdir(parents=True, exist_ok=True)
@@ -54,8 +87,7 @@ def journal_append_lock(journal_path: Path) -> Iterator[None]:
         if fcntl is not None:
             fcntl.flock(fd, fcntl.LOCK_EX)
         elif msvcrt is not None:  # pragma: no cover - Windows 專用
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            _msvcrt_lock_with_backoff(fd)
         locked = True
         yield
     finally:
