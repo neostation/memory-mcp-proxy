@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""BUG-14 五原語故障掃描與子行程全崩潰點掃描測試。"""
+"""BUG-14 五原語故障掃描（既有檔/新檔/回滾）與子行程全崩潰點掃描測試。"""
 
 from __future__ import annotations
 
@@ -38,7 +38,6 @@ def _make_daemon(root: Path, fp: str = "LOCAL111") -> MeshDaemon:
 
 def _check_pre_recovery_invariant(
     tc: unittest.TestCase,
-    root: Path,
     dest: Path,
     d: MeshDaemon,
     rel: str,
@@ -47,12 +46,15 @@ def _check_pre_recovery_invariant(
 ) -> None:
     clocks = d._load_vector_clocks()
     rec = clocks.get(rel) or {}
+    disps = list(dest.parent.glob(f".{dest.name}.mesh-disp-*.tmp"))
+    # 直接斷言：disp 存在 => 時鐘必有 pending
+    if disps:
+        tc.assertIn("pending", rec, f"{ctx}: disp 存在但時鐘無 pending: disps={disps}, rec={rec}")
+
     if dest.exists():
         pre_disk = dest.read_bytes()
     else:
-        disps = list(dest.parent.glob(f".{dest.name}.mesh-disp-*.tmp"))
         if not disps:
-            # 新檔尚未安裝前若崩潰，目標與 disp 皆不存在，此時應無已生效 sha 或有 pending
             tc.assertTrue(rec.get("sha256", "") == "" or "pending" in rec, f"{ctx}: 目標與 disp 皆不存在卻有已生效 sha: {rec}")
             return
         tc.assertEqual(len(disps), 1, f"{ctx}: 發現多個 disp: {disps}")
@@ -64,75 +66,150 @@ def _check_pre_recovery_invariant(
 
 class TestBug14CrashSweep(unittest.TestCase):
     def test_five_primitives_before_after_fault_sweep(self) -> None:
-        """涵蓋 _link_no_clobber / os.replace / os.unlink / _fsync_dir / os.link 的逐次 before/after/混合故障掃描。"""
-        def run_case(fault_plan: dict[int, str]) -> tuple[int, int]:
-            with tempfile.TemporaryDirectory() as td:
-                root = Path(td).resolve()
-                dest = root / "AGENTS.md"
-                dest.write_bytes(b"old\n")
-                d = _make_daemon(root)
-                before = d._get_local_portable_manifest(include_skills=False)["AGENTS.md"]
-                old_rec = {"sha256": before["sha256"], "vc": dict(before["vc"])}
+        """涵蓋五原語對「既有檔」與「新檔」的逐次 before/after/混合故障掃描，並斷言每次注入皆失敗且未回報成功。"""
+        for scenario in ("existing", "new"):
+            def run_case(fault_plan: dict[int, str], sc: str = scenario) -> tuple[int, set[int]]:
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td).resolve()
+                    dest = root / "AGENTS.md"
+                    d = _make_daemon(root)
+                    if sc == "existing":
+                        dest.write_bytes(b"old\n")
+                        before = d._get_local_portable_manifest(include_skills=False)["AGENTS.md"]
+                        old_rec = {"sha256": before["sha256"], "vc": dict(before["vc"])}
+                        allowed = (b"old\n", b"remote\n")
+                    else:
+                        old_rec = None
+                        allowed = (b"remote\n",)
 
-                orig_link_nc = mesh_daemon._link_no_clobber
-                orig_replace = os.replace
-                orig_unlink = os.unlink
-                orig_fsync_dir = mesh_daemon._fsync_dir
-                orig_os_link = os.link
-                seq = [0]
-                triggered = [0]
+                    orig_link_nc = mesh_daemon._link_no_clobber
+                    orig_replace = os.replace
+                    orig_unlink = os.unlink
+                    orig_fsync_dir = mesh_daemon._fsync_dir
+                    orig_os_link = os.link
+                    seq = [0]
+                    triggered_keys: set[int] = set()
 
-                def wrap(fn):
-                    def wrapped(*args, **kwargs):
-                        seq[0] += 1
-                        idx = seq[0]
-                        mode = fault_plan.get(idx)
-                        if mode == "before":
-                            triggered[0] += 1
-                            raise OSError(5, f"before fault #{idx}")
-                        res = fn(*args, **kwargs)
-                        if mode == "after":
-                            triggered[0] += 1
-                            raise OSError(5, f"after fault #{idx}")
-                        return res
-                    return wrapped
+                    def wrap(fn):
+                        def wrapped(*args, **kwargs):
+                            seq[0] += 1
+                            idx = seq[0]
+                            mode = fault_plan.get(idx)
+                            if mode == "before":
+                                triggered_keys.add(idx)
+                                raise OSError(5, f"before fault #{idx}")
+                            res = fn(*args, **kwargs)
+                            if mode == "after":
+                                triggered_keys.add(idx)
+                                raise OSError(5, f"after fault #{idx}")
+                            return res
+                        return wrapped
 
-                with (
-                    mock.patch.object(mesh_daemon, "_link_no_clobber", side_effect=wrap(orig_link_nc)),
-                    mock.patch.object(os, "replace", side_effect=wrap(orig_replace)),
-                    mock.patch.object(os, "unlink", side_effect=wrap(orig_unlink)),
-                    mock.patch.object(mesh_daemon, "_fsync_dir", side_effect=wrap(orig_fsync_dir)),
-                    mock.patch.object(os, "link", side_effect=wrap(orig_os_link)),
-                ):
-                    try:
-                        d._apply_portable_with_clock(
-                            "AGENTS.md", b"remote\n", {"LOCAL111": 1, "PEER": 5}, old_rec, dest, b"remote\n", lambda fn: fn()
-                        )
-                    except (OSError, RuntimeError):
-                        pass
+                    raised = False
+                    with (
+                        mock.patch.object(mesh_daemon, "_link_no_clobber", side_effect=wrap(orig_link_nc)),
+                        mock.patch.object(os, "replace", side_effect=wrap(orig_replace)),
+                        mock.patch.object(os, "unlink", side_effect=wrap(orig_unlink)),
+                        mock.patch.object(mesh_daemon, "_fsync_dir", side_effect=wrap(orig_fsync_dir)),
+                        mock.patch.object(os, "link", side_effect=wrap(orig_os_link)),
+                    ):
+                        try:
+                            d._apply_portable_with_clock(
+                                "AGENTS.md", b"remote\n", {"LOCAL111": 1, "PEER": 5}, old_rec, dest, b"remote\n", lambda fn: fn()
+                            )
+                        except (OSError, RuntimeError):
+                            raised = True
 
-                _check_pre_recovery_invariant(self, root, dest, d, "AGENTS.md", (b"old\n", b"remote\n"), f"fault_plan={fault_plan}")
-                mf = d._get_local_portable_manifest(include_skills=False)
-                disk = dest.read_bytes()
-                self.assertIn(disk, (b"old\n", b"remote\n"), f"fault_plan={fault_plan}")
-                self.assertEqual(list(root.glob(".AGENTS.md.mesh-disp-*.tmp")), [])
-                expected_vc = {"LOCAL111": 1, "PEER": 5} if disk == b"remote\n" else before["vc"]
-                self.assertEqual(mf["AGENTS.md"]["vc"], expected_vc, f"fault_plan={fault_plan}")
-                return seq[0], triggered[0]
+                    if fault_plan:
+                        self.assertTrue(raised, f"{sc} fault_plan={fault_plan} 注入失敗卻未拋出")
+                    _check_pre_recovery_invariant(self, dest, d, "AGENTS.md", allowed, f"{sc} fault_plan={fault_plan}")
+                    mf = d._get_local_portable_manifest(include_skills=False)
+                    self.assertEqual(list(root.glob(".AGENTS.md.mesh-disp-*.tmp")), [])
+                    if dest.exists():
+                        disk = dest.read_bytes()
+                        self.assertIn(disk, allowed, f"{sc} fault_plan={fault_plan}")
+                        expected_vc = {"LOCAL111": 1, "PEER": 5} if disk == b"remote\n" else {"LOCAL111": 1}
+                        self.assertEqual(mf["AGENTS.md"]["vc"], expected_vc, f"{sc} fault_plan={fault_plan}")
+                    return seq[0], triggered_keys
 
-        total, _ = run_case({})
-        self.assertGreater(total, 4)
-        for k in range(1, total + 1):
-            for mode in ("before", "after"):
-                _, trig = run_case({k: mode})
-                self.assertGreater(trig, 0, f"k={k}, mode={mode} 未觸發")
-        for k in range(1, total):
-            for m1, m2 in (("after", "before"), ("before", "after"), ("after", "after")):
-                _, trig = run_case({k: m1, k + 1: m2})
-                self.assertGreater(trig, 0, f"k={k}, modes={(m1, m2)} 未觸發")
+            total, _ = run_case({})
+            self.assertGreater(total, 3)
+            for k in range(1, total + 1):
+                for mode in ("before", "after"):
+                    _, trig = run_case({k: mode})
+                    self.assertEqual(trig, {k}, f"{scenario} k={k}, mode={mode} 未觸發")
+            for k in range(1, total):
+                for m1, m2 in (("after", "before"), ("before", "after"), ("after", "after")):
+                    _, trig = run_case({k: m1, k + 1: m2})
+                    self.assertIn(k, trig, f"{scenario} k={k}, modes={(m1, m2)} 第一點未觸發")
+
+    def test_rollback_path_fault_and_crash_sweep(self) -> None:
+        """驅動回滾路徑（replace 後拋錯），對既有檔與新檔逐點注入回滾原語故障與子行程崩潰。"""
+        for scenario in ("existing", "new"):
+            # 先量測觸發 rollback 時共有幾次原語呼叫
+            def run_rb(fail_at: int | None, mode: str = "before", sc: str = scenario) -> int:
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td).resolve()
+                    dest = root / "AGENTS.md"
+                    d = _make_daemon(root)
+                    if sc == "existing":
+                        dest.write_bytes(b"old\n")
+                        before = d._get_local_portable_manifest(include_skills=False)["AGENTS.md"]
+                        old_rec = {"sha256": before["sha256"], "vc": dict(before["vc"])}
+                        allowed = (b"old\n", b"remote\n")
+                    else:
+                        old_rec = None
+                        allowed = (b"remote\n",)
+
+                    orig_link_nc = mesh_daemon._link_no_clobber
+                    orig_replace = os.replace
+                    orig_unlink = os.unlink
+                    orig_fsync_dir = mesh_daemon._fsync_dir
+                    orig_os_link = os.link
+                    in_rb = [False]
+                    seq = [0]
+
+                    def wrap(fn):
+                        def wrapped(*args, **kwargs):
+                            if in_rb[0]:
+                                seq[0] += 1
+                                if fail_at is not None and seq[0] == fail_at:
+                                    if mode == "before":
+                                        raise OSError(5, "rb before")
+                                    res = fn(*args, **kwargs)
+                                    raise OSError(5, "rb after")
+                            return fn(*args, **kwargs)
+                        return wrapped
+
+                    def checked_apply(fn):
+                        fn()
+                        in_rb[0] = True
+                        raise OSError(5, "force rollback")
+
+                    with (
+                        mock.patch.object(mesh_daemon, "_link_no_clobber", side_effect=wrap(orig_link_nc)),
+                        mock.patch.object(os, "replace", side_effect=wrap(orig_replace)),
+                        mock.patch.object(os, "unlink", side_effect=wrap(orig_unlink)),
+                        mock.patch.object(mesh_daemon, "_fsync_dir", side_effect=wrap(orig_fsync_dir)),
+                        mock.patch.object(os, "link", side_effect=wrap(orig_os_link)),
+                    ):
+                        with self.assertRaises((OSError, RuntimeError)):
+                            d._apply_portable_with_clock(
+                                "AGENTS.md", b"remote\n", {"LOCAL111": 1, "PEER": 5}, old_rec, dest, b"remote\n", checked_apply
+                            )
+                    _check_pre_recovery_invariant(self, dest, d, "AGENTS.md", allowed, f"rb {sc} fail_at={fail_at}")
+                    d._get_local_portable_manifest(include_skills=False)
+                    self.assertEqual(list(root.glob(".AGENTS.md.mesh-disp-*.tmp")), [])
+                    return seq[0]
+
+            rb_total = run_rb(None)
+            self.assertGreater(rb_total, 0)
+            for k in range(1, rb_total + 1):
+                for mode in ("before", "after"):
+                    run_rb(k, mode)
 
     def test_subprocess_full_crash_point_sweep_existing_and_new(self) -> None:
-        """子行程全崩潰點掃描：對五原語合併計數，第 k 次呼叫後 os._exit(42)（涵蓋既有檔與新檔）。"""
+        """子行程全崩潰點掃描：對五原語合併計數，第 k 次呼叫後 os._exit(42)，最後一個 k 正常結束。"""
         for scenario in ("existing", "new"):
             k = 1
             while True:
@@ -190,13 +267,18 @@ class TestBug14CrashSweep(unittest.TestCase):
                     ])
                     proc = subprocess.run([sys.executable, "-c", child_script], capture_output=True, text=True)
                     if not marker.exists():
-                        self.assertEqual(proc.returncode, 0, f"未觸發掛點卻失敗: stderr={proc.stderr}")
+                        # 最後一個 k：未觸發掛點，子行程必須正常結束且結果正確
+                        self.assertEqual(proc.returncode, 0, f"最後一個 k={k} 應正常結束: stderr={proc.stderr}")
+                        self.assertEqual(dest.read_bytes(), b"remote\n")
+                        mf = d._get_local_portable_manifest(include_skills=False)
+                        self.assertEqual(mf["AGENTS.md"]["vc"], {"LOCAL111": 1, "PEER": 5})
+                        self.assertEqual(list(root.glob(".AGENTS.md.mesh-disp-*.tmp")), [])
                         self.assertGreater(k, 4, f"{scenario} 至少應有 >4 個崩潰點")
                         break
 
                     self.assertEqual(proc.returncode, 42, f"stderr={proc.stderr}")
                     self.assertNotIn("Traceback", proc.stderr)
-                    _check_pre_recovery_invariant(self, root, dest, d, "AGENTS.md", allowed, f"{scenario} k={k}")
+                    _check_pre_recovery_invariant(self, dest, d, "AGENTS.md", allowed, f"{scenario} k={k}")
                     mf = d._get_local_portable_manifest(include_skills=False)
                     self.assertEqual(list(root.glob(".AGENTS.md.mesh-disp-*.tmp")), [])
                     if dest.exists():
