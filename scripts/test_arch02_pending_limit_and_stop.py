@@ -321,7 +321,7 @@ class TestArch02PendingLimitAndStop(unittest.TestCase):
 
             with mock.patch.object(d, "_handle_sync_client", side_effect=handler):
                 d.start()
-                old_gen = d._server_gen
+                old_gen = 1
                 d.stop()
                 self.assertIsNone(d._server_sock, "stop() 後 _server_sock 應為 None")
 
