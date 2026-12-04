@@ -68,7 +68,7 @@ class TestBug14CrashSweep(unittest.TestCase):
     def test_five_primitives_before_after_fault_sweep(self) -> None:
         """涵蓋五原語對「既有檔」與「新檔」的逐次 before/after/混合故障掃描，並斷言每次注入皆失敗且未回報成功。"""
         for scenario in ("existing", "new"):
-            def run_case(fault_plan: dict[int, str], sc: str = scenario) -> tuple[int, set[int]]:
+            def run_case(fault_plan: dict[int, str], sc: str = scenario) -> tuple[int, set[int], dict[int, int]]:
                 with tempfile.TemporaryDirectory() as td:
                     root = Path(td).resolve()
                     dest = root / "AGENTS.md"
@@ -88,21 +88,28 @@ class TestBug14CrashSweep(unittest.TestCase):
                     orig_fsync_dir = mesh_daemon._fsync_dir
                     orig_os_link = os.link
                     seq = [0]
+                    depth = [0]
+                    call_depths: dict[int, int] = {}
                     triggered_keys: set[int] = set()
 
                     def wrap(fn):
                         def wrapped(*args, **kwargs):
                             seq[0] += 1
                             idx = seq[0]
-                            mode = fault_plan.get(idx)
-                            if mode == "before":
-                                triggered_keys.add(idx)
-                                raise OSError(5, f"before fault #{idx}")
-                            res = fn(*args, **kwargs)
-                            if mode == "after":
-                                triggered_keys.add(idx)
-                                raise OSError(5, f"after fault #{idx}")
-                            return res
+                            depth[0] += 1
+                            call_depths[idx] = depth[0]
+                            try:
+                                mode = fault_plan.get(idx)
+                                if mode == "before":
+                                    triggered_keys.add(idx)
+                                    raise OSError(5, f"before fault #{idx}")
+                                res = fn(*args, **kwargs)
+                                if mode == "after":
+                                    triggered_keys.add(idx)
+                                    raise OSError(5, f"after fault #{idx}")
+                                return res
+                            finally:
+                                depth[0] -= 1
                         return wrapped
 
                     raised = False
@@ -130,18 +137,49 @@ class TestBug14CrashSweep(unittest.TestCase):
                         self.assertIn(disk, allowed, f"{sc} fault_plan={fault_plan}")
                         expected_vc = {"LOCAL111": 1, "PEER": 5} if disk == b"remote\n" else {"LOCAL111": 1}
                         self.assertEqual(mf["AGENTS.md"]["vc"], expected_vc, f"{sc} fault_plan={fault_plan}")
-                    return seq[0], triggered_keys
+                    return seq[0], triggered_keys, call_depths
 
-            total, _ = run_case({})
+            total, _, call_depths = run_case({})
             self.assertGreater(total, 3)
             for k in range(1, total + 1):
                 for mode in ("before", "after"):
-                    _, trig = run_case({k: mode})
+                    _, trig, _ = run_case({k: mode})
                     self.assertEqual(trig, {k}, f"{scenario} k={k}, mode={mode} 未觸發")
+            both_triggered = 0
             for k in range(1, total):
                 for m1, m2 in (("after", "before"), ("before", "after"), ("after", "after")):
-                    _, trig = run_case({k: m1, k + 1: m2})
-                    self.assertTrue(trig, f"{scenario} k={k}, modes={(m1, m2)} 未觸發任何注入點")
+                    # 排除不可達的巢狀組合：當 k+1 在 k 內部執行（例如 _link_no_clobber 內部呼叫 os.link）
+                    # 且 m1 == 'after' 時，內層 k+1（before 或 after）都會在 k 返回前先拋出例外，使 k 的 after 永遠不可達。
+                    if call_depths.get(k + 1, 0) > call_depths.get(k, 0) and m1 == "after":
+                        continue
+                    _, trig, _ = run_case({k: m1, k + 1: m2})
+                    # 若 k 拋錯後控制流直接中斷（未進入回滾或 k+1 屬於正常路徑），只會觸發 {k}（或內層 {k+1}）；
+                    # 若 k 拋錯後進入回滾路徑且 k+1 恰好在該路徑上，則兩者皆會觸發 {k, k+1}。
+                    self.assertIn(trig, ({k}, {k + 1}, {k, k + 1}), f"{scenario} k={k}, modes={(m1, m2)} 非預期觸發: {trig}")
+                    if trig == {k, k + 1}:
+                        both_triggered += 1
+            self.assertGreater(both_triggered, 0, f"{scenario} 至少應有一組混合故障同時觸發兩點")
+
+            # 驗證透過實際同步入口 _unpack_portable_files_server 注入故障時，失敗會回報為 failed 且 applied=0
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td).resolve()
+                dest = root / "AGENTS.md"
+                d = _make_daemon(root)
+                if scenario == "existing":
+                    dest.write_bytes(b"old\n")
+                import base64, io, zipfile
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    zf.writestr("AGENTS.md", b"remote\n")
+                b64_pkg = base64.b64encode(buf.getvalue()).decode("ascii")
+                with mock.patch.object(os, "replace", side_effect=OSError(5, "sync entry fault")):
+                    report = d._unpack_portable_files_server(
+                        b64_pkg,
+                        updated_vcs={"AGENTS.md": {"LOCAL111": 1, "PEER": 5}},
+                        return_details=True,
+                    )
+                self.assertEqual(report["applied"], 0, f"{scenario} 同步入口失敗不應回報 applied")
+                self.assertEqual(report["failed_count"], 1, f"{scenario} 同步入口應回報 failed_count=1")
 
     def test_rollback_path_fault_and_crash_sweep(self) -> None:
         """驅動回滾路徑（replace 後拋錯），對既有檔與新檔逐點注入回滾原語故障與子行程崩潰。"""
@@ -168,24 +206,27 @@ class TestBug14CrashSweep(unittest.TestCase):
                     orig_os_link = os.link
                     in_rb = [False]
                     seq = [0]
+                    rb_injected_count = [0]
 
                     def wrap(fn):
                         def wrapped(*args, **kwargs):
                             if in_rb[0]:
                                 seq[0] += 1
                                 if fail_at is not None and seq[0] == fail_at:
+                                    rb_injected_count[0] += 1
                                     if mode == "before":
-                                        raise OSError(5, "rb before")
+                                        raise OSError(5, f"rb_injected_fault before #{fail_at}")
                                     res = fn(*args, **kwargs)
-                                    raise OSError(5, "rb after")
+                                    raise OSError(5, f"rb_injected_fault after #{fail_at}")
                             return fn(*args, **kwargs)
                         return wrapped
 
                     def checked_apply(fn):
                         fn()
                         in_rb[0] = True
-                        raise OSError(5, "force rollback")
+                        raise OSError(5, "force_rollback_trigger")
 
+                    caught_exc: Exception | None = None
                     with (
                         mock.patch.object(mesh_daemon, "_link_no_clobber", side_effect=wrap(orig_link_nc)),
                         mock.patch.object(os, "replace", side_effect=wrap(orig_replace)),
@@ -193,10 +234,19 @@ class TestBug14CrashSweep(unittest.TestCase):
                         mock.patch.object(mesh_daemon, "_fsync_dir", side_effect=wrap(orig_fsync_dir)),
                         mock.patch.object(os, "link", side_effect=wrap(orig_os_link)),
                     ):
-                        with self.assertRaises((OSError, RuntimeError)):
+                        try:
                             d._apply_portable_with_clock(
                                 "AGENTS.md", b"remote\n", {"LOCAL111": 1, "PEER": 5}, old_rec, dest, b"remote\n", checked_apply
                             )
+                        except (OSError, RuntimeError) as exc:
+                            caught_exc = exc
+
+                    self.assertIsNotNone(caught_exc, f"rb {sc} fail_at={fail_at} 應拋出例外")
+                    if fail_at is not None:
+                        self.assertEqual(rb_injected_count[0], 1, f"rb {sc} fail_at={fail_at} 回滾注入點應觸發 1 次")
+                        self.assertIn("rb_injected_fault", str(caught_exc), f"rb {sc} fail_at={fail_at} 應觀察到回滾注入例外，實際={caught_exc!r}")
+                    else:
+                        self.assertIn("force_rollback_trigger", str(caught_exc))
                     _check_pre_recovery_invariant(self, dest, d, "AGENTS.md", allowed, f"rb {sc} fail_at={fail_at}")
                     d._get_local_portable_manifest(include_skills=False)
                     self.assertEqual(list(root.glob(".AGENTS.md.mesh-disp-*.tmp")), [])
@@ -207,6 +257,94 @@ class TestBug14CrashSweep(unittest.TestCase):
             for k in range(1, rb_total + 1):
                 for mode in ("before", "after"):
                     run_rb(k, mode)
+
+            # 回滾路徑子行程崩潰掃描：強制進入 rollback 後，僅對 rollback 階段原語計數並 os._exit(42)
+            k = 1
+            while True:
+                with self.subTest(rb_crash_scenario=scenario, k=k), tempfile.TemporaryDirectory() as td:
+                    root = Path(td).resolve()
+                    dest = root / "AGENTS.md"
+                    d = _make_daemon(root)
+                    if scenario == "existing":
+                        dest.write_bytes(b"old\n")
+                        before = d._get_local_portable_manifest(include_skills=False)["AGENTS.md"]
+                        old_rec = {"sha256": before["sha256"], "vc": dict(before["vc"])}
+                        allowed = (b"old\n", b"remote\n")
+                    else:
+                        old_rec = None
+                        allowed = (b"remote\n",)
+
+                    marker = root / f"rb_crash_{scenario}_{k}.flag"
+                    child_script = "\n".join([
+                        "import os, sys",
+                        "from pathlib import Path",
+                        "from unittest import mock",
+                        f"sys.path.insert(0, {str(REPO_ROOT)!r})",
+                        "import mesh.daemon as md",
+                        f"root = Path({str(root)!r})",
+                        "d = md.MeshDaemon(",
+                        "    cluster_token=b'test_bug14_rb_sweep_token',",
+                        "    security_root=root / 'security',",
+                        "    memory_root=root / 'memory',",
+                        "    skills_root=root / 'skills',",
+                        "    agents_root=root,",
+                        "    local_fingerprint='LOCAL111',",
+                        ")",
+                        f"old_rec = {old_rec!r}",
+                        "dest = root / 'AGENTS.md'",
+                        f"marker = Path({str(marker)!r})",
+                        f"target_k = {k}",
+                        "in_rb = [False]",
+                        "seq = [0]",
+                        "def wrap(fn):",
+                        "    def inner(*a, **kw):",
+                        "        res = fn(*a, **kw)",
+                        "        if in_rb[0]:",
+                        "            seq[0] += 1",
+                        "            if seq[0] == target_k:",
+                        "                marker.write_bytes(b'rollback')",
+                        "                os._exit(42)",
+                        "        return res",
+                        "    return inner",
+                        "def checked_apply(fn):",
+                        "    fn()",
+                        "    in_rb[0] = True",
+                        "    raise OSError(5, 'force_rollback_trigger')",
+                        "with (",
+                        "    mock.patch.object(md, '_link_no_clobber', side_effect=wrap(md._link_no_clobber)),",
+                        "    mock.patch.object(os, 'replace', side_effect=wrap(os.replace)),",
+                        "    mock.patch.object(os, 'unlink', side_effect=wrap(os.unlink)),",
+                        "    mock.patch.object(md, '_fsync_dir', side_effect=wrap(md._fsync_dir)),",
+                        "    mock.patch.object(os, 'link', side_effect=wrap(os.link)),",
+                        "):",
+                        "    try:",
+                        "        d._apply_portable_with_clock('AGENTS.md', b'remote\\n', {'LOCAL111': 1, 'PEER': 5}, old_rec, dest, b'remote\\n', checked_apply)",
+                        "    except OSError:",
+                        "        pass",
+                    ])
+                    proc = subprocess.run([sys.executable, "-c", child_script], capture_output=True, text=True, timeout=30)
+                    if not marker.exists():
+                        self.assertEqual(proc.returncode, 0, f"rb_crash 最後一個 k={k} 應正常結束: stderr={proc.stderr}")
+                        self.assertGreater(k, 1, f"rb_crash {scenario} 至少應有 >=1 個回滾崩潰點")
+                        _check_pre_recovery_invariant(self, dest, d, "AGENTS.md", allowed, f"rb_crash end {scenario} k={k}")
+                        d._get_local_portable_manifest(include_skills=False)
+                        self.assertEqual(list(root.glob(".AGENTS.md.mesh-disp-*.tmp")), [])
+                        break
+
+                    self.assertEqual(proc.returncode, 42, f"stderr={proc.stderr}")
+                    self.assertEqual(marker.read_bytes(), b"rollback")
+                    self.assertNotIn("Traceback", proc.stderr)
+                    _check_pre_recovery_invariant(self, dest, d, "AGENTS.md", allowed, f"rb_crash {scenario} k={k}")
+                    d._get_local_portable_manifest(include_skills=False)
+                    self.assertEqual(list(root.glob(".AGENTS.md.mesh-disp-*.tmp")), [])
+                    if scenario == "existing":
+                        displaced = list((root / "memory" / "backups" / "displaced").rglob("*"))
+                        conflicts = list(root.glob("AGENTS.sync-conflict-*.md"))
+                        found_old = (dest.exists() and dest.read_bytes() == b"old\n") or any(
+                            p.is_file() and p.read_bytes() == b"old\n" for p in displaced + conflicts
+                        )
+                        self.assertTrue(found_old, f"rb_crash {scenario} k={k} 舊檔內容不得遺失")
+                k += 1
 
     def test_subprocess_full_crash_point_sweep_existing_and_new(self) -> None:
         """子行程全崩潰點掃描：對五原語合併計數，第 k 次呼叫後 os._exit(42)，最後一個 k 正常結束。"""
@@ -265,7 +403,7 @@ class TestBug14CrashSweep(unittest.TestCase):
                         "):",
                         "    d._apply_portable_with_clock('AGENTS.md', b'remote\\n', {'LOCAL111': 1, 'PEER': 5}, old_rec, dest, b'remote\\n', lambda fn: fn())",
                     ])
-                    proc = subprocess.run([sys.executable, "-c", child_script], capture_output=True, text=True)
+                    proc = subprocess.run([sys.executable, "-c", child_script], capture_output=True, text=True, timeout=30)
                     if not marker.exists():
                         # 最後一個 k：未觸發掛點，子行程必須正常結束且結果正確
                         self.assertEqual(proc.returncode, 0, f"最後一個 k={k} 應正常結束: stderr={proc.stderr}")
