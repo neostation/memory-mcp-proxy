@@ -107,6 +107,8 @@ class TestDur01FsyncOrder(unittest.TestCase):
                 self.assertTrue(fsync_called[0], "ENOTSUP 應退回 os.fsync")
 
     def test_mkdir_durable_retries_parent_fsync_on_eio_and_rechecks_recreated_dir(self) -> None:
+        if os.name == "nt":
+            self.skipTest("Windows 依設計不做目錄 fsync（_mkdir_durable 只建目錄），見 test_mkdir_durable_windows_creates_without_dir_fsync")
         with tempfile.TemporaryDirectory() as td:
             mesh_daemon._durable_dirs.clear()
             target = Path(td) / "a" / "b"
@@ -133,6 +135,17 @@ class TestDur01FsyncOrder(unittest.TestCase):
                 before_recreate = fsync_calls[0]
                 mesh_daemon._mkdir_durable(target)
                 self.assertGreater(fsync_calls[0], before_recreate, "同路徑重建必須重新 fsync")
+
+    def test_mkdir_durable_windows_creates_without_dir_fsync(self) -> None:
+        """Windows：_mkdir_durable 建立多層目錄，且依設計不呼叫 _fsync_dir（平台無目錄 fsync）。"""
+        if os.name != "nt":
+            self.skipTest("僅 Windows 驗證；POSIX 行為由上一項測試涵蓋")
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "x" / "y" / "z"
+            with mock.patch.object(mesh_daemon, "_fsync_dir") as fsync_dir:
+                mesh_daemon._mkdir_durable(target)
+            self.assertTrue(target.is_dir())
+            fsync_dir.assert_not_called()
 
 
 if __name__ == "__main__":
