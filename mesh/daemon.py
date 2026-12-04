@@ -410,16 +410,18 @@ def _mkdir_durable(directory: Path) -> None:
         return
     # 每次都檢查到根目錄（每層一次 stat），不因某層已確認就停止：
     # 外部重建祖先後把子目錄移回原路徑時，子目錄身分不變，但新祖先仍需要屏障。
-    chain = []
+    # 一旦某層未確認（新建、重建或身分改變），其下每一層的目錄項目也可能是新的（例如子目錄被移入新祖先），
+    # 因此從最上層未確認者開始，往下全部重新確認。
+    levels = []
     probe = directory
     while probe != probe.parent:
-        ident = _dir_identity(probe)
-        with _durable_dirs_lock:
-            confirmed = ident in _durable_dirs
-        if not confirmed:
-            chain.append(ident)
+        levels.append(_dir_identity(probe))
         probe = probe.parent
-    for ident in reversed(chain):  # 由上而下：上層目錄項目先持久，再處理下一層
+    levels.reverse()  # 由上而下
+    with _durable_dirs_lock:
+        first = next((i for i, ident in enumerate(levels) if ident not in _durable_dirs), None)
+    chain = [] if first is None else levels[first:]
+    for ident in chain:  # 由上而下：上層目錄項目先持久，再處理下一層
         _fsync_dir(Path(ident[0]).parent)
         with _durable_dirs_lock:
             _durable_dirs.add(ident)
