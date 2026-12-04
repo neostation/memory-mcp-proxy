@@ -68,7 +68,7 @@ class TestBug14CrashSweep(unittest.TestCase):
     def test_five_primitives_before_after_fault_sweep(self) -> None:
         """涵蓋五原語對「既有檔」與「新檔」的逐次 before/after/混合故障掃描，並斷言每次注入皆失敗且未回報成功。"""
         for scenario in ("existing", "new"):
-            def run_case(fault_plan: dict[int, str], sc: str = scenario) -> tuple[int, set[int], dict[int, int]]:
+            def run_case(fault_plan: dict[int, str], sc: str = scenario) -> tuple[int, set[int], set[int]]:
                 with tempfile.TemporaryDirectory() as td:
                     root = Path(td).resolve()
                     dest = root / "AGENTS.md"
@@ -88,28 +88,27 @@ class TestBug14CrashSweep(unittest.TestCase):
                     orig_fsync_dir = mesh_daemon._fsync_dir
                     orig_os_link = os.link
                     seq = [0]
-                    depth = [0]
-                    call_depths: dict[int, int] = {}
+                    first_triggered = [False]
+                    post_first_indices: set[int] = set()
                     triggered_keys: set[int] = set()
 
                     def wrap(fn):
                         def wrapped(*args, **kwargs):
                             seq[0] += 1
                             idx = seq[0]
-                            depth[0] += 1
-                            call_depths[idx] = depth[0]
-                            try:
-                                mode = fault_plan.get(idx)
-                                if mode == "before":
-                                    triggered_keys.add(idx)
-                                    raise OSError(5, f"before fault #{idx}")
-                                res = fn(*args, **kwargs)
-                                if mode == "after":
-                                    triggered_keys.add(idx)
-                                    raise OSError(5, f"after fault #{idx}")
-                                return res
-                            finally:
-                                depth[0] -= 1
+                            if first_triggered[0]:
+                                post_first_indices.add(idx)
+                            mode = fault_plan.get(idx)
+                            if mode == "before":
+                                triggered_keys.add(idx)
+                                first_triggered[0] = True
+                                raise OSError(5, f"before fault #{idx}")
+                            res = fn(*args, **kwargs)
+                            if mode == "after":
+                                triggered_keys.add(idx)
+                                first_triggered[0] = True
+                                raise OSError(5, f"after fault #{idx}")
+                            return res
                         return wrapped
 
                     raised = False
@@ -137,49 +136,30 @@ class TestBug14CrashSweep(unittest.TestCase):
                         self.assertIn(disk, allowed, f"{sc} fault_plan={fault_plan}")
                         expected_vc = {"LOCAL111": 1, "PEER": 5} if disk == b"remote\n" else {"LOCAL111": 1}
                         self.assertEqual(mf["AGENTS.md"]["vc"], expected_vc, f"{sc} fault_plan={fault_plan}")
-                    return seq[0], triggered_keys, call_depths
+                    return seq[0], triggered_keys, post_first_indices
 
-            total, _, call_depths = run_case({})
+            total, _, _ = run_case({})
             self.assertGreater(total, 3)
             for k in range(1, total + 1):
                 for mode in ("before", "after"):
                     _, trig, _ = run_case({k: mode})
                     self.assertEqual(trig, {k}, f"{scenario} k={k}, mode={mode} 未觸發")
-            both_triggered = 0
-            for k in range(1, total):
-                for m1, m2 in (("after", "before"), ("before", "after"), ("after", "after")):
-                    # 排除不可達的巢狀組合：當 k+1 在 k 內部執行（例如 _link_no_clobber 內部呼叫 os.link）
-                    # 且 m1 == 'after' 時，內層 k+1（before 或 after）都會在 k 返回前先拋出例外，使 k 的 after 永遠不可達。
-                    if call_depths.get(k + 1, 0) > call_depths.get(k, 0) and m1 == "after":
-                        continue
-                    _, trig, _ = run_case({k: m1, k + 1: m2})
-                    # 若 k 拋錯後控制流直接中斷（未進入回滾或 k+1 屬於正常路徑），只會觸發 {k}（或內層 {k+1}）；
-                    # 若 k 拋錯後進入回滾路徑且 k+1 恰好在該路徑上，則兩者皆會觸發 {k, k+1}。
-                    self.assertIn(trig, ({k}, {k + 1}, {k, k + 1}), f"{scenario} k={k}, modes={(m1, m2)} 非預期觸發: {trig}")
-                    if trig == {k, k + 1}:
-                        both_triggered += 1
-            self.assertGreater(both_triggered, 0, f"{scenario} 至少應有一組混合故障同時觸發兩點")
 
-            # 驗證透過實際同步入口 _unpack_portable_files_server 注入故障時，失敗會回報為 failed 且 applied=0
-            with tempfile.TemporaryDirectory() as td:
-                root = Path(td).resolve()
-                dest = root / "AGENTS.md"
-                d = _make_daemon(root)
-                if scenario == "existing":
-                    dest.write_bytes(b"old\n")
-                import base64, io, zipfile
-                buf = io.BytesIO()
-                with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                    zf.writestr("AGENTS.md", b"remote\n")
-                b64_pkg = base64.b64encode(buf.getvalue()).decode("ascii")
-                with mock.patch.object(os, "replace", side_effect=OSError(5, "sync entry fault")):
-                    report = d._unpack_portable_files_server(
-                        b64_pkg,
-                        updated_vcs={"AGENTS.md": {"LOCAL111": 1, "PEER": 5}},
-                        return_details=True,
-                    )
-                self.assertEqual(report["applied"], 0, f"{scenario} 同步入口失敗不應回報 applied")
-                self.assertEqual(report["failed_count"], 1, f"{scenario} 同步入口應回報 failed_count=1")
+            reachable_pairs = 0
+            for k in range(1, total):
+                for m1 in ("before", "after"):
+                    _, _, post_first = run_case({k: m1})
+                    for m2 in ("before", "after"):
+                        if (m1, m2) == ("before", "before"):
+                            continue
+                        if (k + 1) in post_first:
+                            reachable_pairs += 1
+                            _, trig, _ = run_case({k: m1, k + 1: m2})
+                            self.assertEqual(trig, {k, k + 1}, f"{scenario} 可達組合 k={k}, modes={(m1, m2)} 未兩點皆觸發: {trig}")
+                        else:
+                            with self.subTest(scenario=scenario, k=k, modes=(m1, m2), skipped_unreachable=True):
+                                pass
+            self.assertGreater(reachable_pairs, 0, f"{scenario} 至少應有一組可達混合故障")
 
     def test_rollback_path_fault_and_crash_sweep(self) -> None:
         """驅動回滾路徑（replace 後拋錯），對既有檔與新檔逐點注入回滾原語故障與子行程崩潰。"""
@@ -441,6 +421,170 @@ class TestBug14CrashSweep(unittest.TestCase):
                             f"{scenario} k={k}: 舊版內容遺失",
                         )
                 k += 1
+
+    def test_sync_entry_per_point_and_rollback_failure_reporting(self) -> None:
+        """透過同步入口 _unpack_portable_files_server 逐點注入安裝路徑與回滾路徑故障，斷言失敗回報與時鐘安全。"""
+        import base64
+        import hashlib
+        import io
+        import json
+        import zipfile
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("AGENTS.md", b"remote\n")
+        b64_pkg = base64.b64encode(buf.getvalue()).decode("ascii")
+        new_sha = hashlib.sha256(b"remote\n").hexdigest()[:16]
+
+        for scenario in ("existing", "new"):
+            allowed = (b"old\n", b"remote\n") if scenario == "existing" else (b"remote\n",)
+
+            def run_entry_install(fail_at: int | None, mode: str = "before") -> tuple[int, set[int]]:
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td).resolve()
+                    dest = root / "AGENTS.md"
+                    d = _make_daemon(root)
+                    if scenario == "existing":
+                        dest.write_bytes(b"old\n")
+                        d._get_local_portable_manifest(include_skills=False)
+
+                    orig_link_nc = mesh_daemon._link_no_clobber
+                    orig_replace = os.replace
+                    orig_unlink = os.unlink
+                    orig_fsync_dir = mesh_daemon._fsync_dir
+                    orig_os_link = os.link
+                    seq = [0]
+                    triggered: set[int] = set()
+
+                    def wrap(fn):
+                        def wrapped(*args, **kwargs):
+                            seq[0] += 1
+                            idx = seq[0]
+                            if fail_at is not None and idx == fail_at:
+                                triggered.add(idx)
+                                if mode == "before":
+                                    raise OSError(5, f"entry install before #{idx}")
+                                res = fn(*args, **kwargs)
+                                raise OSError(5, f"entry install after #{idx}")
+                            return fn(*args, **kwargs)
+                        return wrapped
+
+                    with (
+                        mock.patch.object(mesh_daemon, "_link_no_clobber", side_effect=wrap(orig_link_nc)),
+                        mock.patch.object(os, "replace", side_effect=wrap(orig_replace)),
+                        mock.patch.object(os, "unlink", side_effect=wrap(orig_unlink)),
+                        mock.patch.object(mesh_daemon, "_fsync_dir", side_effect=wrap(orig_fsync_dir)),
+                        mock.patch.object(os, "link", side_effect=wrap(orig_os_link)),
+                    ):
+                        report = d._unpack_portable_files_server(
+                            b64_pkg,
+                            updated_vcs={"AGENTS.md": {"LOCAL111": 1, "PEER": 5}},
+                            return_details=True,
+                        )
+
+                    if fail_at is not None:
+                        self.assertEqual(triggered, {fail_at}, f"entry {scenario} fail_at={fail_at} mode={mode} 未觸發")
+                        self.assertEqual(report["applied"], 0, f"entry {scenario} fail_at={fail_at} 不應 applied")
+                        self.assertEqual(report["failed_count"], 1, f"entry {scenario} fail_at={fail_at} 應 failed_count=1")
+                        _check_pre_recovery_invariant(self, dest, d, "AGENTS.md", allowed, f"entry {scenario} k={fail_at}")
+                        vc_path = root / "memory" / "vector_clocks.json"
+                        if vc_path.exists():
+                            vc_data = json.loads(vc_path.read_text(encoding="utf-8"))
+                            if "AGENTS.md" not in vc_data.get("pending_apply", {}):
+                                rec = vc_data.get("files", {}).get("AGENTS.md", {})
+                                self.assertNotEqual(
+                                    rec.get("sha256"), new_sha,
+                                    f"entry {scenario} k={fail_at} 無 pending 卻轉為新 sha",
+                                )
+                        d._get_local_portable_manifest(include_skills=False)
+                        self.assertEqual(list(root.glob(".AGENTS.md.mesh-disp-*.tmp")), [])
+                    else:
+                        self.assertEqual(report["applied"], 1)
+                        self.assertEqual(report["failed_count"], 0)
+                    return seq[0], triggered
+
+            total, _ = run_entry_install(None)
+            self.assertGreater(total, 3)
+            for k in range(1, total + 1):
+                for mode in ("before", "after"):
+                    run_entry_install(k, mode)
+
+            def run_entry_rb(fail_at: int | None, mode: str = "before") -> int:
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td).resolve()
+                    dest = root / "AGENTS.md"
+                    d = _make_daemon(root)
+                    if scenario == "existing":
+                        dest.write_bytes(b"old\n")
+                        d._get_local_portable_manifest(include_skills=False)
+
+                    orig_link_nc = mesh_daemon._link_no_clobber
+                    orig_replace = os.replace
+                    orig_unlink = os.unlink
+                    orig_fsync_dir = mesh_daemon._fsync_dir
+                    orig_os_link = os.link
+                    orig_apply_clock = d._apply_portable_with_clock
+                    in_rb = [False]
+                    seq = [0]
+                    rb_injected = [0]
+
+                    def wrap(fn):
+                        def wrapped(*args, **kwargs):
+                            if in_rb[0]:
+                                seq[0] += 1
+                                if fail_at is not None and seq[0] == fail_at:
+                                    rb_injected[0] += 1
+                                    if mode == "before":
+                                        raise OSError(5, f"entry rb_injected before #{fail_at}")
+                                    res = fn(*args, **kwargs)
+                                    raise OSError(5, f"entry rb_injected after #{fail_at}")
+                            return fn(*args, **kwargs)
+                        return wrapped
+
+                    def apply_with_forced_rb(rel, normalized, vc, expected_record, dest_file, final_bytes, checked_apply):
+                        def forced_checked_apply(fn):
+                            checked_apply(fn)
+                            in_rb[0] = True
+                            raise OSError(5, "force_rollback_trigger")
+                        return orig_apply_clock(rel, normalized, vc, expected_record, dest_file, final_bytes, forced_checked_apply)
+
+                    with (
+                        mock.patch.object(d, "_apply_portable_with_clock", side_effect=apply_with_forced_rb),
+                        mock.patch.object(mesh_daemon, "_link_no_clobber", side_effect=wrap(orig_link_nc)),
+                        mock.patch.object(os, "replace", side_effect=wrap(orig_replace)),
+                        mock.patch.object(os, "unlink", side_effect=wrap(orig_unlink)),
+                        mock.patch.object(mesh_daemon, "_fsync_dir", side_effect=wrap(orig_fsync_dir)),
+                        mock.patch.object(os, "link", side_effect=wrap(orig_os_link)),
+                    ):
+                        report = d._unpack_portable_files_server(
+                            b64_pkg,
+                            updated_vcs={"AGENTS.md": {"LOCAL111": 1, "PEER": 5}},
+                            return_details=True,
+                        )
+
+                    self.assertEqual(report["applied"], 0, f"entry rb {scenario} fail_at={fail_at} 不應 applied")
+                    self.assertEqual(report["failed_count"], 1, f"entry rb {scenario} fail_at={fail_at} 應 failed_count=1")
+                    if fail_at is not None:
+                        self.assertEqual(rb_injected[0], 1, f"entry rb {scenario} fail_at={fail_at} 未觸發回滾注入")
+                    _check_pre_recovery_invariant(self, dest, d, "AGENTS.md", allowed, f"entry rb {scenario} k={fail_at}")
+                    vc_path = root / "memory" / "vector_clocks.json"
+                    if vc_path.exists():
+                        vc_data = json.loads(vc_path.read_text(encoding="utf-8"))
+                        if "AGENTS.md" not in vc_data.get("pending_apply", {}):
+                            rec = vc_data.get("files", {}).get("AGENTS.md", {})
+                            self.assertNotEqual(
+                                rec.get("sha256"), new_sha,
+                                f"entry rb {scenario} k={fail_at} 無 pending 卻轉為新 sha",
+                            )
+                    d._get_local_portable_manifest(include_skills=False)
+                    self.assertEqual(list(root.glob(".AGENTS.md.mesh-disp-*.tmp")), [])
+                    return seq[0]
+
+            rb_total = run_entry_rb(None)
+            self.assertGreater(rb_total, 0)
+            for k in range(1, rb_total + 1):
+                for mode in ("before", "after"):
+                    run_entry_rb(k, mode)
 
 
 if __name__ == "__main__":
