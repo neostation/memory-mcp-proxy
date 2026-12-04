@@ -1257,7 +1257,7 @@ class MeshDaemon:
             return None
 
     def _write_merge_base(self, rel_posix: str, data: bytes) -> None:
-        self.sync_base_dir.mkdir(parents=True, exist_ok=True)
+        _mkdir_durable(self.sync_base_dir)  # DUR-01
         base_file = self.sync_base_dir / rel_posix
         base_resolved = self.sync_base_dir.resolve()
         dest = base_file.resolve()
@@ -1720,7 +1720,7 @@ class MeshDaemon:
         target_dir = self.skills_root / skill_name
         try:
             raw_zip = base64.b64decode(b64_pkg)
-            target_dir.mkdir(parents=True, exist_ok=True)
+            _mkdir_durable(target_dir)  # DUR-01
             with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
                 for member in zf.infolist():
                     member_path = Path(member.filename)
@@ -1730,9 +1730,9 @@ class MeshDaemon:
                     if not str(dest_file).startswith(str(target_dir.resolve())):
                         continue
                     if member.is_dir():
-                        dest_file.mkdir(parents=True, exist_ok=True)
+                        _mkdir_durable(dest_file)
                     else:
-                        dest_file.parent.mkdir(parents=True, exist_ok=True)
+                        _mkdir_durable(dest_file.parent)
                         with zf.open(member) as src:
                             _atomic_write_bytes(dest_file, src.read())
             return True
