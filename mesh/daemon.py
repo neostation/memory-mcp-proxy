@@ -482,6 +482,7 @@ def _preserve_displaced(disp: Path, dest: Path) -> Path:
             _link_no_clobber(disp, target)
         except FileExistsError:
             continue
+        _fsync_dir(dest.parent)  # 先確認衝突副本名稱已持久，才刪除 disp
         disp.unlink()
         _fsync_dir(dest.parent)
         return target
@@ -543,8 +544,8 @@ def _finalize_displaced(disp: Path, dest: Path, expected: bytes, archive: Option
                 if exc.errno != errno.EXDEV:
                     raise
                 break  # 保留區在不同檔案系統，無法保留同一 inode：退回刪除（README 記載此限制）
+            _fsync_dir(archive)  # 先確認保留名已持久，才刪除 disp；失敗照常拋出（disp 仍在）
             disp.unlink()
-            _fsync_dir(archive)  # 保留名已建立；目錄 fsync 失敗照常拋出
             _fsync_dir(dest.parent)
             _prune_displaced_archive(archive)
             return
