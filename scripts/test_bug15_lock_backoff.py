@@ -62,6 +62,24 @@ class TestBug15LockBackoff(unittest.TestCase):
             )
         self.assertIs(ctx.exception, err)
 
+    def test_non_contention_oserror_eio_raises_immediately_without_sleep(self) -> None:
+        sleeps: list[float] = []
+        err = OSError(errno.EIO, "io error")
+
+        def io_fail(_fd: int, _mode: int, _nbytes: int) -> None:
+            raise err
+
+        with tempfile.TemporaryFile() as tf, self.assertRaises(OSError) as ctx:
+            journal_mod._msvcrt_lock_with_backoff(
+                tf.fileno(),
+                timeout=10.0,
+                _locking=io_fail,
+                _sleep=lambda s: sleeps.append(s),
+                _monotonic=lambda: 0.0,
+            )
+        self.assertIs(ctx.exception, err)
+        self.assertEqual(sleeps, [], "非鎖競爭 OSError(EIO) 必須立即拋出，不得呼叫 sleep")
+
 
 if __name__ == "__main__":
     unittest.main()
