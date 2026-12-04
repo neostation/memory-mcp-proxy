@@ -560,7 +560,6 @@ class MeshDaemon:
         self.last_sync_stats: Dict[str, Any] = self._empty_stats()
         self._server_conn_lock = threading.Lock()  # ARCH-01：start() 路徑連線序列化
         self._server_generation = 0  # ARCH-02：每次 start() 遞增，舊世代的排隊連線不得開始同步
-        self.discovery_listening = False  # ARCH-02：start() 後 UDP 探索監聽是否確實啟動
         self._server_sock_lock = threading.Lock()  # ARCH-02：保護 _server_sock 的建立／發布／關閉
         self._server_pending = threading.BoundedSemaphore(16)  # ARCH-02：start() 路徑排隊／處理中連線上限
         # BUG-13：掃描結果與打包略過清單改為「每個執行緒各一份」。MeshDaemon 的 TCP 伺服器對每個連線開獨立執行緒，
@@ -2577,15 +2576,15 @@ class MeshDaemon:
         disc_ready.wait(timeout=2.0)
         with self._server_sock_lock:
             listening = self._server_sock is not None and generation == self._server_generation
-            # 探索監聽為輔助功能：綁定失敗不阻止 TCP 同步，但如實記錄並回報，呼叫端可查詢此屬性
-            self.discovery_listening = self._udp_sock is not None and generation == self._server_generation
+            # 探索監聽為輔助功能：綁定失敗不阻止 TCP 同步，但如實回報；即時狀態可查 discovery_listening
+            discovery_ok = self._udp_sock is not None and generation == self._server_generation
 
         if not listening:
             # TCP 綁定失敗或逾時：停止本世代，讓呼叫端可直接重試 start()
             self.stop(generation)
             raise RuntimeError(f"MeshDaemon TCP 同步伺服器未就緒（綁定失敗或逾時），Port: {self.sync_port}")
         self.broadcast_hello()
-        if self.discovery_listening:
+        if discovery_ok:
             print(f"🌐 [MeshDaemon] 守護程序已就緒 (Fingerprint: {self.pairing_mgr.local_fingerprint}, Port: {self.sync_port})")
         else:
             print(f"⚠️ [MeshDaemon] TCP 同步已就緒，但 UDP 探索監聽未啟動 (Fingerprint: {self.pairing_mgr.local_fingerprint}, Port: {self.sync_port}, Discovery: {self.discovery_port})")
@@ -2596,6 +2595,12 @@ class MeshDaemon:
                     time.sleep(1)
             except KeyboardInterrupt:
                 self.stop(generation)
+
+    @property
+    def discovery_listening(self) -> bool:
+        """ARCH-02：UDP 探索監聽目前是否確實在執行（即時由持有的 socket 判斷，stop／執行緒退出後即為 False）。"""
+        with self._server_sock_lock:
+            return self.is_running and self._udp_sock is not None
 
     def stop(self, generation: Optional[int] = None):
         """停止 daemon。指定 generation 時，只有世代仍相符才停止（檢查與停止在同一把鎖內原子完成），
