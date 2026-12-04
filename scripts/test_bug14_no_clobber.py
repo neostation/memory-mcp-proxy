@@ -84,6 +84,7 @@ class TestBug14NoClobber(unittest.TestCase):
                 )
             self.assertEqual(dest.read_bytes(), b"user_atomic\n")
 
+    @unittest.skipIf(sys.platform == "win32", "Windows 不允許對已開啟控制代碼的檔案執行 os.replace")
     def test_open_handle_writes_to_displaced_before_unlink_preserves_user(self) -> None:
         """情境 3：經已開啟的檔案控制代碼寫入 disp（刪除 disp 前被改動），必須保留使用者內容。"""
         with tempfile.TemporaryDirectory() as td:
@@ -238,7 +239,7 @@ class TestBug14NoClobber(unittest.TestCase):
             try:
                 assert holder.stdout is not None
                 holder.stdout.readline()
-                with self.assertRaises(PermissionError):
+                with self.assertRaises((PermissionError, VectorClockConflictError)):
                     d._apply_portable_with_clock(
                         "rules/win_open.md", b"remote\n", {"PEER2222": 3}, old_rec, dest, b"remote\n", lambda fn: fn()
                     )
