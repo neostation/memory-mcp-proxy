@@ -111,8 +111,33 @@ class TestBug14NoClobber(unittest.TestCase):
                         "rules/c.md", b"remote\n", {"PEER2222": 2}, old_rec, dest, b"remote\n", lambda fn: fn()
                     )
 
-            conflicts = [p for p in (root / "rules").glob("c.sync-conflict-*") if p.read_bytes() == b"user_via_fd\n"]
-            self.assertTrue(conflicts or dest.read_bytes() == b"user_via_fd\n", "經控制代碼寫入 disp 的內容必須被保留")
+            preserved = (
+                [p for p in (root / "rules").glob("c.sync-conflict-*") if p.read_bytes() == b"user_via_fd\n"]
+                + [p for p in (root / "memory" / "backups" / "displaced").rglob("*") if p.is_file() and p.read_bytes() == b"user_via_fd\n"]
+            )
+            self.assertTrue(preserved or dest.read_bytes() == b"user_via_fd\n", "經控制代碼寫入 disp 的內容必須在保留區或衝突副本找回")
+
+    def test_normal_apply_moves_old_content_to_backups_displaced(self) -> None:
+        """正常套用後，舊版內容必須出現在 memory_root/backups/displaced/ 且目標目錄無殘留 disp。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            dest = root / "rules" / "norm.md"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"old_version\n")
+            d = _make_daemon(root)
+            d._get_local_portable_manifest(include_skills=False)
+            old_rec = d._load_vector_clocks()["rules/norm.md"]
+
+            d._apply_portable_with_clock(
+                "rules/norm.md", b"new_version\n", {"PEER2222": 2}, old_rec, dest, b"new_version\n", lambda fn: fn()
+            )
+            self.assertEqual(dest.read_bytes(), b"new_version\n")
+            self.assertEqual(list((root / "rules").glob("*.mesh-disp-*")), [])
+            displaced_files = [
+                p for p in (root / "memory" / "backups" / "displaced").rglob("*")
+                if p.is_file() and p.read_bytes() == b"old_version\n"
+            ]
+            self.assertTrue(displaced_files, "舊版內容應出現在 memory_root/backups/displaced/")
 
     def test_new_file_created_in_gap_not_overwritten(self) -> None:
         """情境 4：遠端新檔安裝前，使用者先於該路徑建立新檔，os.link 遇 FileExistsError 不得覆蓋。"""
