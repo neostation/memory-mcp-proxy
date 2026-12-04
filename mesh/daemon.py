@@ -2563,9 +2563,12 @@ class MeshDaemon:
             t_server = threading.Thread(target=self._run_sync_server, args=(generation, server_ready), daemon=True)
             t_disc = threading.Thread(target=self._run_discovery_listener, args=(generation, disc_ready), daemon=True)
             t_hb = threading.Thread(target=self._run_heartbeat_loop, args=(generation,), daemon=True)
-            self._threads = [t_server, t_disc, t_hb]
-            for t in self._threads:
+            threads = [t_server, t_disc, t_hb]  # 區域清單：並行的另一次 start() 不會讓這裡啟動到別的世代的執行緒
+            for t in threads:
                 t.start()
+            with self._server_sock_lock:
+                if generation == self._server_generation:
+                    self._threads = threads
         except Exception:
             # 執行緒啟動失敗：只停止本世代（已啟動的執行緒會因 is_running／世代不符自行結束）
             self.stop(generation)
