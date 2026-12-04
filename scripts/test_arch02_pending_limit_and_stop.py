@@ -199,6 +199,113 @@ class TestArch02PendingLimitAndStop(unittest.TestCase):
 
             self.assertEqual(calls, 2)
 
+    def test_thread_start_failure_releases_semaphore_and_continues(self) -> None:
+        """threading.Thread.start 失敗時，名額必須釋放、連線關閉、accept 迴圈繼續。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            port = _free_port()
+            d = _make_daemon(root, port)
+
+            orig_start = threading.Thread.start
+            failed_once = [False]
+            handled = threading.Event()
+            calls = 0
+
+            def flaky_thread_start(thread_self: threading.Thread, *args, **kwargs):
+                target = getattr(thread_self, "_target", None)
+                if not failed_once[0] and getattr(target, "__name__", "") == "_handle_sync_client_serialized":
+                    failed_once[0] = True
+                    raise RuntimeError("simulated Thread.start failure")
+                return orig_start(thread_self, *args, **kwargs)
+
+            def handler(conn: socket.socket, _addr) -> None:
+                nonlocal calls
+                calls += 1
+                conn.close()
+                handled.set()
+
+            with (
+                mock.patch.object(threading.Thread, "start", autospec=True, side_effect=flaky_thread_start),
+                mock.patch.object(d, "_handle_sync_client", side_effect=handler),
+            ):
+                d.start()
+                try:
+                    # 第 1 條連線：Thread.start 失敗，應被關閉且釋放名額
+                    s1 = socket.create_connection(("127.0.0.1", port), timeout=5)
+                    s1.settimeout(2.0)
+                    try:
+                        data = s1.recv(1)
+                    except (ConnectionResetError, BrokenPipeError):
+                        data = b""
+                    finally:
+                        s1.close()
+                    self.assertEqual(data, b"", "Thread.start 失敗時連線應被關閉")
+
+                    # 第 2 條連線：accept 迴圈應繼續運作並正常處理
+                    with socket.create_connection(("127.0.0.1", port), timeout=5):
+                        pass
+                    self.assertTrue(handled.wait(timeout=5), "Thread.start 失敗後 accept 迴圈應繼續處理後續連線")
+                finally:
+                    d.stop()
+
+            self.assertEqual(calls, 1)
+
+    def test_stop_then_restart_skips_stale_generation_queued_connection(self) -> None:
+        """stop() 後立即 start()，舊世代排隊連線不得呼叫 _handle_sync_client。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            port = _free_port()
+            d = _make_daemon(root, port)
+
+            first_entered = threading.Event()
+            release_first = threading.Event()
+            third_done = threading.Event()
+            calls = 0
+
+            def handler(conn: socket.socket, _addr) -> None:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    first_entered.set()
+                    release_first.wait(timeout=10)
+                    conn.close()
+                    return
+                conn.close()
+                third_done.set()
+
+            with mock.patch.object(d, "_handle_sync_client", side_effect=handler):
+                d.start()
+                s1 = socket.create_connection(("127.0.0.1", port), timeout=5)
+                self.assertTrue(first_entered.wait(timeout=5))
+                s2 = socket.create_connection(("127.0.0.1", port), timeout=5)
+                s2.settimeout(3.0)
+                time.sleep(0.1)
+
+                # stop() 後立即 start()（在新執行緒呼叫 stop，放行 s1 後立即 start）
+                stop_t = threading.Thread(target=d.stop, daemon=True)
+                stop_t.start()
+                time.sleep(0.05)
+                release_first.set()
+                stop_t.join(5)
+                d.start()
+
+                try:
+                    try:
+                        data = s2.recv(1)
+                    except (ConnectionResetError, BrokenPipeError):
+                        data = b""
+                    self.assertEqual(data, b"", "舊世代排隊連線應被關閉")
+
+                    with socket.create_connection(("127.0.0.1", port), timeout=5):
+                        pass
+                    self.assertTrue(third_done.wait(timeout=5), "重啟後新連線應正常處理")
+                finally:
+                    s1.close()
+                    s2.close()
+                    d.stop()
+
+            self.assertEqual(calls, 2, f"舊世代排隊連線不得呼叫 _handle_sync_client，實際 calls={calls}")
+
 
 if __name__ == "__main__":
     unittest.main()
