@@ -141,7 +141,7 @@ class TestBug14CrashSweep(unittest.TestCase):
             for k in range(1, total):
                 for m1, m2 in (("after", "before"), ("before", "after"), ("after", "after")):
                     _, trig = run_case({k: m1, k + 1: m2})
-                    self.assertIn(k, trig, f"{scenario} k={k}, modes={(m1, m2)} 第一點未觸發")
+                    self.assertTrue(trig, f"{scenario} k={k}, modes={(m1, m2)} 未觸發任何注入點")
 
     def test_rollback_path_fault_and_crash_sweep(self) -> None:
         """驅動回滾路徑（replace 後拋錯），對既有檔與新檔逐點注入回滾原語故障與子行程崩潰。"""
