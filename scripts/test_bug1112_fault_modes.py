@@ -23,12 +23,14 @@ class FaultModeTests(unittest.TestCase):
                 try:d._apply_portable_with_clock('AGENTS.md',b'remote',{'TEST0001':1,'PEER':5},
                     {'sha256':before['sha256'],'vc':dict(before['vc'])},target,b'remote',lambda c:c())
                 except (OSError,RuntimeError):pass
-            disk=target.read_bytes();self.assertIn(disk,(b'old',b'remote'))
             record=d._load_vector_clocks()['AGENTS.md']
             # 不變條件：磁碟與時鐘不一致時，必須有 pending 可恢復。
+            if not target.exists():
+                self.assertIn('pending', record, str(failures))
+            actual=d._get_local_portable_manifest()['AGENTS.md']['vc']
+            disk=target.read_bytes();self.assertIn(disk,(b'old',b'remote'))
             if 'pending' not in record:
                 self.assertEqual(record['sha256'],hashlib.sha256(disk).hexdigest()[:16],str(failures))
-            actual=d._get_local_portable_manifest()['AGENTS.md']['vc']
             self.assertEqual(actual,{'TEST0001':1,'PEER':5} if disk==b'remote' else before['vc'],str(failures))
             return count[0]
 
@@ -87,11 +89,14 @@ class FaultModeTests(unittest.TestCase):
                     try:d._apply_portable_with_clock('AGENTS.md',b'remote',{'TEST0001':1,'PEER':5},
                         {'sha256':before['sha256'],'vc':dict(before['vc'])},target,b'remote',lambda c:c())
                     except (OSError,RuntimeError):pass
-                disk=target.read_bytes();self.assertIn(disk,(b'old',b'remote'))
                 record=d._load_vector_clocks()['AGENTS.md']
+                if not target.exists():
+                    self.assertIn('pending', record, str(failures))
+                actual=d._get_local_portable_manifest()['AGENTS.md']['vc']
+                disk=target.read_bytes();self.assertIn(disk,(b'old',b'remote'))
                 if 'pending' not in record:
                     self.assertEqual(record['sha256'],hashlib.sha256(disk).hexdigest()[:16],str(failures))
-                self.assertEqual(d._get_local_portable_manifest()['AGENTS.md']['vc'],
+                self.assertEqual(actual,
                                  {'TEST0001':1,'PEER':5} if disk==b'remote' else before['vc'])
                 return count[0]
         total=run({})
