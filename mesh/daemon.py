@@ -345,11 +345,45 @@ class _PreparedPortableWrite:
         self.path = path
 
 
+def _fsync_fd(fd: int, *, full: bool = False) -> None:
+    """DUR-01：把檔案內容落盤。
+    macOS 的 fsync 不會清空磁碟快取；full=True 時改用 F_FULLFSYNC（較慢，約數毫秒），
+    它會清空整顆磁碟快取，因此也是先前所有寫入（含內容檔）的持久化屏障。
+    只用在向量時鐘檔（含 BUG-11/12 的 pending 恢復紀錄），內容檔用一般 fsync。"""
+    if full and sys.platform == "darwin":
+        try:
+            import fcntl
+            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+            return
+        except (ImportError, AttributeError, OSError):
+            pass  # 檔案系統不支援時退回一般 fsync
+    os.fsync(fd)
+
+
+def _fsync_dir(directory: Path) -> None:
+    """DUR-01：POSIX 上在 rename 後 fsync 所在目錄，讓目錄項目（新檔名）在斷電後仍存在。
+    Windows 無法以此方式開啟目錄，NTFS 的 rename 由檔案系統日誌保障，略過。
+    這是盡力而為：目錄 fsync 失敗不改變已完成的替換，只記為無法確保持久。"""
+    if os.name == "nt":
+        return
+    try:
+        fd = os.open(str(directory), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def _atomic_write_bytes(target: Path, data: bytes | _PreparedPortableWrite) -> None:
     if target.is_symlink():
         raise RuntimeError(f"refuse symlink target: {target}")
     if isinstance(data, _PreparedPortableWrite):
         _retry_on_permission_error(lambda: os.replace(str(data.path), str(target)))
+        _fsync_dir(target.parent)
         return
     target.parent.mkdir(parents=True, exist_ok=True)
     fd = -1
@@ -362,8 +396,11 @@ def _atomic_write_bytes(target: Path, data: bytes | _PreparedPortableWrite) -> N
             fd = -1
             handle.write(data)
             handle.flush()
+            # DUR-01：替換前先把內容落盤；否則斷電後可能出現「新檔名、空內容」
+            _fsync_fd(handle.fileno(), full=bool(marker))
         _retry_on_permission_error(lambda: os.replace(str(tmp_path), str(target)))
         tmp_path = None
+        _fsync_dir(target.parent)
     finally:
         if fd >= 0:
             os.close(fd)
@@ -384,6 +421,8 @@ def _staged_portable_write(target: Path, data: bytes):
             fd = -1
             out.write(data)
             out.flush()
+            # DUR-01：暫存檔內容在鎖外先落盤，臨界區只做替換（＋目錄 fsync）
+            _fsync_fd(out.fileno())
         def commit():
             _atomic_write_bytes(target, _PreparedPortableWrite(staged))
         yield commit
