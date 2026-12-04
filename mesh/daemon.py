@@ -563,6 +563,7 @@ def _restore_displaced(disp: Path, dest: Path, expected: bytes, archive: Optiona
         _finalize_displaced(disp, dest, expected, archive)
         _fsync_dir(dest.parent)
         return
+    _fsync_dir(dest.parent)  # 先確認搬回的名稱已持久，才刪除 disp
     disp.unlink()
     _fsync_dir(dest.parent)
 
@@ -600,6 +601,7 @@ def _install_no_clobber(staged: Path, dest: Path, expected_old: Optional[bytes],
             _finalize_displaced(disp, dest, expected_old, archive)
             _fsync_dir(dest.parent)
             raise VectorClockConflictError("portable_file_changed") from None
+        _fsync_dir(dest.parent)  # 先確認新檔名已持久，才處理（搬走／刪除）disp
     except VectorClockConflictError:
         raise
     except BaseException:
@@ -1109,6 +1111,7 @@ class MeshDaemon:
                 _preserve_displaced(disp, path)
             _fsync_dir(path.parent)
             return
+        _fsync_dir(path.parent)  # 先確認搬回的名稱已持久，才刪除 disp
         disp.unlink()
         _fsync_dir(path.parent)
 
