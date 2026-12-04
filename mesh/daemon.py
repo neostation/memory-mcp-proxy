@@ -388,29 +388,39 @@ def _fsync_dir(directory: Path) -> None:
         os.close(fd)
 
 
-_durable_dirs: set[str] = set()
+_durable_dirs: set[tuple] = set()
 _durable_dirs_lock = threading.Lock()
+
+
+def _dir_identity(path: Path) -> tuple:
+    """目錄身分：路徑＋裝置號＋inode（macOS 另加建立時間），同一路徑刪除後重建會得到不同身分。"""
+    st = os.stat(path)
+    return (str(path), st.st_dev, st.st_ino, getattr(st, "st_birthtime", None))
 
 
 def _mkdir_durable(directory: Path) -> None:
     """DUR-01：建立目錄（含缺少的上層），並確保每一層的目錄項目已持久。
-    以「本行程已確認持久的目錄」集合判斷，而非看目錄是否存在：上層 fsync 失敗（例如 EIO）時不記入，
-    下次呼叫會重新 fsync；並行建立同一路徑時各自確認，不會因對方先建好而跳過屏障。
-    每個行程第一次遇到某路徑時，會對其所有尚未確認的祖先各做一次一般 fsync（成本很低）。"""
+    以「本行程已確認持久的目錄身分」判斷，而非看目錄是否存在：
+    上層 fsync 失敗（例如 EIO）時不記入，下次重新 fsync；並行建立各自確認；
+    目錄被刪除或改名後在同一路徑重建，身分不同，會重新做屏障。
+    每個行程第一次遇到某目錄時，會對其尚未確認的祖先各做一次一般 fsync（成本很低）。
+    Windows 無目錄 fsync（見 _fsync_dir），只建立目錄。"""
     directory.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        return
     chain = []
     probe = directory
     while probe != probe.parent:
-        key = str(probe)
+        ident = _dir_identity(probe)
         with _durable_dirs_lock:
-            if key in _durable_dirs:
+            if ident in _durable_dirs:
                 break
-        chain.append(probe)
+        chain.append(ident)
         probe = probe.parent
-    for entry in reversed(chain):  # 由上而下：上層目錄項目先持久，再處理下一層
-        _fsync_dir(entry.parent)
+    for ident in reversed(chain):  # 由上而下：上層目錄項目先持久，再處理下一層
+        _fsync_dir(Path(ident[0]).parent)
         with _durable_dirs_lock:
-            _durable_dirs.add(str(entry))
+            _durable_dirs.add(ident)
 
 
 def _atomic_write_bytes(target: Path, data: bytes | _PreparedPortableWrite) -> None:
