@@ -37,43 +37,18 @@ def _make_daemon(root: Path, fp: str = "LOCAL111") -> MeshDaemon:
     )
 
 
-def _check_pre_recovery_invariant(
-    tc: unittest.TestCase,
-    dest: Path,
-    d: MeshDaemon,
-    rel: str,
-    allowed_contents: tuple[bytes, ...],
-    ctx: str,
-) -> None:
-    clocks = d._load_vector_clocks()
-    rec = clocks.get(rel) or {}
-    disps = list(dest.parent.glob(f".{dest.name}.mesh-disp-*.tmp"))
-    # 直接斷言：disp 存在 => 時鐘必有 pending
-    if disps:
-        tc.assertIn("pending", rec, f"{ctx}: disp 存在但時鐘無 pending: disps={disps}, rec={rec}")
-
-    if dest.exists():
-        pre_disk = dest.read_bytes()
-    else:
-        if not disps:
-            tc.assertTrue(rec.get("sha256", "") == "" or "pending" in rec, f"{ctx}: 目標與 disp 皆不存在卻有已生效 sha: {rec}")
-            return
-        tc.assertEqual(len(disps), 1, f"{ctx}: 發現多個 disp: {disps}")
-        pre_disk = disps[0].read_bytes()
-    tc.assertIn(pre_disk, allowed_contents, f"{ctx}: pre_disk={pre_disk!r}")
-    if "pending" not in rec:
-        tc.assertEqual(rec.get("sha256"), hashlib.sha256(pre_disk).hexdigest()[:16], f"{ctx}: rec={rec}")
-
-
 def _assert_strict_clock_contract(
     tc: unittest.TestCase,
     d: MeshDaemon,
     dest: Path,
     rel: str,
     ctx: str,
+    *,
+    require_settled: bool = False,
 ) -> None:
-    """統一嚴格不變條件（所有案例無條件執行、不得提前返回）：
+    """統一嚴格不變條件（僅適用無外部同時編輯的受控案例；所有受控案例無條件執行、不得提前返回）：
     - 若 disp 存在，則必有 pending
+    - 若 require_settled=True（恢復後），必無 disp 且必無 pending
     - 無 pending：(時鐘有 rel 紀錄) ⇔ (目標檔存在)，且存在時紀錄 sha256 == normalize(磁碟內容)[:16]
     - 有 pending：磁碟內容 sha ∈ {紀錄 sha（previous_missing 為真時改為「檔案不存在」）, pending.sha256}
     """
@@ -87,6 +62,9 @@ def _assert_strict_clock_contract(
     disps = list(dest.parent.glob(f".{dest.name}.mesh-disp-*.tmp"))
     if disps:
         tc.assertIn("pending", rec, f"{ctx}: disp 存在但時鐘無 pending: disps={disps}, rec={rec}")
+    if require_settled:
+        tc.assertEqual(disps, [], f"{ctx}: 恢復後不得殘留 disp: {disps}")
+        tc.assertNotIn("pending", rec, f"{ctx}: 恢復後不得殘留 pending: {rec}")
 
     def _norm_sha(raw: bytes) -> str:
         return hashlib.sha256(mesh_daemon._normalize_portable_bytes_for_sync(rel, raw)).hexdigest()[:16]
@@ -183,8 +161,9 @@ class TestBug14CrashSweep(unittest.TestCase):
 
                     if fault_plan:
                         self.assertTrue(raised, f"{sc} fault_plan={fault_plan} 注入失敗卻未拋出")
-                    _check_pre_recovery_invariant(self, dest, d, "AGENTS.md", allowed, f"{sc} fault_plan={fault_plan}")
+                    _assert_strict_clock_contract(self, d, dest, "AGENTS.md", f"{sc} fault_plan={fault_plan} pre")
                     mf = d._get_local_portable_manifest(include_skills=False)
+                    _assert_strict_clock_contract(self, d, dest, "AGENTS.md", f"{sc} fault_plan={fault_plan} post", require_settled=True)
                     self.assertEqual(list(root.glob(".AGENTS.md.mesh-disp-*.tmp")), [])
                     if dest.exists():
                         disk = dest.read_bytes()
@@ -295,8 +274,9 @@ class TestBug14CrashSweep(unittest.TestCase):
                         self.assertIn("rb_injected_fault", str(caught_exc), f"rb {sc} fail_at={fail_at} 應觀察到回滾注入例外，實際={caught_exc!r}")
                     else:
                         self.assertIn("force_rollback_trigger", str(caught_exc))
-                    _check_pre_recovery_invariant(self, dest, d, "AGENTS.md", allowed, f"rb {sc} fail_at={fail_at}")
+                    _assert_strict_clock_contract(self, d, dest, "AGENTS.md", f"rb {sc} fail_at={fail_at} pre")
                     d._get_local_portable_manifest(include_skills=False)
+                    _assert_strict_clock_contract(self, d, dest, "AGENTS.md", f"rb {sc} fail_at={fail_at} post", require_settled=True)
                     self.assertEqual(list(root.glob(".AGENTS.md.mesh-disp-*.tmp")), [])
                     return seq[0]
 
@@ -374,16 +354,18 @@ class TestBug14CrashSweep(unittest.TestCase):
                     if not marker.exists():
                         self.assertEqual(proc.returncode, 0, f"rb_crash 最後一個 k={k} 應正常結束: stderr={proc.stderr}")
                         self.assertGreater(k, 1, f"rb_crash {scenario} 至少應有 >=1 個回滾崩潰點")
-                        _check_pre_recovery_invariant(self, dest, d, "AGENTS.md", allowed, f"rb_crash end {scenario} k={k}")
+                        _assert_strict_clock_contract(self, d, dest, "AGENTS.md", f"rb_crash end {scenario} k={k} pre")
                         d._get_local_portable_manifest(include_skills=False)
+                        _assert_strict_clock_contract(self, d, dest, "AGENTS.md", f"rb_crash end {scenario} k={k} post", require_settled=True)
                         self.assertEqual(list(root.glob(".AGENTS.md.mesh-disp-*.tmp")), [])
                         break
 
                     self.assertEqual(proc.returncode, 42, f"stderr={proc.stderr}")
                     self.assertEqual(marker.read_bytes(), b"rollback")
                     self.assertNotIn("Traceback", proc.stderr)
-                    _check_pre_recovery_invariant(self, dest, d, "AGENTS.md", allowed, f"rb_crash {scenario} k={k}")
+                    _assert_strict_clock_contract(self, d, dest, "AGENTS.md", f"rb_crash {scenario} k={k} pre")
                     d._get_local_portable_manifest(include_skills=False)
+                    _assert_strict_clock_contract(self, d, dest, "AGENTS.md", f"rb_crash {scenario} k={k} post", require_settled=True)
                     self.assertEqual(list(root.glob(".AGENTS.md.mesh-disp-*.tmp")), [])
                     if scenario == "existing":
                         displaced = list((root / "memory" / "backups" / "displaced").rglob("*"))
@@ -456,7 +438,9 @@ class TestBug14CrashSweep(unittest.TestCase):
                         # 最後一個 k：未觸發掛點，子行程必須正常結束且結果正確
                         self.assertEqual(proc.returncode, 0, f"最後一個 k={k} 應正常結束: stderr={proc.stderr}")
                         self.assertEqual(dest.read_bytes(), b"remote\n")
+                        _assert_strict_clock_contract(self, d, dest, "AGENTS.md", f"crash end {scenario} k={k} pre")
                         mf = d._get_local_portable_manifest(include_skills=False)
+                        _assert_strict_clock_contract(self, d, dest, "AGENTS.md", f"crash end {scenario} k={k} post", require_settled=True)
                         self.assertEqual(mf["AGENTS.md"]["vc"], {"LOCAL111": 1, "PEER": 5})
                         self.assertEqual(list(root.glob(".AGENTS.md.mesh-disp-*.tmp")), [])
                         self.assertGreater(k, 4, f"{scenario} 至少應有 >4 個崩潰點")
@@ -464,8 +448,9 @@ class TestBug14CrashSweep(unittest.TestCase):
 
                     self.assertEqual(proc.returncode, 42, f"stderr={proc.stderr}")
                     self.assertNotIn("Traceback", proc.stderr)
-                    _check_pre_recovery_invariant(self, dest, d, "AGENTS.md", allowed, f"{scenario} k={k}")
+                    _assert_strict_clock_contract(self, d, dest, "AGENTS.md", f"{scenario} k={k} pre")
                     mf = d._get_local_portable_manifest(include_skills=False)
+                    _assert_strict_clock_contract(self, d, dest, "AGENTS.md", f"{scenario} k={k} post", require_settled=True)
                     self.assertEqual(list(root.glob(".AGENTS.md.mesh-disp-*.tmp")), [])
                     if dest.exists():
                         disk = dest.read_bytes()
@@ -554,19 +539,34 @@ class TestBug14CrashSweep(unittest.TestCase):
                         self.assertEqual(triggered, {fail_at}, f"entry {scenario} fail_at={fail_at} mode={mode} 未觸發")
                         self.assertEqual(report["applied"], 0, f"entry {scenario} fail_at={fail_at} 不應 applied")
                         self.assertEqual(report["failed_count"], 1, f"entry {scenario} fail_at={fail_at} 應 failed_count=1")
-                        _check_pre_recovery_invariant(self, dest, d, "AGENTS.md", allowed, f"entry {scenario} k={fail_at}")
                         _assert_strict_clock_contract(
                             self,
                             d,
                             dest,
                             "AGENTS.md",
-                            ctx=f"entry {scenario} k={fail_at}",
+                            ctx=f"entry {scenario} k={fail_at} pre",
                         )
                         d._get_local_portable_manifest(include_skills=False)
+                        _assert_strict_clock_contract(
+                            self,
+                            d,
+                            dest,
+                            "AGENTS.md",
+                            ctx=f"entry {scenario} k={fail_at} post",
+                            require_settled=True,
+                        )
                         self.assertEqual(list(root.glob(".AGENTS.md.mesh-disp-*.tmp")), [])
                     else:
                         self.assertEqual(report["applied"], 1)
                         self.assertEqual(report["failed_count"], 0)
+                        _assert_strict_clock_contract(
+                            self,
+                            d,
+                            dest,
+                            "AGENTS.md",
+                            ctx=f"entry {scenario} baseline post",
+                            require_settled=True,
+                        )
                     return seq[0], triggered
 
             total, _ = run_entry_install(None)
@@ -632,15 +632,22 @@ class TestBug14CrashSweep(unittest.TestCase):
                     self.assertEqual(report["failed_count"], 1, f"entry rb {scenario} fail_at={fail_at} 應 failed_count=1")
                     if fail_at is not None:
                         self.assertEqual(rb_injected[0], 1, f"entry rb {scenario} fail_at={fail_at} 未觸發回滾注入")
-                    _check_pre_recovery_invariant(self, dest, d, "AGENTS.md", allowed, f"entry rb {scenario} k={fail_at}")
                     _assert_strict_clock_contract(
                         self,
                         d,
                         dest,
                         "AGENTS.md",
-                        ctx=f"entry rb {scenario} k={fail_at}",
+                        ctx=f"entry rb {scenario} k={fail_at} pre",
                     )
                     d._get_local_portable_manifest(include_skills=False)
+                    _assert_strict_clock_contract(
+                        self,
+                        d,
+                        dest,
+                        "AGENTS.md",
+                        ctx=f"entry rb {scenario} k={fail_at} post",
+                        require_settled=True,
+                    )
                     self.assertEqual(list(root.glob(".AGENTS.md.mesh-disp-*.tmp")), [])
                     return seq[0]
 
@@ -701,6 +708,64 @@ class TestBug14CrashSweep(unittest.TestCase):
             )
             with self.assertRaises(AssertionError):
                 _assert_strict_clock_contract(self, d, dest, "AGENTS.md", "self_check_pending_bad_disk")
+
+    def test_concurrent_external_edit_during_pending_contract(self) -> None:
+        """獨立契約測試：pending 期間外部同時編輯改為第三種內容，恢復後必保留使用者內容且時鐘與磁碟一致（無 pending/disp）。"""
+        # 1. pending 期間外部改寫目標檔為第三種內容
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            dest = root / "AGENTS.md"
+            dest.write_bytes(b"old\n")
+            d = _make_daemon(root)
+            mf_before = d._get_local_portable_manifest(include_skills=False)["AGENTS.md"]
+            old_sha = mf_before["sha256"]
+            new_sha = hashlib.sha256(b"remote\n").hexdigest()[:16]
+            clocks = d._load_vector_clocks()
+            clocks["AGENTS.md"] = {
+                "sha256": old_sha,
+                "vc": dict(mf_before["vc"]),
+                "pending": {"sha256": new_sha, "vc": {"LOCAL111": 1, "PEER": 5}, "previous_missing": False},
+            }
+            d._save_vector_clocks(clocks)
+            user_bytes = b"user_concurrent_edit\n"
+            dest.write_bytes(user_bytes)
+
+            d._get_local_portable_manifest(include_skills=False)
+            _assert_strict_clock_contract(self, d, dest, "AGENTS.md", "concurrent_dest_edit post", require_settled=True)
+            preserved = (dest.exists() and dest.read_bytes() == user_bytes) or any(
+                p.is_file() and p.read_bytes() == user_bytes
+                for p in list((root / "memory" / "backups" / "displaced").rglob("*")) + list(root.glob("AGENTS.sync-conflict-*-LOCAL*"))
+            )
+            self.assertTrue(preserved, "pending 期間外部改寫目標檔之內容未保留")
+
+        # 2. pending 期間 disp 存在且外部改寫 disp 為第三種內容
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            dest = root / "AGENTS.md"
+            dest.write_bytes(b"old\n")
+            d = _make_daemon(root)
+            mf_before = d._get_local_portable_manifest(include_skills=False)["AGENTS.md"]
+            old_sha = mf_before["sha256"]
+            new_sha = hashlib.sha256(b"remote\n").hexdigest()[:16]
+            clocks = d._load_vector_clocks()
+            clocks["AGENTS.md"] = {
+                "sha256": old_sha,
+                "vc": dict(mf_before["vc"]),
+                "pending": {"sha256": new_sha, "vc": {"LOCAL111": 1, "PEER": 5}, "previous_missing": False},
+            }
+            d._save_vector_clocks(clocks)
+            disp = mesh_daemon._disp_path(dest, new_sha)
+            user_disp_bytes = b"user_concurrent_disp_edit\n"
+            disp.write_bytes(user_disp_bytes)
+            dest.write_bytes(b"remote\n")
+
+            d._get_local_portable_manifest(include_skills=False)
+            _assert_strict_clock_contract(self, d, dest, "AGENTS.md", "concurrent_disp_edit post", require_settled=True)
+            preserved = (dest.exists() and dest.read_bytes() == user_disp_bytes) or any(
+                p.is_file() and p.read_bytes() == user_disp_bytes
+                for p in list((root / "memory" / "backups" / "displaced").rglob("*")) + list(root.glob("AGENTS.sync-conflict-*-LOCAL*"))
+            )
+            self.assertTrue(preserved, "pending 期間外部改寫 disp 之內容未保留")
 
 
 if __name__ == "__main__":
