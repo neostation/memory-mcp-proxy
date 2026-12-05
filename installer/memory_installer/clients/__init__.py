@@ -31,6 +31,103 @@ _CODEX_TABLE_HEADER_RE = re.compile(r"(?m)^\[mcp_servers\.memory_mcp_proxy(?:\.[
 _TOKEN_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
+def _strip_toml_comment(line: str) -> str:
+    in_dq = False
+    in_sq = False
+    esc = False
+    for idx, ch in enumerate(line):
+        if esc:
+            esc = False
+            continue
+        if ch == "\\" and in_dq:
+            esc = True
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == "#" and not in_dq and not in_sq:
+            return line[:idx]
+    return line
+
+
+def _split_toml_dotted(expr: str) -> Optional[List[str]]:
+    parts: List[str] = []
+    i = 0
+    n = len(expr)
+    while i < n:
+        while i < n and expr[i] in " \t":
+            i += 1
+        if i >= n:
+            break
+        if expr[i] in ('"', "'"):
+            q = expr[i]
+            i += 1
+            buf: List[str] = []
+            while i < n and expr[i] != q:
+                if expr[i] == "\\" and q == '"' and i + 1 < n:
+                    i += 1
+                buf.append(expr[i])
+                i += 1
+            if i >= n:
+                return None
+            i += 1
+            parts.append("".join(buf))
+        else:
+            start = i
+            while i < n and (expr[i].isalnum() or expr[i] in ("_", "-")):
+                i += 1
+            if i == start:
+                return None
+            parts.append(expr[start:i])
+        while i < n and expr[i] in " \t":
+            i += 1
+        if i < n:
+            if expr[i] != ".":
+                return None
+            i += 1
+    return parts if parts else None
+
+
+def _parse_toml_header_parts(line: str) -> Optional[List[str]]:
+    clean = _strip_toml_comment(line).strip()
+    if not (clean.startswith("[") and clean.endswith("]")):
+        return None
+    if clean.startswith("[[") and clean.endswith("]]"):
+        return None
+    return _split_toml_dotted(clean[1:-1].strip())
+
+
+def _parse_toml_kv_line(line: str) -> Optional[Tuple[List[str], str]]:
+    clean = _strip_toml_comment(line).strip()
+    if not clean or clean.startswith("["):
+        return None
+    in_dq = False
+    in_sq = False
+    esc = False
+    eq_idx = -1
+    for idx, ch in enumerate(clean):
+        if esc:
+            esc = False
+            continue
+        if ch == "\\" and in_dq:
+            esc = True
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == "=" and not in_dq and not in_sq:
+            eq_idx = idx
+            break
+    if eq_idx <= 0:
+        return None
+    key_parts = _split_toml_dotted(clean[:eq_idx].strip())
+    if not key_parts:
+        return None
+    return key_parts, clean[eq_idx + 1:].strip()
+
+
 def _format_agents_import_path(agents_home: Path) -> str:
     target = agents_home / "AGENTS.md"
     if os.name == "nt":
@@ -261,48 +358,130 @@ def _render_codex_table(*, port: int, token: str, nl: str = "\n") -> str:
     )
 
 
-def _edit_codex_toml_text(raw_text: str, *, port: int, token: str) -> str:
-    """D39：僅針對 [mcp_servers.memory_mcp_proxy] 做文字層級編輯，其餘位元組不動；寫入前以 tomllib 驗證。"""
+def _edit_codex_toml_text(raw_text: str, *, port: int, token: str) -> Tuple[str, str]:
+    """D42：以 TOML 解析為基礎定位目標表並做最小文字編輯，保留表內使用者自加鍵與註解；無法安全定位則回傳 indeterminate。"""
     nl = "\r\n" if "\r\n" in raw_text else "\n"
-    new_block = _render_codex_table(port=port, token=token, nl=nl)
-    lines = raw_text.splitlines(keepends=True)
+    parsed = tomllib.loads(raw_text) if raw_text.strip() else {}
+    has_semantically = isinstance(parsed.get("mcp_servers"), dict) and CODEX_TABLE_NAME in parsed["mcp_servers"]
 
-    # 尋找所有 memory_mcp_proxy 相關區段（含子表）
-    ranges: List[Tuple[int, int]] = []
-    i = 0
-    while i < len(lines):
-        stripped = lines[i].strip()
-        if stripped in (f"[mcp_servers.{CODEX_TABLE_NAME}]", f"[mcp_servers.{CODEX_TABLE_NAME}.http_headers]"):
-            start = i
-            j = i + 1
-            while j < len(lines):
-                s_next = lines[j].strip()
-                if s_next.startswith("[") and not s_next.startswith(f"[mcp_servers.{CODEX_TABLE_NAME}"):
-                    break
-                if s_next.startswith("[mcp_servers.") and s_next not in (
-                    f"[mcp_servers.{CODEX_TABLE_NAME}]",
-                    f"[mcp_servers.{CODEX_TABLE_NAME}.http_headers]",
-                ):
-                    break
-                j += 1
-            ranges.append((start, j))
-            i = j
-        else:
-            i += 1
-
-    if len(ranges) > 1:
-        # 區段不連續（分散在檔案多處），無法安全以單區段替換
-        raise ValueError("Codex config.toml 中的 memory_mcp_proxy 區段分散或重複，無法安全編輯")
-
-    if len(ranges) == 1:
-        s_idx, e_idx = ranges[0]
-        updated = "".join(lines[:s_idx]) + new_block + ("".join(lines[e_idx:]) if e_idx < len(lines) else "")
-    else:
+    if not has_semantically:
         sep = "" if (not raw_text or raw_text.endswith(nl + nl)) else (nl if raw_text.endswith(nl) else nl + nl)
-        updated = raw_text + sep + new_block
+        updated = raw_text + sep + _render_codex_table(port=port, token=token, nl=nl)
+        tomllib.loads(updated)
+        return updated, "wired"
 
-    tomllib.loads(updated)
-    return updated
+    lines = raw_text.splitlines(keepends=True)
+    # 找出所有區段：[header] -> (start, end, header_parts)
+    sections: List[Tuple[int, int, Optional[List[str]]]] = []
+    cur_start = 0
+    cur_hdr: Optional[List[str]] = None
+    for idx, ln in enumerate(lines):
+        hdr = _parse_toml_header_parts(ln)
+        if hdr is not None:
+            sections.append((cur_start, idx, cur_hdr))
+            cur_start = idx
+            cur_hdr = hdr
+    sections.append((cur_start, len(lines), cur_hdr))
+
+    target_url = _expected_url(port)
+    target_auth = f"Bearer {token}"
+
+    # 情形 1：存在 [mcp_servers.memory_mcp_proxy] 區段（含引號或行尾註解）
+    main_secs = [(s, e, h) for s, e, h in sections if h == ["mcp_servers", CODEX_TABLE_NAME]]
+    hdr_secs = [(s, e, h) for s, e, h in sections if h == ["mcp_servers", CODEX_TABLE_NAME, "http_headers"]]
+    if len(main_secs) > 1 or len(hdr_secs) > 1:
+        return raw_text, "indeterminate"
+
+    if len(main_secs) == 1:
+        ms, me, _ = main_secs[0]
+        new_lines = list(lines)
+        url_updated = False
+        auth_updated = False
+        # 保留原始區段內所有其他鍵與註解，只就地更新 url 與 http_headers
+        for idx in range(ms + 1, me):
+            kv = _parse_toml_kv_line(lines[idx])
+            if not kv:
+                continue
+            kparts, _ = kv
+            line_nl = "\r\n" if lines[idx].endswith("\r\n") else ("\n" if lines[idx].endswith("\n") else nl)
+            if kparts == ["url"]:
+                new_lines[idx] = f'url = "{target_url}"{line_nl}'
+                url_updated = True
+            elif kparts == ["http_headers"]:
+                # 行內表 http_headers = { Authorization = "..." }
+                new_lines[idx] = f'http_headers = {{ Authorization = "{target_auth}" }}{line_nl}'
+                auth_updated = True
+            elif kparts == ["http_headers", "Authorization"]:
+                new_lines[idx] = f'http_headers.Authorization = "{target_auth}"{line_nl}'
+                auth_updated = True
+
+        if len(hdr_secs) == 1:
+            hs, he, _ = hdr_secs[0]
+            for idx in range(hs + 1, he):
+                kv = _parse_toml_kv_line(lines[idx])
+                if kv and kv[0] == ["Authorization"]:
+                    line_nl = "\r\n" if lines[idx].endswith("\r\n") else ("\n" if lines[idx].endswith("\n") else nl)
+                    new_lines[idx] = f'Authorization = "{target_auth}"{line_nl}'
+                    auth_updated = True
+            if not auth_updated:
+                new_lines.insert(he, f'Authorization = "{target_auth}"{nl}')
+                auth_updated = True
+
+        # 若還缺 url 或 http_headers，補到主區段尾端（在任何空行之前）
+        insert_at = me
+        while insert_at > ms + 1 and not new_lines[insert_at - 1].strip():
+            insert_at -= 1
+        extra: List[str] = []
+        if not url_updated:
+            extra.append(f'url = "{target_url}"{nl}')
+        if not auth_updated:
+            extra.append(f'{nl}[mcp_servers.{CODEX_TABLE_NAME}.http_headers]{nl}Authorization = "{target_auth}"{nl}')
+        if extra:
+            new_lines = new_lines[:insert_at] + extra + new_lines[insert_at:]
+
+        updated = "".join(new_lines)
+        try:
+            chk = tomllib.loads(updated)
+            ent = chk.get("mcp_servers", {}).get(CODEX_TABLE_NAME, {})
+            if ent.get("url") != target_url or ent.get("http_headers", {}).get("Authorization") != target_auth:
+                return raw_text, "indeterminate"
+        except tomllib.TOMLDecodeError:
+            return raw_text, "indeterminate"
+        return updated, "wired"
+
+    # 情形 2：點號鍵寫法（於頂層 mcp_servers.memory_mcp_proxy.* 或 [mcp_servers] 下 memory_mcp_proxy.*）
+    new_lines = list(lines)
+    url_idx: Optional[int] = None
+    auth_idx: Optional[int] = None
+    for s, e, hdr in sections:
+        prefix = hdr or []
+        for idx in range(s, e):
+            kv = _parse_toml_kv_line(lines[idx])
+            if not kv:
+                continue
+            full_key = prefix + kv[0]
+            if full_key == ["mcp_servers", CODEX_TABLE_NAME, "url"]:
+                url_idx = idx
+            elif full_key == ["mcp_servers", CODEX_TABLE_NAME, "http_headers", "Authorization"]:
+                auth_idx = idx
+
+    if url_idx is not None and auth_idx is not None:
+        for idx, line_txt in ((url_idx, f'{("url" if _parse_toml_kv_line(lines[url_idx])[0] == ["url"] else ".".join(_parse_toml_kv_line(lines[url_idx])[0]))} = "{target_url}"'),
+                              (auth_idx, f'{".".join(_parse_toml_kv_line(lines[auth_idx])[0])} = "{target_auth}"')):
+            line_nl = "\r\n" if lines[idx].endswith("\r\n") else ("\n" if lines[idx].endswith("\n") else nl)
+            new_lines[idx] = f"{line_txt}{line_nl}"
+        updated = "".join(new_lines)
+        try:
+            chk = tomllib.loads(updated)
+            ent = chk.get("mcp_servers", {}).get(CODEX_TABLE_NAME, {})
+            if ent.get("url") != target_url or ent.get("http_headers", {}).get("Authorization") != target_auth:
+                return raw_text, "indeterminate"
+            return updated, "wired"
+        except tomllib.TOMLDecodeError:
+            return raw_text, "indeterminate"
+
+    # 其餘無法安全定位之寫法（例如多行行內表或僅部分點號鍵）：回報 indeterminate，絕不附加第二份宣告
+    return raw_text, "indeterminate"
 
 
 def _default_claude_runner(args: Sequence[str], *, home_dir: Optional[Path] = None) -> subprocess.CompletedProcess[str]:
@@ -714,12 +893,15 @@ def apply_clients(
                 skipped_indeterminate["codex_mcp"] = "Codex config.toml 格式無法安全判定，略過"
                 results["codex_mcp"] = "indeterminate"
             else:
-                new_toml = _edit_codex_toml_text(raw_text, port=port, token=token)
-                _write_text_with_tracking(cfg_toml, new_toml, "clients/codex_config.toml", contains_token=True)
-                # 寫入後再次以 tomllib 驗證
-                real_toml = _resolve_in_home_target(cfg_toml, home_dir=home_dir)
-                tomllib.loads(read_file_once(real_toml, anchor=home_dir)[0].decode("utf-8"))
-                results["codex_mcp"] = "wired"
+                new_toml, edit_status = _edit_codex_toml_text(raw_text, port=port, token=token)
+                if edit_status != "wired":
+                    skipped_indeterminate["codex_mcp"] = "Codex config.toml 目標表無法安全文字定位，已略過不附加重複宣告"
+                    results["codex_mcp"] = "indeterminate"
+                else:
+                    _write_text_with_tracking(cfg_toml, new_toml, "clients/codex_config.toml", contains_token=True)
+                    real_toml = _resolve_in_home_target(cfg_toml, home_dir=home_dir)
+                    tomllib.loads(read_file_once(real_toml, anchor=home_dir)[0].decode("utf-8"))
+                    results["codex_mcp"] = "wired"
 
     # 3. Gemini settings.json
     if "gemini" in selected and ((home_dir / ".gemini").is_dir() or (home_dir / ".gemini" / "settings.json").is_file()):

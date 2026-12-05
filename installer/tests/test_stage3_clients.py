@@ -346,6 +346,76 @@ class TestStage3Clients(unittest.TestCase):
                 self.assertEqual((home / ".gemini" / "config" / "mcp_config.json").lstat().st_mode & 0o777, 0o600)
                 self.assertEqual(codex_inst.lstat().st_mode & 0o777, 0o640)
 
+    def test_d42_codex_six_toml_variants_and_unlocatable_does_not_duplicate(self) -> None:
+        """D42：涵蓋標準表、行尾註解、引號鍵、行內表、點號鍵、含自加鍵六種寫法，及無法安全定位時不附加重複且不阻擋其他客戶端。"""
+        tok = "f1" * 32
+        variants = {
+            "standard": (
+                '[mcp_servers.memory_mcp_proxy]\nurl = "http://127.0.0.1:49210/mcp"\n\n'
+                '[mcp_servers.memory_mcp_proxy.http_headers]\nAuthorization = "Bearer OLD"\n'
+            ),
+            "trailing_comment": (
+                '[mcp_servers.memory_mcp_proxy] # main comment\nurl = "http://127.0.0.1:49210/mcp"\n'
+                '[mcp_servers.memory_mcp_proxy.http_headers] # hdr comment\nAuthorization = "Bearer OLD"\n'
+            ),
+            "quoted_keys": (
+                '[mcp_servers."memory_mcp_proxy"]\n"url" = "http://127.0.0.1:49210/mcp"\n'
+                '[mcp_servers."memory_mcp_proxy".http_headers]\n"Authorization" = "Bearer OLD"\n'
+            ),
+            "inline_headers": (
+                '[mcp_servers.memory_mcp_proxy]\nurl = "http://127.0.0.1:49210/mcp"\n'
+                'http_headers = { Authorization = "Bearer OLD" }\n'
+            ),
+            "dotted_keys": (
+                'mcp_servers.memory_mcp_proxy.url = "http://127.0.0.1:49210/mcp"\n'
+                'mcp_servers.memory_mcp_proxy.http_headers.Authorization = "Bearer OLD"\n'
+            ),
+            "extra_user_keys": (
+                '[mcp_servers.memory_mcp_proxy]\nstartup_timeout_sec = 30\nurl = "http://127.0.0.1:49210/mcp"\n'
+                '[mcp_servers.memory_mcp_proxy.http_headers]\nAuthorization = "Bearer OLD"\n'
+            ),
+        }
+        for vname, raw in variants.items():
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                home = root / "home"
+                agents = home / ".agents"
+                (agents / "security").mkdir(parents=True)
+                (agents / "security" / "mcp_proxy.token").write_text(tok + "\n", encoding="utf-8")
+                (home / ".codex").mkdir()
+                toml_path = home / ".codex" / "config.toml"
+                toml_path.write_text(raw, encoding="utf-8")
+
+                res = apply_clients(home, agents, apply=True, port=49210, selected_clients=["codex"])
+                self.assertTrue(res["ok"], f"{vname}: {res}")
+                self.assertEqual(res["results"]["codex_mcp"], "wired", vname)
+                after = toml_path.read_text(encoding="utf-8")
+                parsed = tomllib.loads(after)
+                self.assertEqual(parsed["mcp_servers"]["memory_mcp_proxy"]["http_headers"]["Authorization"], f"Bearer {tok}")
+                if vname == "extra_user_keys":
+                    self.assertEqual(parsed["mcp_servers"]["memory_mcp_proxy"]["startup_timeout_sec"], 30)
+                if vname == "trailing_comment":
+                    self.assertIn("# main comment", after)
+
+        # 無法安全文字定位（頂層行內表 mcp_servers = { memory_mcp_proxy = { ... } }）-> 判 indeterminate、不附加第二份、不阻擋 Gemini
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            agents = home / ".agents"
+            (agents / "security").mkdir(parents=True)
+            (agents / "security" / "mcp_proxy.token").write_text(tok + "\n", encoding="utf-8")
+            (home / ".codex").mkdir()
+            (home / ".gemini").mkdir()
+            unlocatable = 'mcp_servers = { memory_mcp_proxy = { url = "http://127.0.0.1:49210/mcp", http_headers = { Authorization = "Bearer OLD" } } }\n'
+            toml_path = home / ".codex" / "config.toml"
+            toml_path.write_text(unlocatable, encoding="utf-8")
+
+            res = apply_clients(home, agents, apply=True, port=49210, selected_clients=["codex", "gemini"])
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["results"]["codex_mcp"], "indeterminate")
+            self.assertEqual(toml_path.read_text(encoding="utf-8"), unlocatable)
+            self.assertEqual(res["results"]["gemini_mcp"], "wired")
+
 
 if __name__ == "__main__":
     unittest.main()
