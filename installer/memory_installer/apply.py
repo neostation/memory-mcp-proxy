@@ -382,6 +382,7 @@ def execute_apply(
                 if inst_file.is_symlink():
                     return redact_mapping({"ok": False, "mode": "repair", "exit_code": 2, "error": f"拒絕符號連結客戶端指令檔: {inst_file}"}, agents_home=agents_home)
 
+        tx_started_at_ns = time.time_ns()
         backup_dir = create_exclusive_backup_dir(agents_home / "backups", str(plan.get("version", "1.3.0")), anchor=home_dir)
         backup_pairs: List[Tuple[Path, Path]] = []
         created_files: List[Path] = []
@@ -406,16 +407,18 @@ def execute_apply(
                 created_files=created_files,
                 agents_home=agents_home,
                 home_dir=home_dir,
+                tx_started_at_ns=tx_started_at_ns,
             )
             _write_tx_state(agents_home, backup_dir, state="applying_clients", mode="repair")
             client_res = apply_clients(
                 home_dir,
                 agents_home,
                 apply=True,
+                on_created_written=lambda cf: _record_created_file_hash(
+                    backup_dir, cf, agents_home=agents_home, home_dir=home_dir
+                ),
                 selected_clients=selected_clients,
             )
-            for cf in created_files:
-                _record_created_file_hash(backup_dir, cf, agents_home=agents_home, home_dir=home_dir)
             if fault_hook:
                 fault_hook("after_clients")
             _write_tx_state(agents_home, backup_dir, state="committed", mode="repair")
@@ -496,6 +499,7 @@ def execute_apply(
             if d.is_dir() and not d.is_symlink():
                 dir_modes_before.append((d, d.lstat().st_mode & 0o777))
 
+    tx_started_at_ns = time.time_ns()
     backup_dir = create_exclusive_backup_dir(agents_home / "backups", str(manifest.get("version", "1.3.0")), anchor=home_dir)
     # 注意：agents_home 與 backups 上層目錄因承載 backup_dir 本身，不列入還原時須移除的 created_dirs；
     # 其餘尚未存在的骨架目錄在寫入不可變快照前預先記入 created_dirs，確保硬中斷還原時可完整清理
@@ -590,6 +594,7 @@ def execute_apply(
             home_dir=home_dir,
             service_was_installed=service_was_installed,
             service_was_running=service_was_running,
+            tx_started_at_ns=tx_started_at_ns,
         )
         _write_tx_state(agents_home, backup_dir, state="prepared", mode=mode)
 
@@ -647,10 +652,10 @@ def execute_apply(
 
         _write_tx_state(agents_home, backup_dir, state="installing_service", mode=mode)
         tok_res = runner("ensure-token", svc_opts)
+        if not token_existed and token_path.is_file() and not token_path.is_symlink():
+            _record_created_file_hash(backup_dir, token_path, agents_home=agents_home, home_dir=home_dir)
         if not tok_res.get("ok"):
             raise RuntimeError(f"服務步驟 ensure-token 失敗: {tok_res.get('error', 'unknown')}")
-        if not token_existed:
-            _record_created_file_hash(backup_dir, token_path, agents_home=agents_home, home_dir=home_dir)
 
         inst_res = runner("install", svc_opts)
         if not inst_res.get("ok"):
@@ -678,11 +683,11 @@ def execute_apply(
             home_dir,
             agents_home,
             apply=True,
+            on_created_written=lambda cf: _record_created_file_hash(
+                backup_dir, cf, agents_home=agents_home, home_dir=home_dir
+            ),
             selected_clients=selected_clients,
         )
-        for cf in created_files:
-            if cf not in created_expected_hashes and cf not in (policy_path, token_path) and cf.is_file():
-                _record_created_file_hash(backup_dir, cf, agents_home=agents_home, home_dir=home_dir)
 
         _write_tx_state(agents_home, backup_dir, state="committed", mode=mode)
         _clear_active_tx(agents_home)

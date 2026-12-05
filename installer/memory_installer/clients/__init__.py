@@ -114,6 +114,7 @@ def apply_clients(
     apply: bool = False,
     backup_fn: Optional[Callable[[Path, str], None]] = None,
     created_fn: Optional[Callable[[Path], None]] = None,
+    on_created_written: Optional[Callable[[Path], None]] = None,
     selected_clients: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """套用客戶端全域政策匯入（INST-01 介面；完整 MCP 接線於 INST-02 補齊）。"""
@@ -144,6 +145,8 @@ def apply_clients(
                 if created_fn is not None:
                     created_fn(inst_file)
             atomic_write_text(inst_file, updated, anchor=home_dir, mode=0o644)
+            if not existed_before and on_created_written is not None:
+                on_created_written(inst_file)
             touched_files.append(str(inst_file))
 
     return {

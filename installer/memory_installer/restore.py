@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import secrets
 import shlex
+import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import memory_installer as _pkg
@@ -130,6 +131,7 @@ def write_restore_artifacts(
     service_was_installed: bool = False,
     service_was_running: bool = False,
     windows_task_xml: Optional[str] = None,
+    tx_started_at_ns: Optional[int] = None,
     mark_complete: bool = True,
 ) -> Dict[str, str]:
     """D14/D16/D20–D23：寫入單一自校驗清冊、安裝器副本、先驗後執薄殼腳本，最後才寫入 SNAPSHOT_COMPLETE。"""
@@ -177,6 +179,7 @@ def write_restore_artifacts(
 
     manifest_data: Dict[str, Any] = {
         "version": 4,
+        "tx_started_at_ns": int(tx_started_at_ns if tx_started_at_ns is not None else time.time_ns()),
         "service_was_installed": service_was_installed,
         "service_was_running": service_was_running,
         "windows_task_xml": windows_task_xml,
@@ -496,7 +499,14 @@ def load_and_validate_backup_manifest(
         )
         validated_dir_modes.append((target, int(item["mode"])))
 
+    raw_tx_started_at_ns = manifest.get("tx_started_at_ns")
+    if isinstance(raw_tx_started_at_ns, int):
+        tx_started_at_ns: Optional[int] = raw_tx_started_at_ns
+    else:
+        tx_started_at_ns = manifest_path.lstat().st_mtime_ns
+
     return {
+        "tx_started_at_ns": tx_started_at_ns,
         "service_was_installed": bool(manifest.get("service_was_installed", False)),
         "service_was_running": bool(manifest.get("service_was_running", False)),
         "windows_task_xml": manifest.get("windows_task_xml"),
@@ -527,6 +537,7 @@ def restore_from_backup(
     dir_modes: List[Tuple[Path, int]] = validated["dir_modes"]
     service_was_installed: bool = validated["service_was_installed"]
     service_was_running: bool = validated["service_was_running"]
+    tx_started_at_ns: Optional[int] = validated.get("tx_started_at_ns")
 
     if not apply:
         return {
@@ -591,14 +602,26 @@ def restore_from_backup(
         if restores and not any(s.startswith("restore_file(") for s in failed_steps):
             completed_steps.append("restore_files")
 
-        # 4. D20：刪除本次新建的檔案（只有在目前內容雜湊等於預期或記錄雜湊時才刪除；使用者修改則保留並列需人工留意）
+        # 4. D20/D27：刪除本次新建的檔案（雜湊相符則刪除；雜湊不符證實使用者修改則保留並列需人工留意；
+        #    缺少雜湊時，若修改時間不早於交易開始時間視為本次建立並刪除，否則保留且判定回滾未完成）
         for cpath, expected_sha in created_files:
             try:
-                if not cpath.exists():
+                if not cpath.exists() and not cpath.is_symlink():
+                    continue
+                if cpath.is_symlink():
+                    kept_modified_paths.add(cpath)
+                    attention_needed.append({"path": str(cpath), "reason": "目標為符號連結，保留並標記回滾未完成"})
+                    failed_steps.append(f"unverified_created_symlink({cpath}): 目標為符號連結")
                     continue
                 if not expected_sha:
-                    kept_modified_paths.add(cpath)
-                    attention_needed.append({"path": str(cpath), "reason": "缺少建立時雜湊紀錄，保留供人工確認"})
+                    st = cpath.lstat()
+                    if tx_started_at_ns is not None and (st.st_mtime_ns + 50_000_000) >= int(tx_started_at_ns):
+                        if unlink_safe(cpath, anchor=resolved_home):
+                            removed_paths.append(str(cpath))
+                    else:
+                        kept_modified_paths.add(cpath)
+                        attention_needed.append({"path": str(cpath), "reason": "缺少建立時雜湊紀錄且無法確認為本次交易建立，保留供人工確認"})
+                        failed_steps.append(f"unverified_created_file_retained({cpath}): 缺少建立時雜湊紀錄且修改時間早於交易開始")
                     continue
                 _, cur_sha = read_file_once(cpath, anchor=resolved_home)
                 if cur_sha != expected_sha:
