@@ -560,6 +560,8 @@ def restore_from_backup(
     health_checker: Optional[Callable[[int], Dict[str, Any]]] = None,
     restart_service: bool = True,
     port: int = 49210,
+    claude_cli_finder: Optional[Callable[[], Optional[str]]] = None,
+    claude_runner: Optional[Callable[[Sequence[str]], Any]] = None,
 ) -> Dict[str, Any]:
     """D14/D15/D20/D23：單一還原實作（完全依不可變快照還原檔案、服務原狀、新建檔與目錄權限）。"""
     resolved_home = home_dir or agents_home.parent
@@ -618,6 +620,20 @@ def restore_from_backup(
                         failed_steps.append(f"uninstall_new_service: {un_res.get('error', 'failed')}")
                 except Exception as exc:
                     failed_steps.append(f"uninstall_new_service: {exc}")
+
+        # 2.5 D43：若此次交易曾透過 Claude CLI 變更 MCP，執行補償動作
+        from .clients import compensate_claude_mcp
+
+        comp_err = compensate_claude_mcp(
+            backup_dir,
+            home_dir=resolved_home,
+            claude_cli_finder=claude_cli_finder,
+            claude_runner=claude_runner,
+        )
+        if comp_err is not None:
+            failed_steps.append(f"compensate_claude_mcp: {comp_err}")
+        elif (backup_dir / "claude_mcp_snapshot.json").is_file():
+            completed_steps.append("compensate_claude_mcp")
 
         # 3. 還原被覆寫的檔案（含既有的 LaunchAgent plist 等服務定義原始位元組）
         for bak, target, expected_bak_sha in restores:

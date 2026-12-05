@@ -235,6 +235,8 @@ def execute_apply(
     selected_clients: Optional[Sequence[str]] = None,
     service_runner: Optional[Callable[[str, Dict[str, Any]], Dict[str, Any]]] = None,
     health_checker: Optional[Callable[[int], Dict[str, Any]]] = None,
+    claude_cli_finder: Optional[Callable[[], Optional[str]]] = None,
+    claude_runner: Optional[Callable[[Sequence[str]], Any]] = None,
     fault_hook: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     """依計畫執行安裝／升級／更新／修復／還原；預設 dry-run，失敗自動回滾。"""
@@ -429,10 +431,13 @@ def execute_apply(
                 agents_home,
                 apply=True,
                 port=port,
+                backup_dir=backup_dir,
                 on_created_written=lambda cf: _record_created_file_hash(
                     backup_dir, cf, agents_home=agents_home, home_dir=home_dir
                 ),
                 selected_clients=selected_clients,
+                claude_cli_finder=claude_cli_finder,
+                claude_runner=claude_runner,
             )
             if fault_hook:
                 fault_hook("after_clients")
@@ -455,6 +460,8 @@ def execute_apply(
                     home_dir=home_dir,
                     apply=True,
                     restart_service=False,
+                    claude_cli_finder=claude_cli_finder,
+                    claude_runner=claude_runner,
                 )
             except Exception as rb_exc:
                 rb = {"ok": False, "rollback_incomplete": True, "error": str(rb_exc)}
@@ -693,10 +700,13 @@ def execute_apply(
             agents_home,
             apply=True,
             port=port,
+            backup_dir=backup_dir,
             on_created_written=lambda cf: _record_created_file_hash(
                 backup_dir, cf, agents_home=agents_home, home_dir=home_dir
             ),
             selected_clients=selected_clients,
+            claude_cli_finder=claude_cli_finder,
+            claude_runner=claude_runner,
         )
         if not client_res.get("ok"):
             raise RuntimeError(str(client_res.get("error") or "客戶端接線失敗"))
@@ -728,6 +738,8 @@ def execute_apply(
                 health_checker=checker,
                 restart_service=True,
                 port=port,
+                claude_cli_finder=claude_cli_finder,
+                claude_runner=claude_runner,
             )
         except Exception as rb_exc:
             rollback_res = {"ok": False, "rollback_incomplete": True, "error": str(rb_exc)}

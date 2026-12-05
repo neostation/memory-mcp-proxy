@@ -703,6 +703,73 @@ def plan_clients(
     return actions
 
 
+CLAUDE_SNAPSHOT_FILENAME = "claude_mcp_snapshot.json"
+
+
+def _read_claude_entry_snapshot(home_dir: Path) -> Dict[str, Any]:
+    """D43：讀取 .claude.json 內 memory-mcp-proxy 安裝前狀態（僅存於記憶體與 0600 快照）。"""
+    cjson = home_dir / ".claude.json"
+    data, _, pstate = _read_json_config(cjson, home_dir=home_dir)
+    if pstate != "ok" or not isinstance(data, dict):
+        return {"had_entry": False, "entry": None}
+    servers = data.get("mcpServers")
+    if not isinstance(servers, dict) or MCP_SERVER_NAME not in servers:
+        return {"had_entry": False, "entry": None}
+    entry = servers[MCP_SERVER_NAME]
+    if not isinstance(entry, dict):
+        return {"had_entry": False, "entry": None}
+    url = entry.get("url")
+    headers = entry.get("headers") if isinstance(entry.get("headers"), dict) else {}
+    auth = headers.get("Authorization") if isinstance(headers, dict) else None
+    return {
+        "had_entry": True,
+        "url": url if isinstance(url, str) else None,
+        "auth": auth if isinstance(auth, str) else None,
+    }
+
+
+def compensate_claude_mcp(
+    backup_dir: Path,
+    *,
+    home_dir: Path,
+    claude_cli_finder: Optional[Callable[[], Optional[str]]] = None,
+    claude_runner: Optional[Callable[[Sequence[str]], subprocess.CompletedProcess[str]]] = None,
+) -> Optional[str]:
+    """D43：回滾時依 0600 快照對 Claude CLI 執行補償（移除新增者或還原舊項目）；成功回傳 None，失敗回傳錯誤訊息。"""
+    snap_path = backup_dir / CLAUDE_SNAPSHOT_FILENAME
+    if not snap_path.is_file() or is_link_or_reparse(snap_path):
+        return None
+    raw, _ = read_file_once(snap_path, anchor=backup_dir)
+    snap = json.loads(raw.decode("utf-8"))
+    if not snap.get("changed"):
+        return None
+    find_claude = claude_cli_finder or (lambda: None if os.environ.get("INST01_DISABLE_CLAUDE_CLI") == "1" else shutil.which("claude"))
+    claude_bin = find_claude()
+    if not claude_bin:
+        return "找不到 claude 命令列工具，無法補償 Claude MCP 變更"
+    run_claude = claude_runner or (lambda cmd: _default_claude_runner(cmd, home_dir=home_dir))
+
+    had_entry = bool(snap.get("had_entry"))
+    if not had_entry:
+        rm_proc = run_claude([claude_bin, "mcp", "remove", "--scope", "user", MCP_SERVER_NAME])
+        if rm_proc.returncode != 0:
+            return f"Claude MCP 補償移除失敗（exit={rm_proc.returncode}）"
+        return None
+
+    old_url = snap.get("url")
+    old_auth = snap.get("auth")
+    run_claude([claude_bin, "mcp", "remove", "--scope", "user", MCP_SERVER_NAME])
+    if not isinstance(old_url, str) or not old_url:
+        return "Claude 快照缺少舊項目網址，無法補償還原"
+    restore_cmd = [claude_bin, "mcp", "add", "--scope", "user", "--transport", "http", MCP_SERVER_NAME, old_url]
+    if isinstance(old_auth, str) and old_auth:
+        restore_cmd.extend(["--header", f"Authorization: {old_auth}"])
+    add_proc = run_claude(restore_cmd)
+    if add_proc.returncode != 0:
+        return f"Claude MCP 補償還原舊項目失敗（exit={add_proc.returncode}）"
+    return None
+
+
 def collect_client_write_targets(
     home_dir: Path,
     agents_home: Path,
@@ -715,6 +782,8 @@ def collect_client_write_targets(
     candidates: List[Tuple[Path, str]] = []
     if "claude" in selected and ((home_dir / ".claude").is_dir() or (home_dir / ".claude.json").is_file()):
         candidates.append((home_dir / ".claude" / "CLAUDE.md", "clients/claude_CLAUDE.md"))
+        if (home_dir / ".claude.json").is_file():
+            candidates.append((home_dir / ".claude.json", "clients/claude.json"))
     if "codex" in selected and (home_dir / ".codex").is_dir():
         candidates.append((home_dir / ".codex" / "AGENTS.md", "clients/codex_AGENTS.md"))
         candidates.append((home_dir / ".codex" / "config.toml", "clients/codex_config.toml"))
@@ -752,6 +821,7 @@ def apply_clients(
     *,
     apply: bool = False,
     port: int = 49210,
+    backup_dir: Optional[Path] = None,
     backup_fn: Optional[Callable[[Path, str], None]] = None,
     created_fn: Optional[Callable[[Path], None]] = None,
     on_created_written: Optional[Callable[[Path], None]] = None,
@@ -853,7 +923,7 @@ def apply_clients(
         if status != "unchanged":
             _write_text_with_tracking(real_inst, updated, f"clients/{name}_{inst_name}", contains_token=False)
 
-    # 1. Claude Code MCP（優先使用 CLI；無 CLI 不直接改 .claude.json）
+    # 1. Claude Code MCP（D43：補償式交易——先存 0600 快照，先試探可新增再替換，失敗立即以舊值還原）
     if "claude" in selected and ((home_dir / ".claude").is_dir() or (home_dir / ".claude.json").is_file()):
         claude_bin = find_claude()
         if claude_bin:
@@ -862,17 +932,57 @@ def apply_clients(
             if already_ok and (not token or f"Bearer {token}" in (get_proc.stdout or "")):
                 results["claude_mcp"] = "unchanged"
             else:
-                if get_proc.returncode == 0:
-                    run_claude([claude_bin, "mcp", "remove", "--scope", "user", MCP_SERVER_NAME])
+                snap = _read_claude_entry_snapshot(home_dir)
+                if get_proc.returncode == 0 and not snap.get("had_entry"):
+                    snap["had_entry"] = True
+                snap["changed"] = True
+                if backup_dir is not None:
+                    atomic_write_bytes(
+                        backup_dir / CLAUDE_SNAPSHOT_FILENAME,
+                        (json.dumps(snap, ensure_ascii=False) + "\n").encode("utf-8"),
+                        anchor=backup_dir,
+                        mode=0o600,
+                    )
+
                 add_cmd = [
                     claude_bin, "mcp", "add", "--scope", "user",
                     "--transport", "http", MCP_SERVER_NAME, _expected_url(port),
                 ]
                 if token:
                     add_cmd.extend(["--header", f"Authorization: Bearer {token}"])
-                add_proc = run_claude(add_cmd)
-                if add_proc.returncode != 0:
-                    raise RuntimeError(f"Claude Code MCP 接線失敗（exit={add_proc.returncode}）")
+
+                if get_proc.returncode == 0:
+                    # 替換前先以暫時名稱確認 CLI 可新增，避免移除後才發現新增不可用
+                    probe_name = f"{MCP_SERVER_NAME}-probe-{os.getpid()}"
+                    probe_cmd = [
+                        claude_bin, "mcp", "add", "--scope", "user",
+                        "--transport", "http", probe_name, _expected_url(port),
+                    ]
+                    if token:
+                        probe_cmd.extend(["--header", f"Authorization: Bearer {token}"])
+                    probe_add = run_claude(probe_cmd)
+                    if probe_add.returncode != 0:
+                        raise RuntimeError(f"Claude Code MCP 新增預檢失敗（已保留原項目，exit={probe_add.returncode}）")
+                    run_claude([claude_bin, "mcp", "remove", "--scope", "user", probe_name])
+
+                    rm_old = run_claude([claude_bin, "mcp", "remove", "--scope", "user", MCP_SERVER_NAME])
+                    if rm_old.returncode != 0:
+                        raise RuntimeError(f"Claude Code MCP 移除舊項目失敗（exit={rm_old.returncode}）")
+                    add_proc = run_claude(add_cmd)
+                    if add_proc.returncode != 0:
+                        # 替換失敗，立即以快照舊值還原
+                        old_url = snap.get("url")
+                        old_auth = snap.get("auth")
+                        if isinstance(old_url, str) and old_url:
+                            rev_cmd = [claude_bin, "mcp", "add", "--scope", "user", "--transport", "http", MCP_SERVER_NAME, old_url]
+                            if isinstance(old_auth, str) and old_auth:
+                                rev_cmd.extend(["--header", f"Authorization: {old_auth}"])
+                            run_claude(rev_cmd)
+                        raise RuntimeError(f"Claude Code MCP 替換新增失敗（已嘗試還原舊項目，exit={add_proc.returncode}）")
+                else:
+                    add_proc = run_claude(add_cmd)
+                    if add_proc.returncode != 0:
+                        raise RuntimeError(f"Claude Code MCP 接線失敗（exit={add_proc.returncode}）")
                 results["claude_mcp"] = "wired"
         else:
             skipped_indeterminate["claude_mcp"] = "缺少 claude 命令列工具，需手動接線（不直接覆寫 .claude.json）"

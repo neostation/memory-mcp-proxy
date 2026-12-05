@@ -722,7 +722,36 @@ class TestProcessLevelObservability(unittest.TestCase):
                 bdir = root / "bin_claude"
                 bdir.mkdir()
                 fake_cl = bdir / "claude"
-                fake_cl.write_text("#!/bin/sh\nif [ \"$2\" = \"get\" ]; then exit 1; fi\nexit 0\n", encoding="utf-8")
+                fake_cl.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, pathlib, sys\n"
+                    "cjson = pathlib.Path(os.environ['HOME']) / '.claude.json'\n"
+                    "data = json.loads(cjson.read_text(encoding='utf-8')) if cjson.is_file() else {}\n"
+                    "servers = data.setdefault('mcpServers', {})\n"
+                    "sub = sys.argv[2]\n"
+                    "if sub == 'get':\n"
+                    "    name = sys.argv[3]\n"
+                    "    if name in servers:\n"
+                    "        print(json.dumps(servers[name]))\n"
+                    "        sys.exit(0)\n"
+                    "    sys.exit(1)\n"
+                    "elif sub == 'add':\n"
+                    "    name = sys.argv[6]\n"
+                    "    url = sys.argv[7]\n"
+                    "    hdr = {}\n"
+                    "    if '--header' in sys.argv:\n"
+                    "        hv = sys.argv[sys.argv.index('--header') + 1]\n"
+                    "        k, v = hv.split(':', 1)\n"
+                    "        hdr[k.strip()] = v.strip()\n"
+                    "    servers[name] = {'url': url, 'headers': hdr}\n"
+                    "    cjson.write_text(json.dumps(data), encoding='utf-8')\n"
+                    "    sys.exit(0)\n"
+                    "elif sub == 'remove':\n"
+                    "    servers.pop(sys.argv[-1], None)\n"
+                    "    cjson.write_text(json.dumps(data), encoding='utf-8')\n"
+                    "    sys.exit(0)\n",
+                    encoding="utf-8",
+                )
                 fake_cl.chmod(0o755)
                 fake_uv = bdir / "uv"
                 fake_uv.write_text("#!/bin/sh\nshift 2\nexec python3 \"$@\"\n", encoding="utf-8")

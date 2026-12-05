@@ -416,6 +416,93 @@ class TestStage3Clients(unittest.TestCase):
             self.assertEqual(toml_path.read_text(encoding="utf-8"), unlocatable)
             self.assertEqual(res["results"]["gemini_mcp"], "wired")
 
+    def test_d43_claude_cli_compensating_transaction_and_failure_paths(self) -> None:
+        """D43：替換新增失敗後原項目仍在；後續失敗時補償撤銷 Claude 變更；補償失敗回報結束碼 3。"""
+        tok = "c3" * 32
+
+        # 1) 新增預檢失敗（probe 名稱 add 失敗）：原項目保留未被移除
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            agents = home / ".agents"
+            (agents / "security").mkdir(parents=True)
+            (agents / "security" / "mcp_proxy.token").write_text(tok + "\n", encoding="utf-8")
+            (home / ".claude").mkdir()
+            (home / ".claude.json").write_text(
+                json.dumps({"mcpServers": {"memory-mcp-proxy": {"url": "http://127.0.0.1:49210/mcp", "headers": {"Authorization": "Bearer OLD_TOK"}}}}),
+                encoding="utf-8",
+            )
+            state_entries = {"memory-mcp-proxy": {"url": "http://127.0.0.1:49210/mcp", "auth": "Bearer OLD_TOK"}}
+
+            def _cli_probe_fail(cmd):
+                sub = cmd[2]
+                if sub == "get":
+                    name = cmd[3]
+                    if name in state_entries:
+                        return subprocess.CompletedProcess(cmd, 0, f"url: {state_entries[name]['url']}\nAuthorization: {state_entries[name]['auth']}\n", "")
+                    return subprocess.CompletedProcess(cmd, 1, "", "not found")
+                if sub == "add":
+                    return subprocess.CompletedProcess(cmd, 1, "", "simulated cli add broken")
+                if sub == "remove":
+                    state_entries.pop(cmd[-1], None)
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with self.assertRaises(RuntimeError):
+                apply_clients(home, agents, apply=True, port=49210, selected_clients=["claude"], claude_cli_finder=lambda: "/bin/claude", claude_runner=_cli_probe_fail)
+            self.assertIn("memory-mcp-proxy", state_entries)
+
+        # 2) 其他客戶端／後續失敗時，Claude 新增項目被補償移除；若補償失敗則結束碼 3
+        for comp_should_fail in (False, True):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                home = root / "home"
+                agents = home / ".agents"
+                (agents / "security").mkdir(parents=True)
+                (agents / "security" / "mcp_proxy.token").write_text(tok + "\n", encoding="utf-8")
+                (home / ".claude").mkdir()
+                (home / ".claude.json").write_text('{"mcpServers": {}}\n', encoding="utf-8")
+                entries = {}
+
+                def _cli_mem(cmd):
+                    sub = cmd[2]
+                    if sub == "get":
+                        name = cmd[3]
+                        if name in entries:
+                            return subprocess.CompletedProcess(cmd, 0, entries[name], "")
+                        return subprocess.CompletedProcess(cmd, 1, "", "not found")
+                    if sub == "add":
+                        entries[cmd[6]] = cmd[7]
+                        return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+                    if sub == "remove":
+                        if comp_should_fail:
+                            return subprocess.CompletedProcess(cmd, 1, "", "comp remove failed")
+                        entries.pop(cmd[-1], None)
+                        return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                env = probe_environment(home_dir=home, agents_home=agents, payload_version="1.3.0")
+                plan = build_plan(env, mode="repair", home_dir=home, agents_home=agents, selected_clients=["claude"])
+                rb = execute_apply(
+                    plan,
+                    home_dir=home,
+                    agents_home=agents,
+                    payload_root=None,
+                    apply=True,
+                    selected_clients=["claude"],
+                    claude_cli_finder=lambda: "/bin/claude",
+                    claude_runner=_cli_mem,
+                    fault_hook=lambda _s: (_ for _ in ()).throw(RuntimeError("fail after claude")),
+                )
+                self.assertFalse(rb["ok"])
+                if comp_should_fail:
+                    self.assertTrue(rb["rollback_incomplete"])
+                    self.assertEqual(rb["exit_code"], 3)
+                else:
+                    self.assertTrue(rb["rolled_back"])
+                    self.assertEqual(rb["exit_code"], 1)
+                    self.assertNotIn("memory-mcp-proxy", entries)
+
 
 if __name__ == "__main__":
     unittest.main()
