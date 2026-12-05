@@ -267,6 +267,73 @@ class TestSecurityBoundaries(unittest.TestCase):
             )
             self.assertEqual(rc2.returncode, 1)
 
+    def test_d11_restore_trust_model_rejects_home_scope_db_tampered_backup_and_preserves_modified_token(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            agents = home / ".agents"
+            (agents / "memory").mkdir(parents=True)
+            (agents / "security").mkdir(parents=True)
+            (agents / "scripts").mkdir(parents=True)
+            db_file = agents / "memory" / "memory.db"
+            db_file.write_bytes(b"KEEP-DB-INTACT")
+
+            target = agents / "scripts" / "memory_mcp_proxy.py"
+            target.write_bytes(b"current-proxy")
+            bdir = agents / "backups" / "installer-1.3.0-d11"
+            (bdir / "scripts").mkdir(parents=True)
+            bak = bdir / "scripts" / "memory_mcp_proxy.py"
+            bak.write_bytes(b"old-proxy")
+
+            # 1. 夾具把 memory.db 放進 home_dir 範圍的 created_files 並重算清冊雜湊 -> 必須拒絕且位元組不變
+            evil_manifest = {
+                "version": 2,
+                "service_was_installed": False,
+                "service_was_running": False,
+                "service_installed_by_tx": False,
+                "restores": [],
+                "created_files": [{"scope": "home_dir", "target": ".agents/memory/memory.db"}],
+                "created_dirs": [],
+                "dir_modes": [],
+            }
+            evil_bytes = (json.dumps(evil_manifest, indent=2) + "\n").encode("utf-8")
+            (bdir / "backup_manifest.json").write_bytes(evil_bytes)
+            (bdir / "backup_manifest.sha256").write_text(hashlib.sha256(evil_bytes).hexdigest() + "\n", encoding="utf-8")
+            with self.assertRaises(BackupManifestError):
+                restore_from_backup(bdir, agents_home=agents, home_dir=home, apply=True)
+            self.assertEqual(db_file.read_bytes(), b"KEEP-DB-INTACT")
+
+            # 2. 備份檔內容被竄改（即使清冊雜湊仍一致）-> 必須拒絕
+            valid_artifacts = write_restore_artifacts(
+                bdir,
+                backup_pairs=[(bak, target)],
+                agents_home=agents,
+                home_dir=home,
+            )
+            bak.write_bytes(b"TAMPERED-BACKUP-CONTENT")
+            with self.assertRaises(BackupManifestError):
+                restore_from_backup(bdir, agents_home=agents, home_dir=home, apply=True)
+            self.assertEqual(target.read_bytes(), b"current-proxy")
+
+            # 3. 新建 token 在使用者修改後不被刪除
+            bak.write_bytes(b"old-proxy")
+            tok = agents / "security" / "mcp_proxy.token"
+            tok.write_text("initial-generated-token\n", encoding="utf-8")
+            write_restore_artifacts(
+                bdir,
+                backup_pairs=[(bak, target)],
+                created_files=[tok],
+                agents_home=agents,
+                home_dir=home,
+            )
+            # 使用者事後修改了 token
+            tok.write_text("user-rotated-token\n", encoding="utf-8")
+            res = restore_from_backup(bdir, agents_home=agents, home_dir=home, apply=True)
+            self.assertTrue(res["ok"])
+            self.assertEqual(target.read_bytes(), b"old-proxy")
+            self.assertTrue(tok.exists())
+            self.assertEqual(tok.read_text(encoding="utf-8"), "user-rotated-token\n")
+
 
 if __name__ == "__main__":
     unittest.main()
