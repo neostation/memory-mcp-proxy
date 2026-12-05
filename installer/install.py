@@ -41,14 +41,14 @@ from memory_installer import DEFAULT_PROXY_PORT, read_installer_version  # noqa:
 from memory_installer.apply import execute_apply  # noqa: E402
 from memory_installer.fs_ops import resolve_checked_path  # noqa: E402
 from memory_installer.output import emit_json  # noqa: E402
-from memory_installer.pairing import assert_no_cli_secret_flags  # noqa: E402
+from memory_installer.pairing import assert_no_cli_secret_flags, execute_pair  # noqa: E402
 from memory_installer.payload import PayloadVerificationError, load_and_verify_manifest, resolve_payload_root  # noqa: E402
 from memory_installer.plan import VALID_MODES, build_plan  # noqa: E402
 from memory_installer.policy import PolicyViolationError  # noqa: E402
 from memory_installer.probe import probe_environment  # noqa: E402
 from memory_installer.redact import redact_mapping, redact_text  # noqa: E402
 
-MODES_WITH_STATUS = VALID_MODES + ("status",)
+MODES_WITH_STATUS = VALID_MODES + ("status", "pair")
 SERVICE_MODES = frozenset({"new", "upgrade", "update"})
 
 
@@ -89,7 +89,14 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--clients", type=str, default="", help="逗號分隔目標客戶端（claude,codex,gemini,antigravity）")
     parser.add_argument("--wait-health", type=float, default=10.0, help="啟動後等待 /health 秒數（預設 10）")
     parser.add_argument("--python", dest="python_exe", type=Path, default=None, help="指定具備 Python 3.11+ 與 cryptography 的直譯器路徑")
-    parser.add_argument("--key-file", type=Path, default=None, help="群組金鑰檔路徑（第 2 輪配對使用）")
+    parser.add_argument("--key-file", type=Path, default=None, help="群組金鑰檔路徑（配對使用）")
+    parser.add_argument("--generate-key", action="store_true", help="首台設備產生隨機群組金鑰")
+    parser.add_argument("--group", type=str, default=None, help="覆寫群組名稱（預設取金鑰檔名主體）")
+    parser.add_argument("--replace-key", action="store_true", help="若群組金鑰已存在且內容不同，先備份再取代")
+    parser.add_argument("--peer", type=str, default=None, help="對端設備指紋（8 位十六進位）")
+    parser.add_argument("--sas", type=str, default=None, help="人工核對後之 6 位數 SAS 驗證碼")
+    parser.add_argument("--name", dest="peer_name", type=str, default="peer-device", help="對端設備顯示名稱")
+    parser.add_argument("--interactive", action="store_true", help="互動式輸入對端指紋與 SAS")
     parser.add_argument("--json", action="store_true", help="以 JSON 格式輸出結果")
     return parser
 
@@ -118,6 +125,30 @@ def run_cli(
     except PolicyViolationError as exc:
         emit_json({"ok": False, "exit_code": 2, "error": str(exc)}, stream=sys.stderr)
         return 2
+    if mode == "pair":
+        pair_res = execute_pair(
+            home_dir=home_dir,
+            agents_home=agents_home,
+            key_file=args.key_file,
+            generate_key=bool(args.generate_key),
+            group=args.group,
+            replace_key=bool(args.replace_key),
+            peer=args.peer,
+            sas=args.sas,
+            peer_name=args.peer_name,
+            interactive=bool(args.interactive),
+            apply=bool(args.apply),
+            python_exe=args.python_exe,
+            service_runner=service_runner,
+        )
+        emit_json(
+            pair_res,
+            agents_home=agents_home,
+            load_local_token=bool(args.apply),
+            stream=sys.stdout if pair_res.get("ok") else sys.stderr,
+        )
+        return int(pair_res.get("exit_code", 0 if pair_res.get("ok") else 1))
+
     selected_clients: Optional[List[str]] = (
         [c.strip() for c in args.clients.split(",") if c.strip()] if args.clients else None
     )

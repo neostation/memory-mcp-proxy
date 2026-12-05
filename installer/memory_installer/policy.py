@@ -178,6 +178,19 @@ def validate_managed_rel_path(rel_path: str) -> str:
     return norm
 
 
+def is_allowed_pair_key_rel_path(rel_path: str) -> bool:
+    """D29：僅 pair 子指令允許寫入 conf/<群組>.key 單層路徑，其餘 conf/* 一律維持受保護。"""
+    norm = normalize_rel_path(rel_path)
+    parts = norm.split("/")
+    if len(parts) != 2 or parts[0] != "conf":
+        return False
+    fname = parts[1]
+    if not fname.endswith(".key"):
+        return False
+    stem = fname[:-4]
+    return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", stem))
+
+
 def assert_no_symlink_components(target: Path, *, anchor: Optional[Path] = None) -> None:
     """從 anchor（預設為 target.parent 或 home）起逐段檢查至 target，任何一段為符號連結即拒絕。
 

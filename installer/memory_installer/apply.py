@@ -143,6 +143,18 @@ def default_service_runner(action: str, opts: Dict[str, Any]) -> Dict[str, Any]:
         cmd.extend(["--port", str(opts["port"])])
     if explicit_py and action in ("install", "start", "restart"):
         cmd.extend(["--python", str(explicit_py)])
+    if action == "pair-info":
+        cmd.extend(["--group", str(opts["group"])])
+        if opts.get("peer"):
+            cmd.extend(["--peer", str(opts["peer"])])
+    elif action == "pair-approve":
+        cmd.extend([
+            "--peer", str(opts["peer"]),
+            "--sas", str(opts["sas"]),
+            "--name", str(opts["name"]),
+        ])
+        if opts.get("dry_run"):
+            cmd.append("--dry-run")
 
     proc = subprocess.run(
         cmd,
