@@ -9,7 +9,7 @@ import secrets
 import tempfile
 from typing import Optional, Tuple
 
-from .policy import PolicyViolationError, assert_no_symlink_components, is_link_or_reparse
+from .policy import PolicyViolationError, assert_no_symlink_components, is_link_or_reparse, is_stat_link_or_reparse
 
 
 def resolve_checked_path(raw_path: Path, *, anchor: Optional[Path] = None) -> Path:
@@ -124,8 +124,7 @@ def atomic_write_bytes(
             # 最後確認目標不是符號連結再於 dir_fd 內取代
             try:
                 st = os.lstat(target.name, dir_fd=parent_fd)
-                import stat as stat_mod
-                if stat_mod.S_ISLNK(st.st_mode):
+                if is_stat_link_or_reparse(st):
                     raise PolicyViolationError(f"寫入前偵測到符號連結目標: {target}")
             except FileNotFoundError:
                 pass
@@ -252,9 +251,8 @@ def chmod_safe(target: Path, mode: int, *, anchor: Optional[Path] = None) -> Non
         return
     parent_fd = _open_dir_chain_nofollow(target.parent, anchor=anchor)
     try:
-        import stat as stat_mod
         st = os.lstat(target.name, dir_fd=parent_fd)
-        if stat_mod.S_ISLNK(st.st_mode):
+        if is_stat_link_or_reparse(st):
             raise PolicyViolationError(f"拒絕變更符號連結權限: {target}")
         os.chmod(target.name, mode, dir_fd=parent_fd)
     finally:
@@ -271,9 +269,8 @@ def unlink_safe(target: Path, *, anchor: Optional[Path] = None) -> bool:
     if os.name != "nt":
         parent_fd = _open_dir_chain_nofollow(target.parent, anchor=anchor)
         try:
-            import stat as stat_mod
             st = os.lstat(target.name, dir_fd=parent_fd)
-            if stat_mod.S_ISLNK(st.st_mode):
+            if is_stat_link_or_reparse(st):
                 raise PolicyViolationError(f"拒絕刪除符號連結: {target}")
             os.unlink(target.name, dir_fd=parent_fd)
             os.fsync(parent_fd)

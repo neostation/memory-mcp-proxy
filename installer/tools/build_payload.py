@@ -22,6 +22,7 @@ if str(INSTALLER_DIR) not in sys.path:
 
 from memory_installer.policy import (  # noqa: E402
     PolicyViolationError,
+    is_link_or_reparse,
     is_protected_rel_path,
     is_whitelisted_rel_path,
     normalize_rel_path,
@@ -101,7 +102,7 @@ def build_payload(
     if archive.returncode != 0:
         raise RuntimeError(f"git archive 失敗: {archive.stderr.decode('utf-8', errors='replace').strip()}")
 
-    if output_dir.is_symlink():
+    if is_link_or_reparse(output_dir):
         raise RuntimeError(f"拒絕寫入符號連結目錄: {output_dir}")
 
     stage_dir = output_dir.parent / f".{output_dir.name}.staging.{os.getpid()}"

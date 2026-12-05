@@ -102,10 +102,15 @@ def evaluate_health_payload(data: Any, *, http_status: int = 200) -> Dict[str, A
         out["ok"] = False
         out.setdefault("error", f"service_status_{status_val}")
         return out
-    if "db_ready" in out and db_ready is False:
-        out["ok"] = False
-        out.setdefault("error", "db_not_ready")
-        return out
+    if "db_ready" in out:
+        if not isinstance(db_ready, bool):
+            out["ok"] = False
+            out.setdefault("error", "invalid_db_ready_type")
+            return out
+        if not db_ready:
+            out["ok"] = False
+            out.setdefault("error", "db_not_ready")
+            return out
     if not has_status and not has_ok:
         out["ok"] = False
         out.setdefault("error", "indeterminate_health_payload")

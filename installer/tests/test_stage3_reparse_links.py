@@ -47,15 +47,17 @@ class TestStage3ReparseLinks(unittest.TestCase):
                     atomic_write_bytes(target_file, b"overwrite", anchor=home)
 
     def test_no_raw_is_symlink_outside_is_link_or_reparse(self) -> None:
-        """盤點確認 memory_installer 套件內除 is_link_or_reparse 本身外無其他直接使用 .is_symlink()。"""
-        pkg = INSTALLER_DIR / "memory_installer"
+        """盤點確認 memory_installer 與 tools 內除共用連結判斷函式外無其他直接使用 .is_symlink() 或 S_ISLNK()。"""
         offenders = []
-        for py in sorted(pkg.rglob("*.py")):
-            text = py.read_text(encoding="utf-8")
-            if ".is_symlink()" in text:
-                if py.name != "policy.py" or text.count(".is_symlink()") != 1:
-                    offenders.append(str(py))
-        self.assertEqual(offenders, [], f"發現未統一使用 is_link_or_reparse 的檔案: {offenders}")
+        for scan_dir in (INSTALLER_DIR / "memory_installer", INSTALLER_DIR / "tools"):
+            for py in sorted(scan_dir.rglob("*.py")):
+                text = py.read_text(encoding="utf-8")
+                if ".is_symlink()" in text:
+                    if py.name != "policy.py" or text.count(".is_symlink()") != 1:
+                        offenders.append(f"{py}:is_symlink")
+                if "S_ISLNK" in text and py.name != "policy.py":
+                    offenders.append(f"{py}:S_ISLNK")
+        self.assertEqual(offenders, [], f"發現未統一使用 is_link_or_reparse / is_stat_link_or_reparse 的檔案: {offenders}")
 
 
 if __name__ == "__main__":

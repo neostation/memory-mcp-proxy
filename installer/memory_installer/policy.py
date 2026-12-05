@@ -12,6 +12,17 @@ _DARWIN_SYSTEM_SYMLINKS = frozenset({"/var", "/tmp", "/etc"})
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 
 
+def is_stat_link_or_reparse(st: object) -> bool:
+    """D38：從 stat 結果判斷是否為符號連結或 Windows 重解析點（含 Junction）。"""
+    import stat as stat_mod
+
+    mode = getattr(st, "st_mode", 0)
+    if isinstance(mode, int) and stat_mod.S_ISLNK(mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    return isinstance(attrs, int) and bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
 def is_link_or_reparse(path: Path) -> bool:
     """D38：同時檢查一般符號連結與 Windows 重解析點（含 Junction）。"""
     if path.is_symlink():
@@ -20,8 +31,7 @@ def is_link_or_reparse(path: Path) -> bool:
         st = path.lstat()
     except OSError:
         return False
-    attrs = getattr(st, "st_file_attributes", 0)
-    if isinstance(attrs, int) and (attrs & _FILE_ATTRIBUTE_REPARSE_POINT):
+    if is_stat_link_or_reparse(st):
         return True
     if sys.platform == "win32":
         is_junc = getattr(path, "is_junction", None)

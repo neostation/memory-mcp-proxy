@@ -66,6 +66,8 @@ class TestStage3HealthContract(unittest.TestCase):
         self.assertTrue(evaluate_health_payload({"status": "ok", "version": "1.3.0", "db_ready": True})["ok"])
         self.assertFalse(evaluate_health_payload({"status": "degraded", "version": "1.3.0", "db_ready": False})["ok"])
         self.assertFalse(evaluate_health_payload({"status": "ok", "version": "1.3.0", "db_ready": False})["ok"])
+        for bad_db in ("false", "true", 0, 1, None):
+            self.assertFalse(evaluate_health_payload({"status": "ok", "version": "1.3.0", "db_ready": bad_db})["ok"], f"db_ready={bad_db!r} 非布林應判非健康")
         self.assertFalse(evaluate_health_payload({"version": "1.3.0"})["ok"])
         self.assertTrue(evaluate_health_payload({"ok": True, "version": "1.3.0"})["ok"])
 
