@@ -194,7 +194,7 @@ def write_restore_artifacts(
     manifest_data["self_sha256"] = manifest_sha
     manifest_bytes = (json.dumps(manifest_data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
-    # D22：薄殼腳本內含只用標準函式庫的驗證程式，在載入副本任何模組前先驗證所有檔案雜湊與清冊自校驗，並以 -I 隔離啟動
+    # D22/D28：薄殼腳本清除匯入/啟動環境變數，在載入副本任何模組前先驗證所有檔案雜湊與清冊自校驗，並一律以 -I 隔離啟動
     q_bdir = shlex.quote(str(backup_dir))
     q_home = shlex.quote(str(resolved_home))
     q_ahome = shlex.quote(str(agents_home))
@@ -215,6 +215,8 @@ def write_restore_artifacts(
     sh_script = (
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
+        "unset PYTHONPATH PYTHONSTARTUP PYTHONHOME PYTHONUSERBASE PYTHONINSPECT PYTHONEXECUTABLE\n"
+        "export PYTHONNOUSERSITE=1\n"
         f"BACKUP_DIR={q_bdir}\n"
         f"ENTRY_PY={copy_entry_sh}\n"
         "PY_BIN=\"$(command -v python3 || command -v python || true)\"\n"
@@ -227,7 +229,7 @@ def write_restore_artifacts(
         "  exit 3\n"
         "fi\n"
         "if command -v uv >/dev/null 2>&1; then\n"
-        f"  exec uv run --no-project \"$ENTRY_PY\" restore --apply --home-dir {q_home} --agents-home {q_ahome} --backup-dir \"$BACKUP_DIR\"\n"
+        f"  exec uv run --no-project python -I \"$ENTRY_PY\" restore --apply --home-dir {q_home} --agents-home {q_ahome} --backup-dir \"$BACKUP_DIR\"\n"
         "fi\n"
         f"exec \"$PY_BIN\" -I \"$ENTRY_PY\" restore --apply --home-dir {q_home} --agents-home {q_ahome} --backup-dir \"$BACKUP_DIR\"\n"
     )
@@ -239,17 +241,24 @@ def write_restore_artifacts(
     ps_verify = verify_py.replace("'", "''")
     ps_script = (
         "$ErrorActionPreference = 'Stop'\n"
+        "Remove-Item Env:PYTHONPATH, Env:PYTHONSTARTUP, Env:PYTHONHOME, Env:PYTHONUSERBASE, Env:PYTHONINSPECT, Env:PYTHONEXECUTABLE -ErrorAction SilentlyContinue\n"
+        "$env:PYTHONNOUSERSITE = '1'\n"
         f"$BackupDir = '{ps_bdir}'\n"
         f"$EntryPy = '{ps_entry}'\n"
         "$py = (Get-Command python -ErrorAction SilentlyContinue)\n"
         "if (-not $py) { $py = (Get-Command python3 -ErrorAction SilentlyContinue) }\n"
+        "$uv = Get-Command uv -ErrorAction SilentlyContinue\n"
         "if ($py) {\n"
         f"    & $py.Source -I -c '{ps_verify}' $BackupDir\n"
         "    if ($LASTEXITCODE -ne 0) { throw 'Backup installer verification failed' }\n"
+        "} elseif ($uv) {\n"
+        f"    & $uv.Source run --no-project python -I -c '{ps_verify}' $BackupDir\n"
+        "    if ($LASTEXITCODE -ne 0) { throw 'Backup installer verification failed' }\n"
+        "} else {\n"
+        "    throw 'Neither uv nor python found'\n"
         "}\n"
-        "$uv = Get-Command uv -ErrorAction SilentlyContinue\n"
         "if ($uv) {\n"
-        f"    & $uv.Source run --no-project $EntryPy restore --apply --home-dir '{ps_home}' --agents-home '{ps_ahome}' --backup-dir $BackupDir\n"
+        f"    & $uv.Source run --no-project python -I $EntryPy restore --apply --home-dir '{ps_home}' --agents-home '{ps_ahome}' --backup-dir $BackupDir\n"
         "} elseif ($py) {\n"
         f"    & $py.Source -I $EntryPy restore --apply --home-dir '{ps_home}' --agents-home '{ps_ahome}' --backup-dir $BackupDir\n"
         "} else {\n"
