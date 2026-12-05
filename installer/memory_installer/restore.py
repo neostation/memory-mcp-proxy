@@ -1,11 +1,13 @@
-"""備份與還原模組（備份清冊僅存相對路徑＋雜湊驗證，並產出可獨立執行的 .sh / .ps1 還原腳本）。"""
+"""備份、交易清冊驗證與還原模組（含 D3 獨佔備份目錄、D5 誠實回滾與可獨立執行的 .sh / .ps1）。"""
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import shlex
 import tempfile
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -51,13 +53,31 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def create_exclusive_backup_dir(backups_root: Path, version: str, *, anchor: Path) -> Path:
+    """D3：建立含版本、微秒時間、PID 與隨機片段的獨佔備份目錄，絕不覆蓋既有備份。"""
+    assert_no_symlink_components(backups_root, anchor=anchor)
+    backups_root.mkdir(parents=True, exist_ok=True)
+    for _ in range(16):
+        ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        rand_hex = secrets.token_hex(4)
+        cand = backups_root / f"installer-{version}-{ts}-{os.getpid()}-{rand_hex}"
+        try:
+            cand.mkdir(parents=False, exist_ok=False)
+            return cand
+        except FileExistsError:
+            continue
+    raise RuntimeError("無法建立獨佔備份目錄（重試次數已達上限）")
+
+
 def _resolve_scope_rel(target: Path, *, agents_home: Path, home_dir: Path) -> Tuple[str, str]:
-    try:
-        rel = target.relative_to(agents_home)
-        return "agents_home", normalize_rel_path(rel.as_posix())
-    except ValueError:
-        rel = target.relative_to(home_dir)
-        return "home_dir", normalize_rel_path(rel.as_posix())
+    if target != agents_home:
+        try:
+            rel = target.relative_to(agents_home)
+            return "agents_home", normalize_rel_path(rel.as_posix())
+        except ValueError:
+            pass
+    rel = target.relative_to(home_dir)
+    return "home_dir", normalize_rel_path(rel.as_posix())
 
 
 def write_restore_artifacts(
@@ -68,6 +88,8 @@ def write_restore_artifacts(
     created_dirs: Sequence[Path] = (),
     agents_home: Path,
     home_dir: Optional[Path] = None,
+    service_was_installed: bool = False,
+    service_installed_by_tx: bool = False,
 ) -> Dict[str, str]:
     """寫入純相對路徑的 backup_manifest.json、backup_manifest.sha256 與 restore.sh / restore.ps1。"""
     resolved_home = home_dir or agents_home.parent
@@ -114,6 +136,8 @@ def write_restore_artifacts(
 
     manifest_data = {
         "version": 2,
+        "service_was_installed": service_was_installed,
+        "service_installed_by_tx": service_installed_by_tx,
         "restores": restores,
         "created_files": created_entries,
         "created_dirs": created_dir_entries,
@@ -244,6 +268,8 @@ def load_and_validate_backup_manifest(
         validated_created_dirs.append(target)
 
     return {
+        "service_was_installed": bool(manifest.get("service_was_installed", False)),
+        "service_installed_by_tx": bool(manifest.get("service_installed_by_tx", False)),
         "restores": validated_restores,
         "created_files": validated_created_files,
         "created_dirs": validated_created_dirs,
@@ -257,15 +283,18 @@ def restore_from_backup(
     home_dir: Optional[Path] = None,
     apply: bool = False,
     service_runner: Optional[Callable[[str, Dict[str, Any]], Dict[str, Any]]] = None,
+    health_checker: Optional[Callable[[int], Dict[str, Any]]] = None,
     restart_service: bool = True,
     port: int = 49210,
 ) -> Dict[str, Any]:
-    """依備份目錄驗證並還原檔案，並在舊版支援服務管理時重啟舊版。"""
+    """D5：依備份目錄驗證並完整還原檔案、新建資源與服務註冊；任一步失敗即誠實回報未完成（exit_code 3）。"""
     resolved_home = home_dir or agents_home.parent
     validated = load_and_validate_backup_manifest(backup_dir, agents_home=agents_home, home_dir=resolved_home)
     restores: List[Tuple[Path, Path]] = validated["restores"]
     created_files: List[Path] = validated["created_files"]
     created_dirs: List[Path] = validated["created_dirs"]
+    service_was_installed: bool = validated["service_was_installed"]
+    service_installed_by_tx: bool = validated["service_installed_by_tx"]
 
     if not apply:
         return {
@@ -276,30 +305,61 @@ def restore_from_backup(
             "files_to_restore": [str(target) for _, target in restores],
             "files_to_remove": [str(p) for p in created_files],
             "dirs_to_remove": [str(p) for p in created_dirs],
+            "will_restore_service": service_was_installed,
+            "will_uninstall_new_service": service_installed_by_tx and not service_was_installed,
         }
 
-    if service_runner is not None and (agents_home / "scripts" / "manage_memory_mcp_proxy.py").is_file():
-        stop_res = service_runner("stop", {"agents_home": agents_home, "home_dir": resolved_home, "port": port})
-        if not stop_res.get("ok"):
-            return {
-                "ok": False,
-                "mode": "restore",
-                "applied": False,
-                "error": f"停止現有服務失敗: {stop_res.get('error', 'unknown')}",
-            }
+    completed_steps: List[str] = []
+    failed_steps: List[str] = []
+    svc_opts = {"agents_home": agents_home, "home_dir": resolved_home, "port": port}
 
+    # 1. 停止新服務（若存在管理腳本）
+    if service_runner is not None and (agents_home / "scripts" / "manage_memory_mcp_proxy.py").is_file():
+        try:
+            stop_res = service_runner("stop", svc_opts)
+            if stop_res.get("ok"):
+                completed_steps.append("stop_service")
+            else:
+                failed_steps.append(f"stop_service: {stop_res.get('error', 'failed')}")
+        except Exception as exc:
+            failed_steps.append(f"stop_service: {exc}")
+
+    # 2. 若為全新安裝中途失敗且已註冊新服務，先解除新服務註冊
+    if service_runner is not None and service_installed_by_tx and not service_was_installed:
+        if (agents_home / "scripts" / "manage_memory_mcp_proxy.py").is_file():
+            try:
+                un_res = service_runner("uninstall", svc_opts)
+                if un_res.get("ok"):
+                    completed_steps.append("uninstall_new_service")
+                else:
+                    failed_steps.append(f"uninstall_new_service: {un_res.get('error', 'failed')}")
+            except Exception as exc:
+                failed_steps.append(f"uninstall_new_service: {exc}")
+
+    # 3. 還原被覆寫的檔案
     restored_paths: List[str] = []
     for bak, target in restores:
-        assert_no_symlink_components(target, anchor=resolved_home)
-        _atomic_write_bytes(target, bak.read_bytes(), mode=bak.stat().st_mode & 0o777 if os.name != "nt" else None)
-        restored_paths.append(str(target))
+        try:
+            assert_no_symlink_components(target, anchor=resolved_home)
+            _atomic_write_bytes(target, bak.read_bytes(), mode=bak.stat().st_mode & 0o777 if os.name != "nt" else None)
+            restored_paths.append(str(target))
+        except Exception as exc:
+            failed_steps.append(f"restore_file({target}): {exc}")
+    if restored_paths and not any(s.startswith("restore_file(") for s in failed_steps):
+        completed_steps.append("restore_files")
 
+    # 4. 刪除本次新建的檔案與空目錄
     removed_paths: List[str] = []
     for cpath in created_files:
-        assert_no_symlink_components(cpath, anchor=resolved_home)
-        if cpath.is_file():
-            cpath.unlink()
-            removed_paths.append(str(cpath))
+        try:
+            assert_no_symlink_components(cpath, anchor=resolved_home)
+            if cpath.is_file():
+                cpath.unlink()
+                removed_paths.append(str(cpath))
+        except Exception as exc:
+            failed_steps.append(f"remove_created_file({cpath}): {exc}")
+    if created_files and not any(s.startswith("remove_created_file(") for s in failed_steps):
+        completed_steps.append("remove_created_files")
 
     for cdir in sorted(created_dirs, key=lambda p: len(p.parts), reverse=True):
         if cdir.is_dir() and not cdir.is_symlink():
@@ -308,27 +368,59 @@ def restore_from_backup(
             except OSError:
                 pass
 
+    # 5. 若安裝前已有舊服務，重新註冊、啟動並檢查健康
     restarted = False
-    if restart_service and service_runner is not None and (agents_home / "scripts" / "manage_memory_mcp_proxy.py").is_file():
-        start_res = service_runner("start", {"agents_home": agents_home, "home_dir": resolved_home, "port": port})
-        restarted = bool(start_res.get("ok"))
-        if not restarted:
-            return {
-                "ok": False,
-                "mode": "restore",
-                "applied": True,
-                "backup_dir": str(backup_dir),
-                "restored_files": restored_paths,
-                "removed_files": removed_paths,
-                "service_restarted": False,
-                "error": f"還原後重啟舊版服務失敗: {start_res.get('error', 'unknown')}",
-            }
+    if restart_service and service_was_installed and service_runner is not None:
+        if (agents_home / "scripts" / "manage_memory_mcp_proxy.py").is_file():
+            try:
+                inst_res = service_runner("install", svc_opts)
+                if not inst_res.get("ok"):
+                    failed_steps.append(f"reinstall_old_service: {inst_res.get('error', 'failed')}")
+                else:
+                    completed_steps.append("reinstall_old_service")
+                    start_res = service_runner("start", svc_opts)
+                    if not start_res.get("ok"):
+                        failed_steps.append(f"restart_old_service: {start_res.get('error', 'failed')}")
+                    else:
+                        completed_steps.append("restart_old_service")
+                        if health_checker is not None:
+                            h_res = health_checker(port)
+                            if h_res.get("ok"):
+                                restarted = True
+                                completed_steps.append("verify_old_health")
+                            else:
+                                failed_steps.append(f"verify_old_health: {h_res.get('error', 'unhealthy')}")
+                        else:
+                            restarted = True
+            except Exception as exc:
+                failed_steps.append(f"restore_old_service: {exc}")
+        else:
+            failed_steps.append("restore_old_service: manage_memory_mcp_proxy.py missing after restore")
+
+    if failed_steps:
+        return {
+            "ok": False,
+            "mode": "restore",
+            "applied": True,
+            "rollback_incomplete": True,
+            "exit_code": 3,
+            "backup_dir": str(backup_dir),
+            "completed_steps": completed_steps,
+            "failed_steps": failed_steps,
+            "restored_files": restored_paths,
+            "removed_files": removed_paths,
+            "service_restarted": restarted,
+            "error": "回滾未完成，請依備份位置人工處理",
+        }
 
     return {
         "ok": True,
         "mode": "restore",
         "applied": True,
+        "rollback_incomplete": False,
+        "exit_code": 0,
         "backup_dir": str(backup_dir),
+        "completed_steps": completed_steps,
         "restored_files": restored_paths,
         "removed_files": removed_paths,
         "service_restarted": restarted,

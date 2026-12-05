@@ -166,7 +166,7 @@ def run_cli(
     )
     output = redact_mapping({"environment": env, **result})
     print(json.dumps(output, ensure_ascii=False, indent=2))
-    return 0 if result.get("ok") else 1
+    return int(result.get("exit_code", 0 if result.get("ok") else 1))
 
 
 def main() -> int:

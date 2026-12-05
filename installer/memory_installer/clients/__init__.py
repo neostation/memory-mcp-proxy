@@ -137,6 +137,7 @@ def apply_clients(
     *,
     apply: bool = False,
     backup_fn: Optional[Callable[[Path, str], None]] = None,
+    created_fn: Optional[Callable[[Path], None]] = None,
     selected_clients: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """套用客戶端全域政策匯入（INST-01 介面；完整 MCP 接線於 INST-02 補齊）。"""
@@ -154,14 +155,18 @@ def apply_clients(
             continue
         inst_file = cdir / inst_name
         if inst_file.is_symlink():
-            results[name] = "skipped_symlink"
-            continue
-        orig = inst_file.read_text(encoding="utf-8") if inst_file.is_file() else ""
+            raise RuntimeError(f"拒絕寫入符號連結客戶端指令檔: {inst_file}")
+        existed_before = inst_file.is_file()
+        orig = inst_file.read_text(encoding="utf-8") if existed_before else ""
         updated, status = _upsert_policy_import_block(orig, agents_home)
         results[name] = status
         if status != "unchanged" and apply:
-            if backup_fn is not None and inst_file.is_file():
-                backup_fn(inst_file, f"clients/{name}_{inst_name}")
+            if existed_before:
+                if backup_fn is not None:
+                    backup_fn(inst_file, f"clients/{name}_{inst_name}")
+            else:
+                if created_fn is not None:
+                    created_fn(inst_file)
             _atomic_write_text(inst_file, updated, mode=0o644)
             touched_files.append(str(inst_file))
 

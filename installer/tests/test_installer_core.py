@@ -68,15 +68,20 @@ def _build_fake_payload(base: Path, *, version: str = "1.3.0") -> Path:
 class _FakeServiceController:
     """外部服務管理與 /health 替身。"""
 
-    def __init__(self, *, fail_action: str = "", healthy: bool = True) -> None:
+    def __init__(self, *, fail_action: str = "", fail_once: bool = False, healthy: bool = True, healthy_after_stop_count: int = 0) -> None:
         self.calls: List[Tuple[str, Dict[str, Any]]] = []
         self.fail_action = fail_action
+        self.fail_once = fail_once
         self.healthy = healthy
+        self.healthy_after_stop_count = healthy_after_stop_count
+        self.stop_count = 0
         self.running = False
 
     def runner(self, action: str, opts: Dict[str, Any]) -> Dict[str, Any]:
         self.calls.append((action, dict(opts)))
         if action == self.fail_action:
+            if self.fail_once:
+                self.fail_action = ""
             return {"ok": False, "error": f"injected failure on {action}"}
         if action == "ensure-token":
             sec = Path(opts["agents_home"]) / "security"
@@ -90,6 +95,9 @@ class _FakeServiceController:
             self.running = True
         elif action == "stop":
             self.running = False
+            self.stop_count += 1
+            if self.healthy_after_stop_count and self.stop_count >= self.healthy_after_stop_count:
+                self.healthy = True
         return {"ok": True, "action": action}
 
     def health(self, port: int) -> Dict[str, Any]:
@@ -278,7 +286,7 @@ class TestInstallerCore(unittest.TestCase):
             manifest = load_and_verify_manifest(payload)
 
             # 1. 服務啟動失敗 -> 自動回滾並重啟舊版
-            svc_fail_start = _FakeServiceController(fail_action="start")
+            svc_fail_start = _FakeServiceController(fail_action="start", fail_once=True)
             env = probe_environment(home_dir=home, payload_version="1.3.0", health_checker=svc_fail_start.health, uv_finder=lambda _: "/bin/uv")
             res1 = execute_apply(build_plan(env, payload_root=payload, manifest=manifest), home_dir=home, agents_home=agents, payload_root=payload, apply=True, service_runner=svc_fail_start.runner, health_checker=svc_fail_start.health, wait_health_seconds=0.2)
             self.assertFalse(res1["ok"])
@@ -286,8 +294,8 @@ class TestInstallerCore(unittest.TestCase):
             self.assertEqual((agents / "scripts" / "memory_mcp_proxy.py").read_bytes(), old_proxy)
             self.assertEqual((agents / "scripts" / "manage_memory_mcp_proxy.py").read_bytes(), old_mgr)
 
-            # 2. health 逾時 -> 自動回滾
-            svc_unhealthy = _FakeServiceController(healthy=False)
+            # 2. health 逾時 -> 自動回滾並確認舊版健康
+            svc_unhealthy = _FakeServiceController(healthy=False, healthy_after_stop_count=2)
             res2 = execute_apply(build_plan(env, payload_root=payload, manifest=manifest), home_dir=home, agents_home=agents, payload_root=payload, apply=True, service_runner=svc_unhealthy.runner, health_checker=svc_unhealthy.health, wait_health_seconds=0.1)
             self.assertFalse(res2["ok"])
             self.assertTrue(res2["rolled_back"])

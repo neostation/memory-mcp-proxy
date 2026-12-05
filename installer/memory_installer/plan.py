@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import datetime as dt
+import os
 from pathlib import Path
+import secrets
 from typing import Any, Dict, List, Optional, Sequence
 
 from . import read_installer_version
@@ -43,8 +45,9 @@ def build_plan(
     ahome = (agents_home or Path(env["agents_home"])).expanduser().resolve()
     hdir = (home_dir or Path(env["home_dir"])).expanduser().resolve()
     version = str((manifest or {}).get("version") or read_installer_version())
-    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    resolved_backup_dir = backup_dir or (ahome / "backups" / f"installer-{version}-{ts}")
+    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    rand_hex = secrets.token_hex(3)
+    resolved_backup_dir = backup_dir or (ahome / "backups" / f"installer-{version}-{ts}-{os.getpid()}-{rand_hex}")
 
     files_to_create: List[str] = []
     files_to_update: List[str] = []
