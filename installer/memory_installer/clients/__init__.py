@@ -6,7 +6,8 @@ from pathlib import Path
 import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from ..fs_ops import atomic_write_text
+from ..fs_ops import atomic_write_text, read_file_once, resolve_checked_path
+from ..policy import PolicyViolationError
 
 KNOWN_CLIENTS = ("claude", "codex", "gemini", "antigravity")
 CLIENT_INSTRUCTION_MAP = (
@@ -116,8 +117,8 @@ def apply_clients(
     selected_clients: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """套用客戶端全域政策匯入（INST-01 介面；完整 MCP 接線於 INST-02 補齊）。"""
-    home_dir = home_dir.expanduser().resolve()
-    agents_home = agents_home.expanduser().resolve()
+    home_dir = resolve_checked_path(home_dir)
+    agents_home = resolve_checked_path(agents_home)
     selected = set(selected_clients) if selected_clients else set(KNOWN_CLIENTS)
     results: Dict[str, str] = {}
     touched_files: List[str] = []
@@ -130,9 +131,9 @@ def apply_clients(
             continue
         inst_file = cdir / inst_name
         if inst_file.is_symlink():
-            raise RuntimeError(f"拒絕寫入符號連結客戶端指令檔: {inst_file}")
+            raise PolicyViolationError(f"拒絕寫入符號連結客戶端指令檔: {inst_file}")
         existed_before = inst_file.is_file()
-        orig = inst_file.read_text(encoding="utf-8") if existed_before else ""
+        orig = read_file_once(inst_file, anchor=home_dir)[0].decode("utf-8") if existed_before else ""
         updated, status = _upsert_policy_import_block(orig, agents_home)
         results[name] = status
         if status != "unchanged" and apply:
@@ -142,7 +143,7 @@ def apply_clients(
             else:
                 if created_fn is not None:
                     created_fn(inst_file)
-            atomic_write_text(inst_file, updated, mode=0o644)
+            atomic_write_text(inst_file, updated, anchor=home_dir, mode=0o644)
             touched_files.append(str(inst_file))
 
     return {

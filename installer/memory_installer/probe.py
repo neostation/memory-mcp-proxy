@@ -17,6 +17,7 @@ import urllib.request
 
 from . import DEFAULT_PROXY_PORT
 from .clients import probe_clients
+from .fs_ops import read_file_once, resolve_checked_path
 from .redact import redact_mapping
 
 _PROXY_VERSION_RE = re.compile(r'^PROXY_VERSION\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)
@@ -144,8 +145,8 @@ def probe_environment(
     selected_clients: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """唯讀偵測目標環境與既有記憶架構，回傳狀態與建議模式（含 D6 ok 嚴格判定）。"""
-    home = (home_dir or Path.home()).expanduser().resolve()
-    ahome = (agents_home or (home / ".agents")).expanduser().resolve()
+    home = resolve_checked_path(home_dir or Path.home())
+    ahome = resolve_checked_path(agents_home or (home / ".agents"))
     plat = platform_override or sys.platform
     is_windows = plat == "win32"
 

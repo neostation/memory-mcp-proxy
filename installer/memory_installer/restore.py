@@ -11,7 +11,7 @@ import secrets
 import shlex
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from .fs_ops import atomic_write_bytes
+from .fs_ops import atomic_write_bytes, copy_file_atomic, mkdir_safe, read_file_once, rmdir_safe, unlink_safe
 from .policy import (
     PolicyViolationError,
     assert_no_symlink_components,
@@ -30,13 +30,13 @@ def _sha256_bytes(data: bytes) -> str:
 
 def create_exclusive_backup_dir(backups_root: Path, version: str, *, anchor: Path) -> Path:
     """D3：建立含版本、微秒時間、PID 與隨機片段的獨佔備份目錄，絕不覆蓋既有備份。"""
-    assert_no_symlink_components(backups_root, anchor=anchor)
-    backups_root.mkdir(parents=True, exist_ok=True)
+    mkdir_safe(backups_root, anchor=anchor)
     for _ in range(16):
         ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         rand_hex = secrets.token_hex(4)
         cand = backups_root / f"installer-{version}-{ts}-{os.getpid()}-{rand_hex}"
         try:
+            assert_no_symlink_components(cand, anchor=anchor)
             cand.mkdir(parents=False, exist_ok=False)
             return cand
         except FileExistsError:
@@ -68,8 +68,7 @@ def write_restore_artifacts(
 ) -> Dict[str, str]:
     """寫入純相對路徑的 backup_manifest.json、backup_manifest.sha256 與 restore.sh / restore.ps1。"""
     resolved_home = home_dir or agents_home.parent
-    assert_no_symlink_components(backup_dir, anchor=backup_dir.parent)
-    backup_dir.mkdir(parents=True, exist_ok=True)
+    mkdir_safe(backup_dir, anchor=agents_home)
 
     restores: List[Dict[str, str]] = []
     sh_lines = ["#!/usr/bin/env bash", "set -euo pipefail"]
@@ -125,10 +124,10 @@ def write_restore_artifacts(
     sh_path = backup_dir / "restore.sh"
     ps_path = backup_dir / "restore.ps1"
 
-    atomic_write_bytes(manifest_path, manifest_bytes, mode=0o644)
-    atomic_write_bytes(sha_path, (manifest_sha + "\n").encode("utf-8"), mode=0o644)
-    atomic_write_bytes(sh_path, ("\n".join(sh_lines) + "\n").encode("utf-8"), mode=0o755)
-    atomic_write_bytes(ps_path, ("\n".join(ps_lines) + "\n").encode("utf-8"), mode=0o644)
+    atomic_write_bytes(manifest_path, manifest_bytes, anchor=backup_dir, mode=0o644)
+    atomic_write_bytes(sha_path, (manifest_sha + "\n").encode("utf-8"), anchor=backup_dir, mode=0o644)
+    atomic_write_bytes(sh_path, ("\n".join(sh_lines) + "\n").encode("utf-8"), anchor=backup_dir, mode=0o755)
+    atomic_write_bytes(ps_path, ("\n".join(ps_lines) + "\n").encode("utf-8"), anchor=backup_dir, mode=0o644)
 
     return {
         "manifest": str(manifest_path),
@@ -187,8 +186,8 @@ def load_and_validate_backup_manifest(
     if sha_path.is_symlink() or not sha_path.is_file():
         raise BackupManifestError(f"找不到備份清冊雜湊檔: {sha_path}")
 
-    manifest_bytes = manifest_path.read_bytes()
-    expected_sha = sha_path.read_text(encoding="utf-8").strip()
+    manifest_bytes, _ = read_file_once(manifest_path, anchor=backup_dir)
+    expected_sha = read_file_once(sha_path, anchor=backup_dir)[0].decode("utf-8").strip()
     if _sha256_bytes(manifest_bytes) != expected_sha:
         raise BackupManifestError("備份清冊雜湊驗證失敗（檔案可能遭竄改），拒絕還原")
 
@@ -311,25 +310,22 @@ def restore_from_backup(
             except Exception as exc:
                 failed_steps.append(f"uninstall_new_service: {exc}")
 
-    # 3. 還原被覆寫的檔案
+    # 3. 還原被覆寫的檔案（經由 fs_ops 單一出口原子複製）
     restored_paths: List[str] = []
     for bak, target in restores:
         try:
-            assert_no_symlink_components(target, anchor=resolved_home)
-            atomic_write_bytes(target, bak.read_bytes(), mode=bak.stat().st_mode & 0o777 if os.name != "nt" else None)
+            copy_file_atomic(bak, target, src_anchor=backup_dir, dst_anchor=resolved_home)
             restored_paths.append(str(target))
         except Exception as exc:
             failed_steps.append(f"restore_file({target}): {exc}")
     if restored_paths and not any(s.startswith("restore_file(") for s in failed_steps):
         completed_steps.append("restore_files")
 
-    # 4. 刪除本次新建的檔案與空目錄
+    # 4. 刪除本次新建的檔案與空目錄（經由 fs_ops 單一出口）
     removed_paths: List[str] = []
     for cpath in created_files:
         try:
-            assert_no_symlink_components(cpath, anchor=resolved_home)
-            if cpath.is_file():
-                cpath.unlink()
+            if unlink_safe(cpath, anchor=resolved_home):
                 removed_paths.append(str(cpath))
         except Exception as exc:
             failed_steps.append(f"remove_created_file({cpath}): {exc}")
@@ -337,11 +333,7 @@ def restore_from_backup(
         completed_steps.append("remove_created_files")
 
     for cdir in sorted(created_dirs, key=lambda p: len(p.parts), reverse=True):
-        if cdir.is_dir() and not cdir.is_symlink():
-            try:
-                cdir.rmdir()
-            except OSError:
-                pass
+        rmdir_safe(cdir, anchor=resolved_home)
 
     # 5. 若安裝前已有舊服務，重新註冊、啟動並檢查健康
     restarted = False

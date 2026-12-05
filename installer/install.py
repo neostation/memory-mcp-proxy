@@ -36,9 +36,11 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from memory_installer import DEFAULT_PROXY_PORT, read_installer_version  # noqa: E402
 from memory_installer.apply import execute_apply  # noqa: E402
+from memory_installer.fs_ops import resolve_checked_path  # noqa: E402
 from memory_installer.pairing import assert_no_cli_secret_flags  # noqa: E402
 from memory_installer.payload import PayloadVerificationError, load_and_verify_manifest, resolve_payload_root  # noqa: E402
 from memory_installer.plan import VALID_MODES, build_plan  # noqa: E402
+from memory_installer.policy import PolicyViolationError  # noqa: E402
 from memory_installer.probe import probe_environment  # noqa: E402
 from memory_installer.redact import redact_mapping, redact_text  # noqa: E402
 
@@ -106,8 +108,12 @@ def run_cli(
     args = parser.parse_args(raw_argv)
 
     mode = args.mode_flag or args.command
-    home_dir = (args.home_dir or Path.home()).expanduser().resolve()
-    agents_home = (args.agents_home or (home_dir / ".agents")).expanduser().resolve()
+    try:
+        home_dir = resolve_checked_path(args.home_dir or Path.home())
+        agents_home = resolve_checked_path(args.agents_home or (home_dir / ".agents"))
+    except PolicyViolationError as exc:
+        print(json.dumps({"ok": False, "exit_code": 2, "error": redact_text(str(exc))}, ensure_ascii=False, indent=2), file=sys.stderr)
+        return 2
     selected_clients: Optional[List[str]] = (
         [c.strip() for c in args.clients.split(",") if c.strip()] if args.clients else None
     )

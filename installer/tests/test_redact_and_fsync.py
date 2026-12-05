@@ -132,7 +132,8 @@ class TestRedactAndFsync(unittest.TestCase):
             self.assertIn("replace", order)
             self.assertIn("fsync_dir", order)
             self.assertLess(order.index("fsync_file"), order.index("replace"))
-            self.assertLess(order.index("replace"), order.index("fsync_dir"))
+            last_fsync_dir = len(order) - 1 - order[::-1].index("fsync_dir")
+            self.assertLess(order.index("replace"), last_fsync_dir)
 
 
 if __name__ == "__main__":

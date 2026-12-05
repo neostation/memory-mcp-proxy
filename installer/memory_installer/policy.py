@@ -5,7 +5,10 @@ from __future__ import annotations
 import os
 from pathlib import Path, PurePosixPath
 import re
+import sys
 from typing import Optional
+
+_DARWIN_SYSTEM_SYMLINKS = frozenset({"/var", "/tmp", "/etc"})
 
 ALLOWED_EXTENSIONS = frozenset({
     ".py",
@@ -196,17 +199,18 @@ def assert_no_symlink_components(target: Path, *, anchor: Optional[Path] = None)
                 raise PolicyViolationError(f"偵測到符號連結路徑區段: {cur}")
         return
 
-    # 無 anchor 時，檢查本身與所有可及父目錄（若為相對路徑則由 cwd 起算）
+    # 無 anchor 時，從根目錄起逐段檢查至 target（僅在 macOS 略過 /var、/tmp、/etc 系統符號連結）
     if expanded_target.is_symlink():
         raise PolicyViolationError(f"偵測到符號連結目標: {expanded_target}")
-    parts = expanded_target.parts
+    abs_target = Path(os.path.abspath(str(expanded_target)))
+    parts = abs_target.parts
     if not parts:
         return
     cur = Path(parts[0])
-    # 跳過系統根符號連結（如 macOS /var -> /private/var）僅當其在 /tmp /var 外不可預測；
-    # 實務上對 /var 這類系統目錄外的使用者路徑仍逐段檢查，若需測試請傳入 anchor=home_dir 或 tmp_root。
     for part in parts[1:]:
         cur = cur / part
+        if sys.platform == "darwin" and str(cur) in _DARWIN_SYSTEM_SYMLINKS:
+            continue
         if cur.is_symlink():
             raise PolicyViolationError(f"偵測到符號連結路徑區段: {cur}")
 

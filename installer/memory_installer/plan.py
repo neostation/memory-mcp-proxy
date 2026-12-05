@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from . import read_installer_version
 from .clients import plan_clients
+from .fs_ops import resolve_checked_path
 
 VALID_MODES = ("auto", "new", "upgrade", "update", "repair", "ok", "restore")
 
@@ -42,8 +43,8 @@ def build_plan(
         raise ValueError(f"不支援的模式: {mode}")
 
     effective_mode = env["recommended_mode"] if mode == "auto" else mode
-    ahome = (agents_home or Path(env["agents_home"])).expanduser().resolve()
-    hdir = (home_dir or Path(env["home_dir"])).expanduser().resolve()
+    ahome = resolve_checked_path(agents_home or Path(env["agents_home"]))
+    hdir = resolve_checked_path(home_dir or Path(env["home_dir"]))
     version = str((manifest or {}).get("version") or read_installer_version())
     ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     rand_hex = secrets.token_hex(3)

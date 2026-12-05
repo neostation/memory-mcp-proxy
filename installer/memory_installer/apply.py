@@ -13,8 +13,16 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .clients import CLIENT_INSTRUCTION_MAP, KNOWN_CLIENTS, apply_clients
-from .fs_ops import atomic_write_bytes
-from .payload import load_and_verify_manifest
+from .fs_ops import (
+    atomic_write_bytes,
+    chmod_safe,
+    copy_file_atomic,
+    mkdir_safe,
+    read_file_once,
+    resolve_checked_path,
+    unlink_safe,
+)
+from .payload import load_and_verify_payload_buffers
 from .policy import assert_no_symlink_components, validate_managed_rel_path
 from .probe import default_health_checker
 from .redact import redact_external_output, redact_mapping, redact_text
@@ -63,14 +71,16 @@ def _write_tx_state(agents_home: Path, backup_dir: Path, *, state: str, mode: st
     atomic_write_bytes(
         active_tx_path(agents_home),
         (json.dumps(redact_mapping(record, agents_home=agents_home), ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+        anchor=agents_home,
         mode=0o644,
     )
     log_path = backup_dir / "tx.log"
-    prev = log_path.read_text(encoding="utf-8") if log_path.is_file() else ""
+    prev = read_file_once(log_path, anchor=backup_dir)[0].decode("utf-8") if log_path.is_file() else ""
     line = redact_text(f"{now} {state} mode={mode}\n", agents_home=agents_home)
     atomic_write_bytes(
         log_path,
         (prev + line).encode("utf-8"),
+        anchor=backup_dir,
         mode=0o644,
     )
 
@@ -78,7 +88,7 @@ def _write_tx_state(agents_home: Path, backup_dir: Path, *, state: str, mode: st
 def _clear_active_tx(agents_home: Path) -> None:
     tx_file = active_tx_path(agents_home)
     if tx_file.is_file() and not tx_file.is_symlink():
-        tx_file.unlink()
+        unlink_safe(tx_file, anchor=agents_home)
 
 
 def default_service_runner(action: str, opts: Dict[str, Any]) -> Dict[str, Any]:
@@ -154,8 +164,8 @@ def execute_apply(
 ) -> Dict[str, Any]:
     """依計畫執行安裝／升級／更新／修復／還原；預設 dry-run，失敗自動回滾。"""
     mode = plan["effective_mode"]
-    home_dir = home_dir.expanduser().resolve()
-    agents_home = agents_home.expanduser().resolve()
+    home_dir = resolve_checked_path(home_dir)
+    agents_home = resolve_checked_path(agents_home)
     runner = service_runner or default_service_runner
     checker = health_checker or default_health_checker
 
@@ -257,8 +267,7 @@ def execute_apply(
         def _backup_client(target: Path, rel_name: str) -> None:
             if target.is_file() and not target.is_symlink():
                 bak = backup_dir / rel_name
-                bak.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(str(target), str(bak))
+                copy_file_atomic(target, bak, src_anchor=home_dir, dst_anchor=backup_dir)
                 backup_pairs.append((bak, target))
 
         for name, dotdir, inst_name in CLIENT_INSTRUCTION_MAP:
@@ -340,7 +349,7 @@ def execute_apply(
     if payload_root is None:
         return {"ok": False, "mode": mode, "exit_code": 2, "error": "找不到 payload 目錄，請以 --payload 指定"}
 
-    manifest = load_and_verify_manifest(payload_root)
+    manifest, verified_buffers = load_and_verify_payload_buffers(payload_root)
 
     usage_target = agents_home if agents_home.exists() else home_dir
     if shutil.disk_usage(usage_target).free < MIN_REQUIRED_FREE_BYTES:
@@ -360,14 +369,11 @@ def execute_apply(
     )
     created_dirs: List[Path] = []
     for d in skeleton_dirs:
-        assert_no_symlink_components(d, anchor=home_dir)
-        if not d.exists():
-            d.mkdir(parents=True, exist_ok=True)
+        if mkdir_safe(d, anchor=home_dir):
             created_dirs.append(d)
 
-    if os.name != "nt":
-        os.chmod(agents_home / "conf", 0o700)
-        os.chmod(agents_home / "security", 0o700)
+    chmod_safe(agents_home / "conf", 0o700, anchor=home_dir)
+    chmod_safe(agents_home / "security", 0o700, anchor=home_dir)
 
     # 2. 事前備份與還原腳本（在停服務與寫入之前完成！）
     backup_dir = create_exclusive_backup_dir(agents_home / "backups", str(manifest.get("version", "1.3.0")), anchor=home_dir)
@@ -378,8 +384,7 @@ def execute_apply(
     def _backup_if_exists(target: Path, rel_name: str) -> None:
         if target.is_file() and not target.is_symlink():
             bak = backup_dir / rel_name
-            bak.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(str(target), str(bak))
+            copy_file_atomic(target, bak, src_anchor=home_dir, dst_anchor=backup_dir)
             backup_pairs.append((bak, target))
 
     files_meta: Dict[str, Dict[str, Any]] = manifest["files"]
@@ -445,19 +450,18 @@ def execute_apply(
         if fault_hook:
             fault_hook("before_write")
 
-        # 5. 原子寫入 payload（寫入前再次驗證策略與逐段符號連結）
+        # 5. 原子寫入 payload（使用記憶體中已驗證雜湊的同一份位元組，不再從磁碟重讀）
         _write_tx_state(agents_home, backup_dir, state="applying_files", mode=mode)
         for rel, meta in files_meta.items():
             norm_rel = validate_managed_rel_path(rel)
-            src = payload_root / Path(*norm_rel.split("/"))
             dst = agents_home / Path(*norm_rel.split("/"))
-            assert_no_symlink_components(dst, anchor=home_dir)
             mode_val = int(str(meta.get("mode", "0644")), 8)
-            atomic_write_bytes(dst, src.read_bytes(), mode=mode_val)
+            atomic_write_bytes(dst, verified_buffers[norm_rel], anchor=home_dir, mode=mode_val)
 
         atomic_write_bytes(
             manifest_dst,
             (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+            anchor=home_dir,
             mode=0o644,
         )
 
@@ -465,13 +469,14 @@ def execute_apply(
             atomic_write_bytes(
                 policy_path,
                 (json.dumps(DEFAULT_PRIVACY_POLICY, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+                anchor=home_dir,
                 mode=0o644,
             )
 
         for raw_as in plan.get("autostart_to_disable", []):
             ap = Path(raw_as)
             if ap.is_file() and not ap.is_symlink():
-                ap.unlink()
+                unlink_safe(ap, anchor=home_dir)
                 autostart_removed.append(str(ap))
 
         if fault_hook:
