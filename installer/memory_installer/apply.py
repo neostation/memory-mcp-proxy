@@ -25,7 +25,7 @@ from .fs_ops import (
 )
 from .payload import load_and_verify_payload_buffers
 from .policy import assert_no_symlink_components, normalize_rel_path, validate_managed_rel_path
-from .probe import default_health_checker, find_uv_binary
+from .probe import default_health_checker, evaluate_health_payload, find_uv_binary
 from .redact import redact_external_output, redact_mapping, redact_text
 from .restore import (
     BackupManifestError,
@@ -191,7 +191,7 @@ def wait_for_health(
     deadline = time.monotonic() + max(0.0, timeout_seconds)
     last: Dict[str, Any] = {"ok": False, "error": "health_timeout"}
     while True:
-        last = health_checker(port)
+        last = evaluate_health_payload(health_checker(port))
         if last.get("ok"):
             return last
         if time.monotonic() >= deadline:

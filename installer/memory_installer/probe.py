@@ -81,6 +81,42 @@ def legacy_autostart_candidates(
     ]
 
 
+def evaluate_health_payload(data: Any, *, http_status: int = 200) -> Dict[str, Any]:
+    """D36：依真實 /health 契約判定服務是否健康（status=='ok' 且 db_ready 不為 False；缺 status 與 ok 判非健康）。"""
+    if http_status != 200:
+        out = dict(data) if isinstance(data, dict) else {}
+        out["ok"] = False
+        out.setdefault("error", f"http_{http_status}")
+        return out
+    if not isinstance(data, dict):
+        return {"ok": False, "error": "invalid_health_payload"}
+
+    out = dict(data)
+    has_status = "status" in out
+    has_ok = "ok" in out
+    status_val = out.get("status")
+    db_ready = out.get("db_ready")
+
+    if has_status and str(status_val).lower() != "ok":
+        out["ok"] = False
+        out.setdefault("error", f"service_status_{status_val}")
+        return out
+    if "db_ready" in out and db_ready is False:
+        out["ok"] = False
+        out.setdefault("error", "db_not_ready")
+        return out
+    if not has_status and not has_ok:
+        out["ok"] = False
+        out.setdefault("error", "indeterminate_health_payload")
+        return out
+    if has_ok and not bool(out.get("ok")):
+        out["ok"] = False
+        out.setdefault("error", "service_not_ok")
+        return out
+    out["ok"] = True
+    return out
+
+
 def default_health_checker(port: int, timeout: float = 1.5) -> Dict[str, Any]:
     """透過 HTTP GET /health 查詢本地 proxy 健康狀態（不使用 token）。"""
     url = f"http://127.0.0.1:{port}/health"
@@ -89,9 +125,7 @@ def default_health_checker(port: int, timeout: float = 1.5) -> Dict[str, Any]:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             data = json.loads(raw)
-            if isinstance(data, dict):
-                return {"ok": resp.status == 200 and bool(data.get("ok", True)), **data}
-            return {"ok": resp.status == 200}
+            return evaluate_health_payload(data, http_status=int(resp.status))
     except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
         return {"ok": False, "error": f"{type(exc).__name__}"}
 
