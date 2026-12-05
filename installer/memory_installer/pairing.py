@@ -224,7 +224,7 @@ def execute_pair(
             "peer": norm_peer,
             "interactive": interactive,
             "trust_note": "核准屬於信任邏輯變更，不納入自動回滾；此步驟需以既有信任管理機制撤銷",
-        }, agents_home=agents_home)
+        })
 
     # 套用階段 1：群組金鑰複製／取代（納入交易與備份，可回滾）
     tx_started_at_ns = time.time_ns()

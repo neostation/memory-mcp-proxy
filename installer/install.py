@@ -147,7 +147,7 @@ def run_cli(
         )
         emit_json(
             pair_res,
-            agents_home=agents_home,
+            agents_home=agents_home if args.apply else None,
             load_local_token=bool(args.apply),
             stream=sys.stdout if pair_res.get("ok") else sys.stderr,
         )
@@ -163,7 +163,7 @@ def run_cli(
         )
         emit_json(
             shim_res,
-            agents_home=agents_home,
+            agents_home=agents_home if args.apply else None,
             stream=sys.stdout if shim_res.get("ok") else sys.stderr,
         )
         return int(shim_res.get("exit_code", 0 if shim_res.get("ok") else 1))
@@ -177,7 +177,7 @@ def run_cli(
         )
         emit_json(
             trig_res,
-            agents_home=agents_home,
+            agents_home=agents_home if args.apply else None,
             stream=sys.stdout if trig_res.get("ok") else sys.stderr,
         )
         return int(trig_res.get("exit_code", 0 if trig_res.get("ok") else 1))

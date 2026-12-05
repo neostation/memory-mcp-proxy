@@ -92,10 +92,13 @@ class TestProcessLevelObservability(unittest.TestCase):
 
             open_log = root / "opened_paths.log"
             preload = (
-                "import builtins, os, sys\n"
+                "import builtins, os, pathlib, sys\n"
                 f"log_path = {str(open_log)!r}\n"
                 "orig_os_open = os.open\n"
                 "orig_open = builtins.open\n"
+                "orig_path_open = pathlib.Path.open\n"
+                "orig_path_rb = pathlib.Path.read_bytes\n"
+                "orig_path_rt = pathlib.Path.read_text\n"
                 "def _rec(p):\n"
                 "    try:\n"
                 "        s = os.fspath(p)\n"
@@ -109,23 +112,49 @@ class TestProcessLevelObservability(unittest.TestCase):
                 "def w_open(file, *a, **kw):\n"
                 "    _rec(file)\n"
                 "    return orig_open(file, *a, **kw)\n"
+                "def w_path_open(self, *a, **kw):\n"
+                "    _rec(self)\n"
+                "    return orig_path_open(self, *a, **kw)\n"
+                "def w_path_rb(self, *a, **kw):\n"
+                "    _rec(self)\n"
+                "    return orig_path_rb(self, *a, **kw)\n"
+                "def w_path_rt(self, *a, **kw):\n"
+                "    _rec(self)\n"
+                "    return orig_path_rt(self, *a, **kw)\n"
                 "os.open = w_os_open\n"
                 "builtins.open = w_open\n"
+                "pathlib.Path.open = w_path_open\n"
+                "pathlib.Path.read_bytes = w_path_rb\n"
+                "pathlib.Path.read_text = w_path_rt\n"
                 f"sys.path.insert(0, {str(INSTALLER_DIR)!r})\n"
                 "import install\n"
                 "raise SystemExit(install.run_cli(sys.argv[1:]))\n"
             )
 
-            for mode in ("status", "auto", "new", "update", "repair", "restore"):
+            dummy_kf = root / "dummy_pair.key"
+            dummy_kf.write_text("dummy_secret_for_preview_test\n", encoding="utf-8")
+            preview_cmds = [
+                ["status", "--home-dir", str(home)],
+                ["auto", "--home-dir", str(home)],
+                ["new", "--home-dir", str(home)],
+                ["upgrade", "--home-dir", str(home)],
+                ["update", "--home-dir", str(home)],
+                ["repair", "--home-dir", str(home)],
+                ["restore", "--home-dir", str(home)],
+                ["pair", "--key-file", str(dummy_kf), "--home-dir", str(home)],
+                ["shim", "--home-dir", str(home)],
+                ["trigger", "--home-dir", str(home)],
+            ]
+            for args in preview_cmds:
                 proc = subprocess.run(
-                    [sys.executable, "-c", preload, mode, "--home-dir", str(home)],
+                    [sys.executable, "-c", preload, *args],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
                     check=False,
                 )
-                self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertFalse(open_log.exists(), f"預覽或狀態模式不應開啟 token 檔: {open_log.read_text() if open_log.exists() else ''}")
+                self.assertEqual(proc.returncode, 0, f"{args}: {proc.stderr}")
+            self.assertFalse(open_log.exists(), f"所有子指令預覽與狀態模式皆不應開啟 token 檔: {open_log.read_text() if open_log.exists() else ''}")
 
             # N1：套用路徑中寫入交易日誌的步驟（_write_tx_state）不得開啟 token 檔
             tx_log_token_log = root / "tx_log_token_opens.log"

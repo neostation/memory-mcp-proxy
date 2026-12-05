@@ -118,7 +118,7 @@ def execute_trigger(
             "exit_code": 0,
             "target": str(agents_md),
             "sync_notice": "此變更會隨同步散布到其他設備",
-        }, agents_home=agents_home)
+        }, agents_home=agents_home if apply else None)
 
     tx_started_at_ns = time.time_ns()
     backup_dir = create_exclusive_backup_dir(agents_home / "backups", "trigger", anchor=home_dir)
