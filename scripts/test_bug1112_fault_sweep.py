@@ -17,13 +17,14 @@ def daemon(root):
 
 class FaultSweepTests(unittest.TestCase):
     def test_replace_that_succeeds_then_raises_keeps_pending(self):
+        import mesh.daemon as mod
         with tempfile.TemporaryDirectory() as td:
             root=Path(td).resolve();path=root/'AGENTS.md';path.write_bytes(b'old');d=daemon(root)
-            before=d._get_local_portable_manifest()['AGENTS.md'];replace=os.replace
-            def replace_then_fail(src,dst):
-                replace(src,dst)
-                if Path(dst)==path: raise OSError('injected after replace')
-            with mock.patch('os.replace',replace_then_fail):
+            before=d._get_local_portable_manifest()['AGENTS.md'];link_fn=mod._link_no_clobber
+            def link_then_fail(src,dst):
+                link_fn(src,dst)
+                if Path(dst)==path: raise OSError('injected after link')
+            with mock.patch.object(mod,'_link_no_clobber',link_then_fail):
                 with self.assertRaises(Exception):
                     d._apply_portable_with_clock('AGENTS.md',b'remote',{'TEST0001':1,'PEER':5},
                         {'sha256':before['sha256'],'vc':dict(before['vc'])},path,b'remote',lambda c:c())
@@ -35,16 +36,16 @@ class FaultSweepTests(unittest.TestCase):
         import mesh.daemon as mod
         with tempfile.TemporaryDirectory() as td:
             root=Path(td).resolve();path=root/'AGENTS.md';path.write_bytes(b'old');d=daemon(root)
-            before=d._get_local_portable_manifest()['AGENTS.md'];atomic=mod._atomic_write_bytes;stat=Path.stat;after_replace=[False]
-            def write(target,data):
-                atomic(target,data)
-                if target==path:after_replace[0]=True
+            before=d._get_local_portable_manifest()['AGENTS.md'];link_fn=mod._link_no_clobber;stat=Path.stat;after_replace=[False]
+            def link_spy(src,dst):
+                link_fn(src,dst)
+                if Path(dst)==path:after_replace[0]=True
             def probe(target,*args,**kw):
                 if target==path and after_replace[0]:
                     after_replace[0]=False
                     raise PermissionError('injected')
                 return stat(target,*args,**kw)
-            with mock.patch.object(mod,'_atomic_write_bytes',write), mock.patch.object(Path,'stat',probe):
+            with mock.patch.object(mod,'_link_no_clobber',link_spy), mock.patch.object(Path,'stat',probe):
                 with self.assertRaises(Exception):
                     d._apply_portable_with_clock('AGENTS.md',b'remote',{'TEST0001':1,'PEER':5},
                         {'sha256':before['sha256'],'vc':dict(before['vc'])},path,b'remote',lambda c:c())

@@ -23,12 +23,19 @@ class FaultModeTests(unittest.TestCase):
                 try:d._apply_portable_with_clock('AGENTS.md',b'remote',{'TEST0001':1,'PEER':5},
                     {'sha256':before['sha256'],'vc':dict(before['vc'])},target,b'remote',lambda c:c())
                 except (OSError,RuntimeError):pass
-            disk=target.read_bytes();self.assertIn(disk,(b'old',b'remote'))
             record=d._load_vector_clocks()['AGENTS.md']
-            # 不變條件：磁碟與時鐘不一致時，必須有 pending 可恢復。
+            # 不變條件（恢復前）：目標內容（目標不存在時看 disp）與時鐘 sha 一致，否則時鐘必有 pending
+            if target.exists():
+                pre_disk=target.read_bytes()
+            else:
+                disps=list(root.glob('.AGENTS.md.mesh-disp-*.tmp'))
+                self.assertEqual(len(disps), 1, f'目標不存在且無唯一 disp: {failures}')
+                pre_disk=disps[0].read_bytes()
+            self.assertIn(pre_disk,(b'old',b'remote'),str(failures))
             if 'pending' not in record:
-                self.assertEqual(record['sha256'],hashlib.sha256(disk).hexdigest()[:16],str(failures))
+                self.assertEqual(record['sha256'],hashlib.sha256(pre_disk).hexdigest()[:16],str(failures))
             actual=d._get_local_portable_manifest()['AGENTS.md']['vc']
+            disk=target.read_bytes();self.assertIn(disk,(b'old',b'remote'))
             self.assertEqual(actual,{'TEST0001':1,'PEER':5} if disk==b'remote' else before['vc'],str(failures))
             return count[0]
 
@@ -87,11 +94,19 @@ class FaultModeTests(unittest.TestCase):
                     try:d._apply_portable_with_clock('AGENTS.md',b'remote',{'TEST0001':1,'PEER':5},
                         {'sha256':before['sha256'],'vc':dict(before['vc'])},target,b'remote',lambda c:c())
                     except (OSError,RuntimeError):pass
-                disk=target.read_bytes();self.assertIn(disk,(b'old',b'remote'))
                 record=d._load_vector_clocks()['AGENTS.md']
+                if target.exists():
+                    pre_disk=target.read_bytes()
+                else:
+                    disps=list(root.glob('.AGENTS.md.mesh-disp-*.tmp'))
+                    self.assertEqual(len(disps), 1, f'目標不存在且無唯一 disp: {failures}')
+                    pre_disk=disps[0].read_bytes()
+                self.assertIn(pre_disk,(b'old',b'remote'),str(failures))
                 if 'pending' not in record:
-                    self.assertEqual(record['sha256'],hashlib.sha256(disk).hexdigest()[:16],str(failures))
-                self.assertEqual(d._get_local_portable_manifest()['AGENTS.md']['vc'],
+                    self.assertEqual(record['sha256'],hashlib.sha256(pre_disk).hexdigest()[:16],str(failures))
+                actual=d._get_local_portable_manifest()['AGENTS.md']['vc']
+                disk=target.read_bytes();self.assertIn(disk,(b'old',b'remote'))
+                self.assertEqual(actual,
                                  {'TEST0001':1,'PEER':5} if disk==b'remote' else before['vc'])
                 return count[0]
         total=run({})

@@ -77,11 +77,13 @@ class TestSyncDelivery(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('portable content', encoding='utf-8')
         receiver_file = self.roots[1] / 'skills/demo/SKILL.md'
-        def fail_receiver(target, data):
-            if target.resolve() == receiver_file.resolve():
+        import mesh.daemon as _md
+        orig_link = _md._link_no_clobber
+        def fail_receiver(src, target):
+            if Path(target).resolve() == receiver_file.resolve():
                 raise PermissionError('isolated simulated failure')
-            return _atomic_write_bytes(target, data)
-        with mock.patch('mesh.daemon._atomic_write_bytes', side_effect=fail_receiver):
+            return orig_link(src, target)
+        with mock.patch('mesh.daemon._link_no_clobber', side_effect=fail_receiver):
             self.assertTrue(self.sync())
             self.assertEqual(self.nodes[0].last_sync_stats['outgoing_portable_failed'], 1)
         self.assertFalse(receiver_file.exists())
