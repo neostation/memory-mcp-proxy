@@ -686,6 +686,47 @@ class TestProcessLevelObservability(unittest.TestCase):
                 return args, {"HOME": str(home), "PATH": "/usr/bin:/bin"}
             return _fn
 
+        def _setup_repair_macos():
+            def _fn(root: Path, home: Path):
+                agents = home / ".agents"
+                (agents / "scripts").mkdir(parents=True)
+                (agents / "security").mkdir(parents=True)
+                (agents / "scripts" / "memory_mcp_proxy.py").write_text('PROXY_VERSION = "1.3.0"\n', encoding="utf-8")
+                (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text("# mgr\n", encoding="utf-8")
+                (agents / "security" / "mcp_proxy.token").write_text("tok_repair_mac_111\n", encoding="utf-8")
+                (home / ".codex").mkdir()
+                (home / ".codex" / "config.toml").write_text('model = "gpt-5"\n', encoding="utf-8")
+                (home / ".gemini" / "config").mkdir(parents=True)
+                (home / ".gemini" / "settings.json").write_text('{"theme": "dark"}\n', encoding="utf-8")
+                (home / ".gemini" / "config" / "mcp_config.json").write_text('{"mcpServers": {}}\n', encoding="utf-8")
+                (home / ".gemini" / "antigravity").mkdir()
+                (home / ".gemini" / "antigravity" / "mcp_config.json").symlink_to(home / ".gemini" / "config" / "mcp_config.json")
+                (home / ".gemini" / "antigravity-ide").mkdir()
+                (home / ".gemini" / "antigravity-ide" / "mcp_config.json").write_bytes(b"")
+                return ["repair", "--apply", "--clients", "codex,gemini,antigravity", "--home-dir", str(home)], {**os.environ, "INST01_DISABLE_CLAUDE_CLI": "1"}
+            return _fn
+
+        def _setup_repair_win_style():
+            def _fn(root: Path, home: Path):
+                agents = home / ".agents"
+                (agents / "scripts").mkdir(parents=True)
+                (agents / "security").mkdir(parents=True)
+                (agents / "scripts" / "memory_mcp_proxy.py").write_text('PROXY_VERSION = "1.3.0"\n', encoding="utf-8")
+                (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text("# mgr\n", encoding="utf-8")
+                (agents / "security" / "mcp_proxy.token").write_text("tok_repair_win_222\n", encoding="utf-8")
+                (home / ".claude").mkdir()
+                (home / ".claude.json").write_text('{"numStartups": 5}\n', encoding="utf-8")
+                bdir = root / "bin_claude"
+                bdir.mkdir()
+                fake_cl = bdir / "claude"
+                fake_cl.write_text("#!/bin/sh\nif [ \"$2\" = \"get\" ]; then exit 1; fi\nexit 0\n", encoding="utf-8")
+                fake_cl.chmod(0o755)
+                (home / ".codex").mkdir()
+                (home / ".gemini" / "config").mkdir(parents=True)
+                (home / ".gemini" / "config" / "mcp_config.json").write_text('{"mcpServers": {}}\n', encoding="utf-8")
+                return ["repair", "--apply", "--home-dir", str(home)], {"HOME": str(home), "PATH": f"{bdir}:/usr/bin:/bin"}
+            return _fn
+
         for sc_name, fn in (
             ("pair_new_key", _setup_pair(False)),
             ("pair_replace_key", _setup_pair(True)),
@@ -693,6 +734,8 @@ class TestProcessLevelObservability(unittest.TestCase):
             ("shim_replace", _setup_shim(True)),
             ("trigger_insert", _setup_trigger(False)),
             ("trigger_remove", _setup_trigger(True)),
+            ("repair_macos_clients", _setup_repair_macos()),
+            ("repair_win_clients", _setup_repair_win_style()),
         ):
             _sweep_scenario(sc_name, fn)
 
