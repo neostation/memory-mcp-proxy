@@ -17,6 +17,7 @@ from .fs_ops import (
     atomic_write_bytes,
     chmod_safe,
     copy_file_atomic,
+    mkdir_exclusive,
     mkdir_safe,
     read_file_once,
     rmdir_safe,
@@ -65,8 +66,7 @@ def create_exclusive_backup_dir(backups_root: Path, version: str, *, anchor: Pat
         rand_hex = secrets.token_hex(4)
         cand = backups_root / f"installer-{version}-{ts}-{os.getpid()}-{rand_hex}"
         try:
-            assert_no_symlink_components(cand, anchor=anchor)
-            cand.mkdir(parents=False, exist_ok=False)
+            mkdir_exclusive(cand, anchor=anchor)
             return cand
         except FileExistsError:
             continue

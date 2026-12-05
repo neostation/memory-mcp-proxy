@@ -150,6 +150,12 @@ class TestEntryScripts(unittest.TestCase):
     def test_d7_old_python_version_exits_2_and_invalid_python_flag_exits_2(self) -> None:
         if os.name == "nt":
             self.skipTest("POSIX wrapper test")
+        import ast
+
+        entry_src = (INSTALLER_DIR / "install.py").read_text(encoding="utf-8")
+        # 第 12 項：以較舊語法版本靜態解析入口檔，確保版本檢查前不含 3.11+ 專屬語法
+        ast.parse(entry_src, feature_version=(3, 10))
+        ast.parse(entry_src, feature_version=(3, 8))
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             home = root / "home"

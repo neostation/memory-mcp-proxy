@@ -231,6 +231,20 @@ def mkdir_safe(target: Path, *, anchor: Optional[Path] = None, mode: Optional[in
     return True
 
 
+def mkdir_exclusive(target: Path, *, anchor: Optional[Path] = None) -> None:
+    """以 O_NOFOLLOW dir_fd 獨佔建立新目錄（已存在即拋出 FileExistsError）並同步父目錄。"""
+    assert_no_symlink_components(target, anchor=anchor)
+    if os.name != "nt":
+        parent_fd = _open_dir_chain_nofollow(target.parent, anchor=anchor)
+        try:
+            os.mkdir(target.name, dir_fd=parent_fd)
+            os.fsync(parent_fd)
+        finally:
+            os.close(parent_fd)
+        return
+    target.mkdir(parents=False, exist_ok=False)
+
+
 def chmod_safe(target: Path, mode: int, *, anchor: Optional[Path] = None) -> None:
     """逐段檢查符號連結並經由 dir_fd 設定權限（Windows 略過）。"""
     assert_no_symlink_components(target, anchor=anchor)

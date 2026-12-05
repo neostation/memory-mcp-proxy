@@ -292,49 +292,65 @@ class TestProcessLevelObservability(unittest.TestCase):
 
     def test_real_subprocess_channel_leak_scan_across_all_files(self) -> None:
         local_tok = "tok_real_proc_local_776655"
-        stdout_tok = "Bearer stdout_only_bearer_112233"
-        stderr_tok = "secret=stderr_only_kv_445566"
+        # 替身腳本從環境變數讀取假密鑰，確保暫存家目錄內除 mcp_proxy.token 本身外不應有任何檔案含假密鑰
         leaky_mgr = (
             "#!/usr/bin/env python3\n"
-            "import json, sys\n"
+            "import json, os, sys\n"
             "action = sys.argv[1]\n"
+            "scenario = os.environ.get('TEST_LEAK_SCENARIO', 'stdout')\n"
+            "sec = os.environ['TEST_FAKE_SECRET']\n"
             "if action == 'status':\n"
             "    print(json.dumps({'ok': True, 'installed': True, 'pid_running': True}))\n"
             "    sys.exit(0)\n"
-            "if action == 'ensure-token':\n"
-            f"    print(json.dumps({{'ok': True, 'msg': '{stdout_tok}'}}))\n"
+            "if action == 'ensure-token' and scenario == 'stdout':\n"
+            "    print(json.dumps({'ok': True, 'msg': f'Bearer {sec}'}))\n"
             "    sys.exit(0)\n"
             "if action == 'start':\n"
-            f"    print('{stderr_tok} {local_tok}', file=sys.stderr)\n"
-            f"    print(json.dumps({{'ok': False, 'error': 'failed {stderr_tok}'}}))\n"
-            "    sys.exit(1)\n"
+            "    if scenario == 'stderr':\n"
+            "        print(f'secret={sec}', file=sys.stderr)\n"
+            "        print(json.dumps({'ok': False, 'error': 'failed'}))\n"
+            "        sys.exit(1)\n"
+            "    if scenario == 'exception':\n"
+            "        print(json.dumps({'ok': False, 'error': f'exception Bearer {sec} password={sec}'}))\n"
+            "        sys.exit(1)\n"
+            "    if scenario == 'log':\n"
+            "        print(json.dumps({'ok': False, 'error': f'log_leak token={sec}'}))\n"
+            "        sys.exit(1)\n"
             "print(json.dumps({'ok': True}))\n"
         )
 
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            home = root / "home"
-            agents = home / ".agents"
-            (agents / "scripts").mkdir(parents=True)
-            (agents / "security").mkdir(parents=True)
-            (agents / "security" / "mcp_proxy.token").write_text(local_tok + "\n", encoding="utf-8")
-            (agents / "scripts" / "memory_mcp_proxy.py").write_text('PROXY_VERSION = "1.2.0"\n', encoding="utf-8")
-            (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text(leaky_mgr, encoding="utf-8")
-            payload = _make_payload(root, version="1.3.0", mgr_script=leaky_mgr)
+        for scenario, sec_val in (
+            ("stdout", "stdout_only_secret_112233"),
+            ("stderr", "stderr_only_secret_445566"),
+            ("exception", "exc_only_secret_778899"),
+            ("log", "log_only_secret_001122"),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                home = root / "home"
+                agents = home / ".agents"
+                (agents / "scripts").mkdir(parents=True)
+                (agents / "security").mkdir(parents=True)
+                (agents / "security" / "mcp_proxy.token").write_text(local_tok + "\n", encoding="utf-8")
+                (agents / "scripts" / "memory_mcp_proxy.py").write_text('PROXY_VERSION = "1.2.0"\n', encoding="utf-8")
+                (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text(leaky_mgr, encoding="utf-8")
+                payload = _make_payload(root, version="1.3.0", mgr_script=leaky_mgr)
 
-            proc = subprocess.run(
-                [sys.executable, str(INSTALLER_DIR / "install.py"), "update", "--apply", "--home-dir", str(home), "--payload", str(payload)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                check=False,
-            )
-            scan_blob = proc.stdout + "\n" + proc.stderr
-            for f in home.rglob("*"):
-                if f.is_file() and not f.is_symlink() and f.name not in ("mcp_proxy.token", "manage_memory_mcp_proxy.py"):
-                    scan_blob += "\n" + f.read_text(encoding="utf-8", errors="ignore")
-            for forbidden in (local_tok, "stdout_only_bearer_112233", "stderr_only_kv_445566"):
-                self.assertNotIn(forbidden, scan_blob)
+                proc = subprocess.run(
+                    [sys.executable, str(INSTALLER_DIR / "install.py"), "update", "--apply", "--home-dir", str(home), "--payload", str(payload)],
+                    env={**os.environ, "TEST_LEAK_SCENARIO": scenario, "TEST_FAKE_SECRET": sec_val},
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    check=False,
+                )
+                scan_blob = proc.stdout + "\n" + proc.stderr
+                for f in home.rglob("*"):
+                    # 唯一可排除的是 token 檔本身（security/mcp_proxy.token 必然儲存本機 token）
+                    if f.is_file() and not f.is_symlink() and f.name != "mcp_proxy.token":
+                        scan_blob += "\n" + f.read_text(encoding="utf-8", errors="ignore")
+                for forbidden in (local_tok, sec_val):
+                    self.assertNotIn(forbidden, scan_blob, f"scenario={scenario} 洩漏 {forbidden}")
 
 
 if __name__ == "__main__":
