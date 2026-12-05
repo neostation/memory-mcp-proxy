@@ -119,23 +119,25 @@ def run_cli(
         [c.strip() for c in args.clients.split(",") if c.strip()] if args.clients else None
     )
 
-    try:
-        payload_root = resolve_payload_root(
-            payload_override=args.payload,
-            installer_root=SCRIPT_DIR,
-            agents_home=agents_home,
-        )
-    except PayloadVerificationError as exc:
-        emit_json({"ok": False, "exit_code": 1, "error": str(exc)}, stream=sys.stderr)
-        return 1
-
+    payload_root: Optional[Path] = None
     manifest: Optional[Dict[str, Any]] = None
-    if payload_root is not None:
+    if mode != "restore":
         try:
-            manifest = load_and_verify_manifest(payload_root)
+            payload_root = resolve_payload_root(
+                payload_override=args.payload,
+                installer_root=SCRIPT_DIR,
+                agents_home=agents_home,
+            )
         except PayloadVerificationError as exc:
             emit_json({"ok": False, "exit_code": 1, "error": str(exc)}, stream=sys.stderr)
             return 1
+
+        if payload_root is not None:
+            try:
+                manifest = load_and_verify_manifest(payload_root)
+            except PayloadVerificationError as exc:
+                emit_json({"ok": False, "exit_code": 1, "error": str(exc)}, stream=sys.stderr)
+                return 1
 
     payload_version = str(manifest["version"]) if manifest else read_installer_version()
     env = probe_environment(

@@ -98,6 +98,8 @@ class _FakeServiceController:
             self.stop_count += 1
             if self.healthy_after_stop_count and self.stop_count >= self.healthy_after_stop_count:
                 self.healthy = True
+        elif action == "status":
+            return {"ok": True, "installed": True, "pid_running": self.running}
         return {"ok": True, "action": action}
 
     def health(self, port: int) -> Dict[str, Any]:
@@ -313,13 +315,26 @@ class TestInstallerCore(unittest.TestCase):
             self.assertTrue(res3["rolled_back"])
             self.assertEqual((agents / "scripts" / "memory_mcp_proxy.py").read_bytes(), old_proxy)
 
-            # 4. 驗證 restore.sh 可獨立執行還原
+            # 4. 驗證薄殼 restore.sh 可獨立執行還原（先建立獨立的無服務運行備份夾具以測薄殼腳本）
             if os.name != "nt":
                 restore_sh = Path(res3["restore"]["restore_sh"])
                 self.assertTrue(restore_sh.is_file())
+                sh_text = restore_sh.read_text(encoding="utf-8")
+                self.assertNotIn("cp -p", sh_text)
+                self.assertNotIn("rm -f", sh_text)
+                self.assertIn("installer_copy/install.py", sh_text)
+                # 測薄殼實際執行：在無運行服務情境下還原被竄改的檔案
                 (agents / "scripts" / "memory_mcp_proxy.py").write_bytes(b"corrupted")
+                # 模擬原本服務未在執行，讓獨立腳本不依賴真實背景程序
+                bdir = restore_sh.parent
+                mdata = json.loads((bdir / "backup_manifest.json").read_text(encoding="utf-8"))
+                mdata["service_was_running"] = False
+                from memory_installer.restore import _canonical_manifest_bytes, _sha256_bytes, SNAPSHOT_COMPLETE_MARKER
+                mdata["self_sha256"] = _sha256_bytes(_canonical_manifest_bytes(mdata))
+                (bdir / "backup_manifest.json").write_text(json.dumps(mdata, indent=2) + "\n", encoding="utf-8")
+                (bdir / SNAPSHOT_COMPLETE_MARKER).write_text(mdata["self_sha256"] + "\n", encoding="utf-8")
                 proc = subprocess.run(["bash", str(restore_sh)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
-                self.assertEqual(proc.returncode, 0)
+                self.assertEqual(proc.returncode, 0, proc.stdout.decode() + proc.stderr.decode())
                 self.assertEqual((agents / "scripts" / "memory_mcp_proxy.py").read_bytes(), old_proxy)
 
     def test_i6_redaction_removes_secrets_and_tokens(self) -> None:

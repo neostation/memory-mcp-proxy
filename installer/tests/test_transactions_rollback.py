@@ -67,7 +67,7 @@ class TestTransactionsAndRollback(unittest.TestCase):
             # start 永遠失敗（包含回滾時重啟舊版也失敗）
             def _always_fail_start(action: str, opts: Dict[str, Any]) -> Dict[str, Any]:
                 if action == "status":
-                    return {"ok": True, "registered": True, "running": True}
+                    return {"ok": True, "installed": True, "pid_running": True}
                 if action == "start":
                     return {"ok": False, "error": "service daemon crashed"}
                 return {"ok": True}
@@ -156,7 +156,7 @@ class TestTransactionsAndRollback(unittest.TestCase):
             "from pathlib import Path\n"
             "action = sys.argv[1]\n"
             "if action == 'status':\n"
-            "    print(json.dumps({'ok': True, 'registered': True, 'running': True}))\n"
+            "    print(json.dumps({'ok': True, 'installed': True, 'pid_running': True}))\n"
             "    sys.exit(0)\n"
             "cnt_file = Path(os.environ['TEST_CALL_COUNT_FILE'])\n"
             "kill_on = int(os.environ.get('TEST_KILL_ON_CALL', '0'))\n"
@@ -196,8 +196,12 @@ class TestTransactionsAndRollback(unittest.TestCase):
 
                     payload = _make_payload(root, version="1.3.0", mgr_script=killer_mgr)
                     count_file = root / "call_count.txt"
+                    fake_site = root / "fake_site"
+                    (fake_site / "cryptography").mkdir(parents=True)
+                    (fake_site / "cryptography" / "__init__.py").write_text("", encoding="utf-8")
                     env_vars = {
                         **os.environ,
+                        "PYTHONPATH": str(fake_site),
                         "TEST_CALL_COUNT_FILE": str(count_file),
                         "TEST_KILL_ON_CALL": str(kill_on),
                     }
@@ -213,6 +217,8 @@ class TestTransactionsAndRollback(unittest.TestCase):
                             str(home),
                             "--payload",
                             str(payload),
+                            "--python",
+                            sys.executable,
                             "--port",
                             str(port),
                         ],
@@ -222,7 +228,8 @@ class TestTransactionsAndRollback(unittest.TestCase):
                         text=True,
                         check=False,
                     )
-                    self.assertNotEqual(proc.returncode, 0, f"kill_on={kill_on} 應被強制終止")
+                    import signal as _signal
+                    self.assertEqual(proc.returncode, -_signal.SIGKILL, f"kill_on={kill_on} 應被 SIGKILL 終止")
 
                     # 2. 未提交的交易日誌必須阻止再次安裝（exit_code 2）
                     env_clean = {**os.environ, "TEST_CALL_COUNT_FILE": str(count_file), "TEST_KILL_ON_CALL": "0"}
@@ -298,7 +305,7 @@ class TestTransactionsAndRollback(unittest.TestCase):
                 def _runner(action: str, opts: Dict[str, Any]) -> Dict[str, Any]:
                     calls.append(action)
                     if action == "status":
-                        return {"ok": True, "registered": state["registered"], "running": state["running"]}
+                        return {"ok": True, "installed": state["registered"], "pid_running": state["running"]}
                     if action == "install":
                         state["registered"] = True
                     elif action == "uninstall":

@@ -25,7 +25,7 @@ from .fs_ops import (
 )
 from .payload import load_and_verify_payload_buffers
 from .policy import assert_no_symlink_components, validate_managed_rel_path
-from .probe import default_health_checker
+from .probe import default_health_checker, find_uv_binary
 from .redact import redact_external_output, redact_mapping, redact_text
 from .restore import (
     BackupManifestError,
@@ -64,6 +64,7 @@ def check_uncommitted_transaction(agents_home: Path) -> Optional[Dict[str, Any]]
 
 
 def _write_tx_state(agents_home: Path, backup_dir: Path, *, state: str, mode: str) -> None:
+    """D19：寫入交易日誌只做樣式遮罩，不讀取本機 token 檔。"""
     now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     record = {
         "state": state,
@@ -73,13 +74,13 @@ def _write_tx_state(agents_home: Path, backup_dir: Path, *, state: str, mode: st
     }
     atomic_write_bytes(
         active_tx_path(agents_home),
-        (json.dumps(redact_mapping(record, agents_home=agents_home), ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+        (json.dumps(redact_mapping(record), ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
         anchor=agents_home,
         mode=0o644,
     )
     log_path = backup_dir / "tx.log"
     prev = read_file_once(log_path, anchor=backup_dir)[0].decode("utf-8") if log_path.is_file() else ""
-    line = redact_text(f"{now} {state} mode={mode}\n", agents_home=agents_home)
+    line = redact_text(f"{now} {state} mode={mode}\n")
     atomic_write_bytes(
         log_path,
         (prev + line).encode("utf-8"),
@@ -95,20 +96,33 @@ def _clear_active_tx(agents_home: Path) -> None:
 
 
 def default_service_runner(action: str, opts: Dict[str, Any]) -> Dict[str, Any]:
-    """呼叫 <agents_home>/scripts/manage_memory_mcp_proxy.py 執行服務控制（D7 支援 --python 傳遞）。"""
+    """D18：依序以「指定 --python > uv run --script > 具 cryptography 的當前直譯器」呼叫 manage_memory_mcp_proxy.py。"""
+    import importlib.util
+
     agents_home = Path(opts["agents_home"])
+    home_dir = Path(opts["home_dir"]) if opts.get("home_dir") else agents_home.parent
     mgr = agents_home / "scripts" / "manage_memory_mcp_proxy.py"
     if not mgr.is_file() or mgr.is_symlink():
         return {"ok": False, "error": f"找不到服務管理腳本: {mgr}"}
 
-    python_exe = str(opts.get("python_exe") or sys.executable)
-    cmd = [python_exe, str(mgr), action, "--agents-home", str(agents_home)]
+    explicit_py = opts.get("python_exe")
+    uv_bin = find_uv_binary(home_dir)
+    if explicit_py:
+        prefix = [str(explicit_py)]
+    elif uv_bin:
+        prefix = [uv_bin, "run", "--script"]
+    elif importlib.util.find_spec("cryptography") is not None:
+        prefix = [sys.executable]
+    else:
+        return {"ok": False, "exit_code": 2, "error": "缺少 uv 且目前 Python 無 cryptography>=42，無法執行服務管理"}
+
+    cmd = [*prefix, str(mgr), action, "--agents-home", str(agents_home)]
     if opts.get("home_dir"):
         cmd.extend(["--home-dir", str(opts["home_dir"])])
     if opts.get("port") and action in ("install", "start", "restart", "status", "health"):
         cmd.extend(["--port", str(opts["port"])])
-    if opts.get("python_exe") and action in ("install", "start", "restart"):
-        cmd.extend(["--python", str(opts["python_exe"])])
+    if explicit_py and action in ("install", "start", "restart"):
+        cmd.extend(["--python", str(explicit_py)])
 
     proc = subprocess.run(
         cmd,
@@ -159,15 +173,17 @@ def _detect_service_registered(
     svc_opts: Dict[str, Any],
     runner: Callable[[str, Dict[str, Any]], Dict[str, Any]],
 ) -> Tuple[bool, Optional[Path]]:
-    """依平台啟動項或服務查詢判定安裝前服務是否已註冊（不以管理腳本存在推定）。"""
+    """D18：使用 manage_memory_mcp_proxy.py status 實際回傳的 'installed' 欄位與平台啟動檔判定服務是否已註冊。"""
     plist = home_dir / "Library" / "LaunchAgents" / "com.agents.memory-mcp-proxy.plist"
     if plist.is_file() and not plist.is_symlink():
         return True, plist
     if (agents_home / "scripts" / "manage_memory_mcp_proxy.py").is_file():
         try:
             st = runner("status", svc_opts)
-            if isinstance(st, dict) and (st.get("registered") or st.get("plist_exists") or st.get("task_exists") or st.get("running")):
-                return True, (plist if plist.is_file() else None)
+            if isinstance(st, dict) and bool(st.get("installed")):
+                p_raw = st.get("plist_path")
+                p_obj = Path(p_raw) if isinstance(p_raw, str) and p_raw else None
+                return True, (p_obj if p_obj and p_obj.is_file() and not p_obj.is_symlink() else None)
         except Exception:
             pass
     return False, None
@@ -248,7 +264,7 @@ def execute_apply(
     if mode == "restore":
         uncommitted = check_uncommitted_transaction(agents_home)
         target_backup = backup_override
-        if target_backup is None and uncommitted is not None:
+        if uncommitted is not None:
             bdir_raw = uncommitted.get("backup_dir")
             if not isinstance(bdir_raw, str) or not Path(bdir_raw).is_dir():
                 return redact_mapping({
@@ -258,7 +274,18 @@ def execute_apply(
                     "error": "未提交交易日誌指向的備份目錄遺失或無效，請人工檢查",
                     "uncommitted_transaction": uncommitted,
                 }, agents_home=agents_home)
-            target_backup = Path(bdir_raw)
+            tx_bdir = resolve_checked_path(Path(bdir_raw))
+            if target_backup is not None:
+                if resolve_checked_path(target_backup) != tx_bdir:
+                    return redact_mapping({
+                        "ok": False,
+                        "mode": "restore",
+                        "exit_code": 2,
+                        "error": "未提交交易日誌指定的備份與手動指定的 --backup-dir 不符，拒絕覆蓋",
+                        "uncommitted_backup_dir": str(tx_bdir),
+                        "requested_backup_dir": str(target_backup),
+                    }, agents_home=agents_home)
+            target_backup = tx_bdir
         if target_backup is None:
             target_backup = find_latest_backup(agents_home)
         if target_backup is None:
@@ -448,11 +475,8 @@ def execute_apply(
                 dir_modes_before.append((d, d.lstat().st_mode & 0o777))
 
     backup_dir = create_exclusive_backup_dir(agents_home / "backups", str(manifest.get("version", "1.3.0")), anchor=home_dir)
+    # 注意：agents_home 與 backups 上層目錄因承載 backup_dir 本身，不列入還原時須移除的 created_dirs
     created_dirs: List[Path] = []
-    if not agents_existed_before:
-        created_dirs.append(agents_home)
-    if not backups_root_existed_before:
-        created_dirs.append(agents_home / "backups")
 
     backup_pairs: List[Tuple[Path, Path]] = []
     created_files: List[Path] = []
