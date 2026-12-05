@@ -24,11 +24,12 @@ from .fs_ops import (
     unlink_safe,
 )
 from .payload import load_and_verify_payload_buffers
-from .policy import assert_no_symlink_components, validate_managed_rel_path
+from .policy import assert_no_symlink_components, normalize_rel_path, validate_managed_rel_path
 from .probe import default_health_checker, find_uv_binary
 from .redact import redact_external_output, redact_mapping, redact_text
 from .restore import (
     BackupManifestError,
+    _resolve_scope_rel,
     create_exclusive_backup_dir,
     find_latest_backup,
     restore_from_backup,
@@ -87,6 +88,25 @@ def _write_tx_state(agents_home: Path, backup_dir: Path, *, state: str, mode: st
         anchor=backup_dir,
         mode=0o644,
     )
+
+
+def _record_created_file_hash(
+    backup_dir: Path,
+    target: Path,
+    *,
+    agents_home: Path,
+    home_dir: Path,
+) -> None:
+    """D20/D25：非 payload 新建檔建立後立即於記憶體計算雜湊並寫入 tx.log（不輸出檔案內容）。"""
+    if not target.is_file() or target.is_symlink():
+        return
+    _, sha = read_file_once(target, anchor=home_dir)
+    scope, rel = _resolve_scope_rel(target, agents_home=agents_home, home_dir=home_dir)
+    now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    log_path = backup_dir / "tx.log"
+    prev = read_file_once(log_path, anchor=backup_dir)[0].decode("utf-8") if log_path.is_file() else ""
+    line = f"{now} created_file_hash {scope} {rel} {sha}\n"
+    atomic_write_bytes(log_path, (prev + line).encode("utf-8"), anchor=backup_dir, mode=0o644)
 
 
 def _clear_active_tx(agents_home: Path) -> None:
@@ -394,6 +414,8 @@ def execute_apply(
                 apply=True,
                 selected_clients=selected_clients,
             )
+            for cf in created_files:
+                _record_created_file_hash(backup_dir, cf, agents_home=agents_home, home_dir=home_dir)
             if fault_hook:
                 fault_hook("after_clients")
             _write_tx_state(agents_home, backup_dir, state="committed", mode="repair")
@@ -498,6 +520,7 @@ def execute_apply(
         if plist_path is not None:
             _backup_if_exists(plist_path, f"service/{plist_path.name}")
 
+        created_expected_hashes: Dict[Path, str] = {}
         files_meta: Dict[str, Dict[str, Any]] = manifest["files"]
         for rel in sorted(files_meta.keys()):
             norm_rel = validate_managed_rel_path(rel)
@@ -507,12 +530,16 @@ def execute_apply(
                 _backup_if_exists(dst, norm_rel)
             else:
                 created_files.append(dst)
+                created_expected_hashes[dst] = str(files_meta[rel]["sha256"])
 
         manifest_dst = agents_home / "scripts" / "payload_manifest.json"
+        manifest_out_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         if manifest_dst.is_file():
             _backup_if_exists(manifest_dst, "scripts/payload_manifest.json")
         else:
             created_files.append(manifest_dst)
+            import hashlib as _hl
+            created_expected_hashes[manifest_dst] = _hl.sha256(manifest_out_bytes).hexdigest()
 
         policy_path = agents_home / "memory" / "privacy_policy.json"
         policy_existed = policy_path.exists()
@@ -549,13 +576,13 @@ def execute_apply(
             backup_dir,
             backup_pairs=backup_pairs,
             created_files=created_files,
+            created_expected_hashes=created_expected_hashes,
             created_dirs=created_dirs,
             dir_modes=dir_modes_before,
             agents_home=agents_home,
             home_dir=home_dir,
             service_was_installed=service_was_installed,
             service_was_running=service_was_running,
-            service_installed_by_tx=False,
         )
         _write_tx_state(agents_home, backup_dir, state="prepared", mode=mode)
 
@@ -599,6 +626,7 @@ def execute_apply(
                 anchor=home_dir,
                 mode=0o644,
             )
+            _record_created_file_hash(backup_dir, policy_path, agents_home=agents_home, home_dir=home_dir)
 
         autostart_removed: List[str] = []
         for raw_as in plan.get("autostart_to_disable", []):
@@ -614,6 +642,8 @@ def execute_apply(
         tok_res = runner("ensure-token", svc_opts)
         if not tok_res.get("ok"):
             raise RuntimeError(f"服務步驟 ensure-token 失敗: {tok_res.get('error', 'unknown')}")
+        if not token_existed:
+            _record_created_file_hash(backup_dir, token_path, agents_home=agents_home, home_dir=home_dir)
 
         inst_res = runner("install", svc_opts)
         if not inst_res.get("ok"):
@@ -643,6 +673,9 @@ def execute_apply(
             apply=True,
             selected_clients=selected_clients,
         )
+        for cf in created_files:
+            if cf not in created_expected_hashes and cf not in (policy_path, token_path) and cf.is_file():
+                _record_created_file_hash(backup_dir, cf, agents_home=agents_home, home_dir=home_dir)
 
         _write_tx_state(agents_home, backup_dir, state="committed", mode=mode)
         _clear_active_tx(agents_home)

@@ -111,7 +111,7 @@ class TestAdversarialE2E(unittest.TestCase):
                     "from pathlib import Path\n"
                     "action = sys.argv[1]\n"
                     "if action == 'status':\n"
-                    "    print(json.dumps({'ok': True, 'registered': True, 'running': True})); sys.exit(0)\n"
+                    "    print(json.dumps({'ok': True, 'installed': True, 'pid_running': True})); sys.exit(0)\n"
                     "flag = Path(os.environ['TEST_FAIL_ONCE_FLAG'])\n"
                     "if action == 'start' and not flag.exists():\n"
                     "    flag.write_text('1')\n"
@@ -137,7 +137,7 @@ class TestAdversarialE2E(unittest.TestCase):
                     "import json, sys\n"
                     "action = sys.argv[1]\n"
                     "if action == 'status':\n"
-                    "    print(json.dumps({'ok': True, 'registered': True, 'running': True})); sys.exit(0)\n"
+                    "    print(json.dumps({'ok': True, 'installed': True, 'pid_running': True})); sys.exit(0)\n"
                     "if action == 'start':\n"
                     "    print(json.dumps({'ok': False, 'error': 'start broken'})); sys.exit(1)\n"
                     "print(json.dumps({'ok': True}))\n"
@@ -185,7 +185,7 @@ class TestAdversarialE2E(unittest.TestCase):
                     agents = home / ".agents"
                     (agents / "scripts").mkdir(parents=True)
                     old_proxy = 'PROXY_VERSION = "1.2.0"\n'
-                    mgr_code = "#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps({'ok': True, 'registered': True, 'running': True}))\n"
+                    mgr_code = "#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps({'ok': True, 'installed': True, 'pid_running': True}))\n"
                     (agents / "scripts" / "memory_mcp_proxy.py").write_text(old_proxy, encoding="utf-8")
                     (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text(mgr_code, encoding="utf-8")
                     payload = _make_payload(root, version="1.3.0", mgr_script=mgr_code)

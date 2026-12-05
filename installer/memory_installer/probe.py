@@ -19,6 +19,7 @@ from . import DEFAULT_PROXY_PORT
 from .clients import probe_clients
 from .fs_ops import read_file_once, resolve_checked_path
 from .redact import redact_mapping
+from .restore import list_incomplete_backups
 
 _PROXY_VERSION_RE = re.compile(r'^PROXY_VERSION\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)
 
@@ -247,6 +248,7 @@ def probe_environment(
             "has_token": has_token,
             "existing_key_groups": key_groups,
             "legacy_autostart_files": autostart_files,
+            "incomplete_backups": list_incomplete_backups(ahome),
         },
         "proxy_health": proxy_health,
         "recommended_mode": recommended_mode,

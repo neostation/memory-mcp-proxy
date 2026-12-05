@@ -1,4 +1,4 @@
-"""備份、單一檔案清冊驗證、快照完成標記與薄殼還原腳本（D14、D15、D16）。"""
+"""備份、單一檔案清冊驗證、快照完成標記與先驗後執薄殼還原腳本（D14–D16、D20–D24）。"""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import secrets
 import shlex
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+import memory_installer as _pkg
 from . import INSTALLER_ROOT
 from .fs_ops import (
     atomic_write_bytes,
@@ -83,14 +84,28 @@ def _resolve_scope_rel(target: Path, *, agents_home: Path, home_dir: Path) -> Tu
     return "home_dir", normalize_rel_path(rel.as_posix())
 
 
-def _copy_installer_snapshot(backup_dir: Path) -> Dict[str, str]:
-    """D14：將當次使用的安裝器入口與套件完整複製進 backup_dir/installer_copy 並回傳雜湊表。"""
+def _resolve_entry_file() -> Path:
+    """D21：取得實際執行中的入口檔（支援 install.py 與部署更名後的 memory_install.py）。"""
+    if _pkg.ENTRY_SCRIPT_NAME:
+        cand = INSTALLER_ROOT / _pkg.ENTRY_SCRIPT_NAME
+        if cand.is_file() and not cand.is_symlink():
+            return cand
+    for name in ("install.py", "memory_install.py"):
+        cand = INSTALLER_ROOT / name
+        if cand.is_file() and not cand.is_symlink():
+            return cand
+    raise FileNotFoundError(f"找不到安裝器入口檔（搜尋目錄: {INSTALLER_ROOT}）")
+
+
+def _copy_installer_snapshot(backup_dir: Path) -> Tuple[str, Dict[str, str]]:
+    """D14/D21：將當次使用的安裝器入口（保留實際名稱）與套件完整複製進 backup_dir/installer_copy。"""
     copy_root = backup_dir / "installer_copy"
     hashes: Dict[str, str] = {}
-    install_py = INSTALLER_ROOT / "install.py"
-    if install_py.is_file() and not install_py.is_symlink():
-        _, sha = copy_file_atomic(install_py, copy_root / "install.py", dst_anchor=backup_dir, mode=0o755)
-        hashes["install.py"] = sha
+    entry_src = _resolve_entry_file()
+    entry_name = entry_src.name
+    _, entry_sha = copy_file_atomic(entry_src, copy_root / entry_name, dst_anchor=backup_dir, mode=0o755)
+    hashes[entry_name] = entry_sha
+
     pkg_dir = INSTALLER_ROOT / "memory_installer"
     if pkg_dir.is_dir() and not pkg_dir.is_symlink():
         for src in sorted(pkg_dir.rglob("*.py")):
@@ -99,7 +114,7 @@ def _copy_installer_snapshot(backup_dir: Path) -> Dict[str, str]:
             rel = src.relative_to(INSTALLER_ROOT).as_posix()
             _, sha = copy_file_atomic(src, copy_root / Path(*rel.split("/")), dst_anchor=backup_dir, mode=0o644)
             hashes[rel] = sha
-    return hashes
+    return entry_name, hashes
 
 
 def write_restore_artifacts(
@@ -107,21 +122,22 @@ def write_restore_artifacts(
     *,
     backup_pairs: Sequence[Tuple[Path, Path]],
     created_files: Sequence[Path] = (),
+    created_expected_hashes: Optional[Dict[Path, str]] = None,
     created_dirs: Sequence[Path] = (),
     dir_modes: Optional[Sequence[Tuple[Path, int]]] = None,
     agents_home: Path,
     home_dir: Optional[Path] = None,
     service_was_installed: bool = False,
     service_was_running: bool = False,
-    service_installed_by_tx: bool = False,
     windows_task_xml: Optional[str] = None,
     mark_complete: bool = True,
 ) -> Dict[str, str]:
-    """D14/D16：寫入單一自校驗清冊、安裝器副本、薄殼還原腳本，最後才寫入 SNAPSHOT_COMPLETE 標記。"""
+    """D14/D16/D20–D23：寫入單一自校驗清冊、安裝器副本、先驗後執薄殼腳本，最後才寫入 SNAPSHOT_COMPLETE。"""
     resolved_home = home_dir or agents_home.parent
     mkdir_safe(backup_dir, anchor=agents_home)
 
-    installer_hashes = _copy_installer_snapshot(backup_dir)
+    entry_name, installer_hashes = _copy_installer_snapshot(backup_dir)
+    expected_map = created_expected_hashes or {}
 
     restores: List[Dict[str, str]] = []
     for bak_path, orig_path in backup_pairs:
@@ -139,7 +155,9 @@ def write_restore_artifacts(
     for created in created_files:
         scope, target_rel = _resolve_scope_rel(created, agents_home=agents_home, home_dir=resolved_home)
         entry: Dict[str, Any] = {"scope": scope, "target": target_rel}
-        if created.is_file() and not created.is_symlink():
+        if created in expected_map:
+            entry["created_sha256"] = expected_map[created]
+        elif created.is_file() and not created.is_symlink():
             try:
                 _, c_sha = read_file_once(created, anchor=resolved_home)
                 entry["created_sha256"] = c_sha
@@ -158,11 +176,11 @@ def write_restore_artifacts(
         dir_mode_entries.append({"scope": scope, "target": target_rel, "mode": dmode})
 
     manifest_data: Dict[str, Any] = {
-        "version": 3,
+        "version": 4,
         "service_was_installed": service_was_installed,
         "service_was_running": service_was_running,
-        "service_installed_by_tx": service_installed_by_tx,
         "windows_task_xml": windows_task_xml,
+        "installer_entry_name": entry_name,
         "installer_copy_files": installer_hashes,
         "restores": restores,
         "created_files": created_entries,
@@ -173,49 +191,66 @@ def write_restore_artifacts(
     manifest_data["self_sha256"] = manifest_sha
     manifest_bytes = (json.dumps(manifest_data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
-    # D14：薄殼還原腳本（不含任何複製/刪除/權限邏輯，只驗證副本雜湊並呼叫安裝器副本）
-    copy_entry_sh = shlex.quote(str(backup_dir / "installer_copy" / "install.py"))
+    # D22：薄殼腳本內含只用標準函式庫的驗證程式，在載入副本任何模組前先驗證所有檔案雜湊與清冊自校驗，並以 -I 隔離啟動
     q_bdir = shlex.quote(str(backup_dir))
     q_home = shlex.quote(str(resolved_home))
     q_ahome = shlex.quote(str(agents_home))
-    entry_sha = installer_hashes.get("install.py", "")
+    copy_entry_sh = shlex.quote(str(backup_dir / "installer_copy" / entry_name))
+    verify_py = (
+        "import hashlib,json,os,sys;"
+        "b=sys.argv[1];"
+        "m=json.load(open(os.path.join(b,'backup_manifest.json'),'r',encoding='utf-8'));"
+        "s=m.get('self_sha256');"
+        "c=json.dumps({k:v for k,v in m.items() if k!='self_sha256'},sort_keys=True,ensure_ascii=False,separators=(',',':')).encode('utf-8');"
+        "assert isinstance(s,str) and hashlib.sha256(c).hexdigest()==s,'manifest mismatch';"
+        "assert open(os.path.join(b,'SNAPSHOT_COMPLETE'),'r',encoding='utf-8').read().strip()==s,'marker mismatch';"
+        "ic=m.get('installer_copy_files') or {};"
+        "en=m.get('installer_entry_name');"
+        "assert isinstance(en,str) and en in ic,'missing entry';"
+        "[(_ for _ in ()).throw(AssertionError(k)) for k,h in ic.items() if hashlib.sha256(open(os.path.join(b,'installer_copy',k),'rb').read()).hexdigest()!=h]"
+    )
     sh_script = (
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
-        f'EXPECTED_SHA="{entry_sha}"\n'
+        f"BACKUP_DIR={q_bdir}\n"
         f"ENTRY_PY={copy_entry_sh}\n"
-        'if command -v shasum >/dev/null 2>&1; then\n'
-        '  ACTUAL_SHA="$(shasum -a 256 "$ENTRY_PY" | awk \'{print $1}\')"\n'
-        'elif command -v sha256sum >/dev/null 2>&1; then\n'
-        '  ACTUAL_SHA="$(sha256sum "$ENTRY_PY" | awk \'{print $1}\')"\n'
-        'else\n'
-        '  ACTUAL_SHA="$(python3 -c \'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())\' "$ENTRY_PY")"\n'
-        'fi\n'
-        'if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then\n'
-        '  echo "備份內安裝器副本雜湊不符，拒絕還原" >&2\n'
-        '  exit 3\n'
-        'fi\n'
-        'if command -v uv >/dev/null 2>&1; then\n'
-        f'  exec uv run --no-project "$ENTRY_PY" restore --apply --home-dir {q_home} --agents-home {q_ahome} --backup-dir {q_bdir}\n'
-        'fi\n'
-        f'exec python3 "$ENTRY_PY" restore --apply --home-dir {q_home} --agents-home {q_ahome} --backup-dir {q_bdir}\n'
+        "PY_BIN=\"$(command -v python3 || command -v python || true)\"\n"
+        "if [ -n \"$PY_BIN\" ]; then\n"
+        f"  \"$PY_BIN\" -I -c {shlex.quote(verify_py)} \"$BACKUP_DIR\" || {{ echo \"備份內安裝器副本或清冊驗證失敗，拒絕執行\" >&2; exit 3; }}\n"
+        "elif command -v uv >/dev/null 2>&1; then\n"
+        f"  uv run --no-project python -I -c {shlex.quote(verify_py)} \"$BACKUP_DIR\" || {{ echo \"備份內安裝器副本或清冊驗證失敗，拒絕執行\" >&2; exit 3; }}\n"
+        "else\n"
+        "  echo \"找不到 python3 或 uv 進行驗證，拒絕執行\" >&2\n"
+        "  exit 3\n"
+        "fi\n"
+        "if command -v uv >/dev/null 2>&1; then\n"
+        f"  exec uv run --no-project \"$ENTRY_PY\" restore --apply --home-dir {q_home} --agents-home {q_ahome} --backup-dir \"$BACKUP_DIR\"\n"
+        "fi\n"
+        f"exec \"$PY_BIN\" -I \"$ENTRY_PY\" restore --apply --home-dir {q_home} --agents-home {q_ahome} --backup-dir \"$BACKUP_DIR\"\n"
     )
 
-    ps_entry = str(backup_dir / "installer_copy" / "install.py").replace("'", "''")
     ps_bdir = str(backup_dir).replace("'", "''")
+    ps_entry = str(backup_dir / "installer_copy" / entry_name).replace("'", "''")
     ps_home = str(resolved_home).replace("'", "''")
     ps_ahome = str(agents_home).replace("'", "''")
+    ps_verify = verify_py.replace("'", "''")
     ps_script = (
         "$ErrorActionPreference = 'Stop'\n"
-        f"$ExpectedSha = '{entry_sha}'\n"
+        f"$BackupDir = '{ps_bdir}'\n"
         f"$EntryPy = '{ps_entry}'\n"
-        "$ActualSha = (Get-FileHash -LiteralPath $EntryPy -Algorithm SHA256).Hash.ToLowerInvariant()\n"
-        "if ($ActualSha -ne $ExpectedSha) { throw 'Backup installer copy hash mismatch' }\n"
+        "$py = (Get-Command python -ErrorAction SilentlyContinue)\n"
+        "if (-not $py) { $py = (Get-Command python3 -ErrorAction SilentlyContinue) }\n"
+        "if ($py) {\n"
+        f"    & $py.Source -I -c '{ps_verify}' $BackupDir\n"
+        "    if ($LASTEXITCODE -ne 0) { throw 'Backup installer verification failed' }\n"
+        "}\n"
         "$uv = Get-Command uv -ErrorAction SilentlyContinue\n"
         "if ($uv) {\n"
-        f"    & $uv.Source run --no-project $EntryPy restore --apply --home-dir '{ps_home}' --agents-home '{ps_ahome}' --backup-dir '{ps_bdir}'\n"
+        f"    & $uv.Source run --no-project $EntryPy restore --apply --home-dir '{ps_home}' --agents-home '{ps_ahome}' --backup-dir $BackupDir\n"
+        "} elseif ($py) {\n"
+        f"    & $py.Source -I $EntryPy restore --apply --home-dir '{ps_home}' --agents-home '{ps_ahome}' --backup-dir $BackupDir\n"
         "} else {\n"
-        f"    & python $EntryPy restore --apply --home-dir '{ps_home}' --agents-home '{ps_ahome}' --backup-dir '{ps_bdir}'\n"
+        "    throw 'Neither uv nor python found'\n"
         "}\n"
         "exit $LASTEXITCODE\n"
     )
@@ -243,6 +278,18 @@ def write_restore_artifacts(
 def is_snapshot_complete(backup_dir: Path) -> bool:
     marker = backup_dir / SNAPSHOT_COMPLETE_MARKER
     return marker.is_file() and not marker.is_symlink()
+
+
+def list_incomplete_backups(agents_home: Path) -> List[str]:
+    """D24：列出尚未完成（缺少 SNAPSHOT_COMPLETE）的惰性備份目錄，不自動刪除。"""
+    backups_root = agents_home / "backups"
+    if not backups_root.is_dir() or backups_root.is_symlink():
+        return []
+    incomplete: List[str] = []
+    for p in sorted(backups_root.iterdir()):
+        if p.is_dir() and not p.is_symlink() and p.name.startswith("installer-") and not is_snapshot_complete(p):
+            incomplete.append(str(p))
+    return incomplete
 
 
 def find_latest_backup(agents_home: Path) -> Optional[Path]:
@@ -281,7 +328,6 @@ def _validate_manifest_entry_target(
     target = base / Path(*norm_rel.split("/"))
     assert_no_symlink_components(target, anchor=base)
 
-    # C.2：以實際解析出的 agents_home 與 home_dir 範圍判定，不再依賴字面的 '.agents' 字串
     in_agents_scope = False
     sub_agents_rel = norm_rel
     if scope == "agents_home":
@@ -305,7 +351,6 @@ def _validate_manifest_entry_target(
         elif not is_created_dir:
             if is_protected_rel_path(sub_agents_rel):
                 raise BackupManifestError(f"備份清冊試圖還原或修改受保護路徑: {sub_agents_rel!r}")
-            # 允許還原既有的舊架構檔或白名單檔；但禁止非白名單且受保護的路徑
             if not is_whitelisted_rel_path(sub_agents_rel) and sub_low not in ("scripts/memory_gateway_hub.py",):
                 raise BackupManifestError(f"備份清冊還原路徑不在白名單內: {sub_agents_rel!r}")
     else:
@@ -318,13 +363,31 @@ def _validate_manifest_entry_target(
     return target, low
 
 
+def _load_tx_created_hashes(backup_dir: Path) -> Dict[Tuple[str, str], str]:
+    """D20：從 tx.log 讀取非 payload 新建檔建立當下記錄的雜湊。"""
+    hashes: Dict[Tuple[str, str], str] = {}
+    log_path = backup_dir / "tx.log"
+    if not log_path.is_file() or log_path.is_symlink():
+        return hashes
+    try:
+        raw, _ = read_file_once(log_path, anchor=backup_dir)
+        for line in raw.decode("utf-8", errors="ignore").splitlines():
+            parts = line.strip().split()
+            if len(parts) == 5 and parts[1] == "created_file_hash":
+                _, _, scope, rel, sha = parts
+                hashes[(scope, rel)] = sha
+    except Exception:
+        pass
+    return hashes
+
+
 def load_and_validate_backup_manifest(
     backup_dir: Path,
     *,
     agents_home: Path,
     home_dir: Path,
 ) -> Dict[str, Any]:
-    """D16：確認 SNAPSHOT_COMPLETE 標記、單一檔案清冊自校驗、安裝器副本與備份檔逐檔 SHA256。"""
+    """D16/D21/D22：確認 SNAPSHOT_COMPLETE、清冊自校驗、安裝器入口與所有模組雜湊、備份檔雜湊。"""
     assert_no_symlink_components(backup_dir, anchor=agents_home)
     if not is_snapshot_complete(backup_dir):
         raise BackupManifestError(f"備份快照尚未完成（缺少 {SNAPSHOT_COMPLETE_MARKER}），拒絕使用: {backup_dir}")
@@ -350,7 +413,12 @@ def load_and_validate_backup_manifest(
     if marker_sha != manifest["self_sha256"]:
         raise BackupManifestError("快照完成標記與清冊雜湊不一致，拒絕還原")
 
-    for copy_rel, copy_sha in (manifest.get("installer_copy_files") or {}).items():
+    copy_files = manifest.get("installer_copy_files") or {}
+    entry_name = manifest.get("installer_entry_name")
+    if not isinstance(entry_name, str) or not entry_name or entry_name not in copy_files:
+        raise BackupManifestError("備份清冊缺少有效的 installer_entry_name")
+
+    for copy_rel, copy_sha in copy_files.items():
         norm_copy = normalize_rel_path(str(copy_rel))
         cpath = backup_dir / "installer_copy" / Path(*norm_copy.split("/"))
         try:
@@ -383,18 +451,23 @@ def load_and_validate_backup_manifest(
         )
         validated_restores.append((bak_path, target, expected_bak_sha))
 
+    tx_hashes = _load_tx_created_hashes(backup_dir)
     validated_created_files: List[Tuple[Path, Optional[str]]] = []
     for item in manifest.get("created_files", []):
         if not isinstance(item, dict):
             raise BackupManifestError("備份清冊 created_files 項目格式錯誤")
+        scope = str(item.get("scope", ""))
+        t_rel = str(item.get("target", ""))
         target, _ = _validate_manifest_entry_target(
-            str(item.get("scope", "")),
-            str(item.get("target", "")),
+            scope,
+            t_rel,
             agents_home=agents_home,
             home_dir=home_dir,
             is_created_file=True,
         )
         created_sha = item.get("created_sha256") if isinstance(item.get("created_sha256"), str) else None
+        if created_sha is None:
+            created_sha = tx_hashes.get((scope, normalize_rel_path(t_rel)))
         validated_created_files.append((target, created_sha))
 
     validated_created_dirs: List[Path] = []
@@ -426,7 +499,6 @@ def load_and_validate_backup_manifest(
     return {
         "service_was_installed": bool(manifest.get("service_was_installed", False)),
         "service_was_running": bool(manifest.get("service_was_running", False)),
-        "service_installed_by_tx": bool(manifest.get("service_installed_by_tx", False)),
         "windows_task_xml": manifest.get("windows_task_xml"),
         "restores": validated_restores,
         "created_files": validated_created_files,
@@ -446,7 +518,7 @@ def restore_from_backup(
     restart_service: bool = True,
     port: int = 49210,
 ) -> Dict[str, Any]:
-    """D14/D15/D18：單一還原實作（驗證快照→停新服務→還原檔案與原始服務定義→依雜湊清理新建檔→還原目錄權限→依原狀決定啟動或停止）。"""
+    """D14/D15/D20/D23：單一還原實作（完全依不可變快照還原檔案、服務原狀、新建檔與目錄權限）。"""
     resolved_home = home_dir or agents_home.parent
     validated = load_and_validate_backup_manifest(backup_dir, agents_home=agents_home, home_dir=resolved_home)
     restores: List[Tuple[Path, Path, str]] = validated["restores"]
@@ -455,7 +527,6 @@ def restore_from_backup(
     dir_modes: List[Tuple[Path, int]] = validated["dir_modes"]
     service_was_installed: bool = validated["service_was_installed"]
     service_was_running: bool = validated["service_was_running"]
-    service_installed_by_tx: bool = validated["service_installed_by_tx"]
 
     if not apply:
         return {
@@ -468,7 +539,7 @@ def restore_from_backup(
             "dirs_to_remove": [str(p) for p in created_dirs],
             "will_restore_service": service_was_installed,
             "will_restart_service": service_was_installed and service_was_running,
-            "will_uninstall_new_service": service_installed_by_tx and not service_was_installed,
+            "will_uninstall_new_service": not service_was_installed,
         }
 
     completed_steps: List[str] = []
@@ -481,7 +552,7 @@ def restore_from_backup(
     restarted = False
 
     try:
-        # 1. 停止新服務（若存在管理腳本）
+        # 1. 停止服務（若存在管理腳本）
         if service_runner is not None and (agents_home / "scripts" / "manage_memory_mcp_proxy.py").is_file():
             try:
                 stop_res = service_runner("stop", svc_opts)
@@ -492,16 +563,8 @@ def restore_from_backup(
             except Exception as exc:
                 failed_steps.append(f"stop_service: {exc}")
 
-        # 2. 若原本未註冊服務但本次交易曾進入安裝服務階段，解除新服務註冊
-        tx_file = agents_home / "backups" / "active_transaction.json"
-        tx_installed = False
-        if tx_file.is_file() and not tx_file.is_symlink():
-            try:
-                tx_data = json.loads(read_file_once(tx_file, anchor=agents_home)[0].decode("utf-8"))
-                tx_installed = tx_data.get("state") in ("installing_service", "starting_service", "verifying")
-            except Exception:
-                pass
-        if service_runner is not None and (service_installed_by_tx or tx_installed) and not service_was_installed:
+        # 2. D23：若快照記錄安裝前未註冊服務，只要存在管理腳本即解除註冊（不依賴交易日誌）
+        if service_runner is not None and not service_was_installed:
             if (agents_home / "scripts" / "manage_memory_mcp_proxy.py").is_file():
                 try:
                     un_res = service_runner("uninstall", svc_opts)
@@ -528,17 +591,17 @@ def restore_from_backup(
         if restores and not any(s.startswith("restore_file(") for s in failed_steps):
             completed_steps.append("restore_files")
 
-        # 4. D15：刪除本次新建的檔案（只有在目前內容雜湊等於建立當下記錄的雜湊時才刪除；不一致則保留並列入需人工留意）
-        for cpath, created_sha in created_files:
+        # 4. D20：刪除本次新建的檔案（只有在目前內容雜湊等於預期或記錄雜湊時才刪除；使用者修改則保留並列需人工留意）
+        for cpath, expected_sha in created_files:
             try:
                 if not cpath.exists():
                     continue
-                if not created_sha:
+                if not expected_sha:
                     kept_modified_paths.add(cpath)
                     attention_needed.append({"path": str(cpath), "reason": "缺少建立時雜湊紀錄，保留供人工確認"})
                     continue
                 _, cur_sha = read_file_once(cpath, anchor=resolved_home)
-                if cur_sha != created_sha:
+                if cur_sha != expected_sha:
                     kept_modified_paths.add(cpath)
                     attention_needed.append({"path": str(cpath), "reason": "建立後曾被修改，已保留供人工留意"})
                     continue
@@ -549,7 +612,7 @@ def restore_from_backup(
         if created_files and not any(s.startswith("remove_created_file(") for s in failed_steps):
             completed_steps.append("remove_created_files")
 
-        # 5. 還原目錄權限與移除本次新建的空目錄（D15：非空目錄刪除失敗除非內含故意保留的檔案，否則算回滾未完成）
+        # 5. 還原目錄權限與移除本次新建的空目錄
         for dpath, dmode in dir_modes:
             try:
                 chmod_safe(dpath, dmode, anchor=resolved_home)
@@ -562,14 +625,13 @@ def restore_from_backup(
             if not cdir.exists():
                 continue
             if not rmdir_safe(cdir, anchor=resolved_home):
-                # 若目錄內含有故意保留的需人工留意檔案則略過，否則視為回滾未完成
                 has_kept_inside = any(
                     kp == cdir or cdir in kp.parents for kp in kept_modified_paths
                 )
                 if not has_kept_inside:
                     failed_steps.append(f"remove_created_dir({cdir}): 目錄非空或無法移除")
 
-        # 6. D18：依安裝前快照還原服務狀態（已註冊者已由 restores 還原原始定義，不得再呼叫 install 覆蓋）
+        # 6. D18：依安裝前快照還原服務狀態
         if service_was_installed and service_runner is not None:
             if restart_service and service_was_running:
                 if (agents_home / "scripts" / "manage_memory_mcp_proxy.py").is_file():

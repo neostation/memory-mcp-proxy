@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Optional
 
 DEFAULT_PROXY_PORT = 49210
 PACKAGE_ROOT = Path(__file__).resolve().parent
 INSTALLER_ROOT = PACKAGE_ROOT.parent
+ENTRY_SCRIPT_NAME: Optional[str] = None
 
 
 def read_installer_version() -> str:

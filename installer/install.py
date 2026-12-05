@@ -34,6 +34,9 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import memory_installer  # noqa: E402
+memory_installer.ENTRY_SCRIPT_NAME = Path(__file__).name
+
 from memory_installer import DEFAULT_PROXY_PORT, read_installer_version  # noqa: E402
 from memory_installer.apply import execute_apply  # noqa: E402
 from memory_installer.fs_ops import resolve_checked_path  # noqa: E402
