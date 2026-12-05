@@ -403,7 +403,6 @@ def execute_apply(
         backup_pairs: List[Tuple[Path, Path]] = []
         created_files: List[Path] = []
         try:
-            _write_tx_state(agents_home, backup_dir, state="prepared", mode="repair")
             for target_p, rel_bak in collect_client_write_targets(home_dir, agents_home, selected_clients=selected_clients):
                 if target_p.is_file() and not is_link_or_reparse(target_p):
                     bak = backup_dir / rel_bak
@@ -420,6 +419,7 @@ def execute_apply(
                 home_dir=home_dir,
                 tx_started_at_ns=tx_started_at_ns,
             )
+            _write_tx_state(agents_home, backup_dir, state="prepared", mode="repair")
             _write_tx_state(agents_home, backup_dir, state="applying_clients", mode="repair")
             client_res = apply_clients(
                 home_dir,
