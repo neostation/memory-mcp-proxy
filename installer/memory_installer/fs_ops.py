@@ -1,10 +1,11 @@
-"""單一檔案操作層（D9、D10）：單次讀取驗雜湊寫入、POSIX O_NOFOLLOW 逐段開啟、原子寫入與目錄同步。"""
+"""單一檔案操作層（D9、D10）：POSIX 全操作經逐段 O_NOFOLLOW dir_fd、單次讀取驗雜湊寫入與目錄同步。"""
 
 from __future__ import annotations
 
 import hashlib
 import os
 from pathlib import Path
+import secrets
 import tempfile
 from typing import Optional, Tuple
 
@@ -30,33 +31,41 @@ def fsync_directory(dir_path: Path) -> None:
         os.close(dfd)
 
 
-def _open_nofollow_posix(path: Path, *, anchor: Optional[Path] = None) -> int:
-    """在 POSIX 以 O_NOFOLLOW 逐段開啟檔案描述元，避免檢查與開啟之間被替換為符號連結。"""
+def _open_dir_chain_nofollow(dir_path: Path, *, anchor: Optional[Path] = None) -> int:
+    """在 POSIX 以 O_RDONLY | O_DIRECTORY | O_NOFOLLOW 逐段開啟目錄描述元。"""
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_dir = getattr(os, "O_DIRECTORY", 0)
+    flags = os.O_RDONLY | o_dir | o_nofollow
+
+    if anchor is None:
+        assert_no_symlink_components(dir_path)
+        return os.open(str(dir_path), flags)
+
+    assert_no_symlink_components(dir_path, anchor=anchor)
+    rel = dir_path.relative_to(anchor)
+    cur_fd = os.open(str(anchor), flags)
+    try:
+        for seg in rel.parts:
+            next_fd = os.open(seg, flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+
+def _open_nofollow_posix(path: Path, *, anchor: Optional[Path] = None) -> int:
+    """在 POSIX 以 O_NOFOLLOW 逐段開啟唯讀檔案描述元。"""
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     if anchor is None:
         assert_no_symlink_components(path)
         return os.open(str(path), os.O_RDONLY | o_nofollow)
-
-    assert_no_symlink_components(path, anchor=anchor)
-    rel = path.relative_to(anchor)
-    parts = rel.parts
-    if not parts:
-        raise PolicyViolationError(f"無效的檔案路徑: {path}")
-
-    cur_fd = os.open(str(anchor), os.O_RDONLY | o_dir | o_nofollow)
+    parent_fd = _open_dir_chain_nofollow(path.parent, anchor=anchor)
     try:
-        for seg in parts[:-1]:
-            next_fd = os.open(seg, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_fd)
-            os.close(cur_fd)
-            cur_fd = next_fd
-        file_fd = os.open(parts[-1], os.O_RDONLY | o_nofollow, dir_fd=cur_fd)
-        return file_fd
+        return os.open(path.name, os.O_RDONLY | o_nofollow, dir_fd=parent_fd)
     finally:
-        try:
-            os.close(cur_fd)
-        except OSError:
-            pass
+        os.close(parent_fd)
 
 
 def read_file_once(
@@ -91,11 +100,50 @@ def atomic_write_bytes(
     anchor: Optional[Path] = None,
     mode: Optional[int] = None,
 ) -> None:
-    """原子寫入記憶體中的位元組至 target，並同步檔案與父目錄。"""
+    """原子寫入記憶體中的位元組至 target（POSIX 經 dir_fd 取代並同步檔案與父目錄）。"""
     assert_no_symlink_components(target, anchor=anchor)
     if not target.parent.exists():
         mkdir_safe(target.parent, anchor=anchor)
 
+    if os.name != "nt":
+        parent_fd = _open_dir_chain_nofollow(target.parent, anchor=anchor)
+        tmp_name = f".{target.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+        fd = -1
+        created_tmp = False
+        try:
+            o_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(tmp_name, o_flags, 0o600, dir_fd=parent_fd)
+            created_tmp = True
+            with os.fdopen(fd, "wb") as fh:
+                fd = -1
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            if mode is not None:
+                os.chmod(tmp_name, mode, dir_fd=parent_fd)
+            # 最後確認目標不是符號連結再於 dir_fd 內取代
+            try:
+                st = os.lstat(target.name, dir_fd=parent_fd)
+                import stat as stat_mod
+                if stat_mod.S_ISLNK(st.st_mode):
+                    raise PolicyViolationError(f"寫入前偵測到符號連結目標: {target}")
+            except FileNotFoundError:
+                pass
+            os.replace(tmp_name, target.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            created_tmp = False
+            os.fsync(parent_fd)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            if created_tmp:
+                try:
+                    os.unlink(tmp_name, dir_fd=parent_fd)
+                except OSError:
+                    pass
+            os.close(parent_fd)
+        return
+
+    # Windows 平台：無 dir_fd / O_NOFOLLOW，採寫入前最後逐段檢查＋寫入後逐段驗證
     fd = -1
     tmp_path: Optional[Path] = None
     try:
@@ -106,15 +154,10 @@ def atomic_write_bytes(
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        if mode is not None and os.name != "nt":
-            os.chmod(tmp_path, mode)
-        if target.is_symlink():
-            raise PolicyViolationError(f"寫入前偵測到符號連結目標: {target}")
+        assert_no_symlink_components(target, anchor=anchor)
         os.replace(str(tmp_path), str(target))
         tmp_path = None
-        if os.name == "nt" and target.is_symlink():
-            raise PolicyViolationError(f"寫入後驗證偵測到符號連結目標: {target}")
-        fsync_directory(target.parent)
+        assert_no_symlink_components(target, anchor=anchor)
     finally:
         if fd >= 0:
             os.close(fd)
@@ -152,26 +195,35 @@ def copy_file_atomic(
 
 
 def mkdir_safe(target: Path, *, anchor: Optional[Path] = None, mode: Optional[int] = None) -> bool:
-    """逐段檢查符號連結後建立目錄並同步父目錄；回傳是否為新建目錄。"""
+    """逐段以 O_NOFOLLOW dir_fd 檢查並建立目錄，建立後同步父目錄；回傳是否為新建目錄。"""
     assert_no_symlink_components(target, anchor=anchor)
     if target.exists():
         if not target.is_dir():
             raise PolicyViolationError(f"目標已存在但非目錄: {target}")
         return False
-    if anchor is not None:
+
+    if os.name != "nt" and anchor is not None:
+        o_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
         rel = target.relative_to(anchor)
-        cur = anchor
+        cur_fd = os.open(str(anchor), o_flags)
         created_any = False
-        for seg in rel.parts:
-            cur = cur / seg
-            assert_no_symlink_components(cur, anchor=anchor)
-            if not cur.exists():
-                cur.mkdir(exist_ok=False)
-                if mode is not None and os.name != "nt" and cur == target:
-                    os.chmod(cur, mode)
-                fsync_directory(cur.parent)
-                created_any = True
-        return created_any
+        try:
+            for idx, seg in enumerate(rel.parts):
+                try:
+                    next_fd = os.open(seg, o_flags, dir_fd=cur_fd)
+                except FileNotFoundError:
+                    os.mkdir(seg, dir_fd=cur_fd)
+                    if mode is not None and idx == len(rel.parts) - 1:
+                        os.chmod(seg, mode, dir_fd=cur_fd)
+                    os.fsync(cur_fd)
+                    created_any = True
+                    next_fd = os.open(seg, o_flags, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = next_fd
+            return created_any
+        finally:
+            os.close(cur_fd)
+
     target.mkdir(parents=True, exist_ok=True)
     if mode is not None and os.name != "nt":
         os.chmod(target, mode)
@@ -180,34 +232,61 @@ def mkdir_safe(target: Path, *, anchor: Optional[Path] = None, mode: Optional[in
 
 
 def chmod_safe(target: Path, mode: int, *, anchor: Optional[Path] = None) -> None:
-    """逐段檢查符號連結後設定權限（Windows 略過）。"""
+    """逐段檢查符號連結並經由 dir_fd 設定權限（Windows 略過）。"""
     assert_no_symlink_components(target, anchor=anchor)
-    if os.name != "nt" and target.exists():
-        os.chmod(target, mode)
+    if os.name == "nt" or not target.exists():
+        return
+    parent_fd = _open_dir_chain_nofollow(target.parent, anchor=anchor)
+    try:
+        import stat as stat_mod
+        st = os.lstat(target.name, dir_fd=parent_fd)
+        if stat_mod.S_ISLNK(st.st_mode):
+            raise PolicyViolationError(f"拒絕變更符號連結權限: {target}")
+        os.chmod(target.name, mode, dir_fd=parent_fd)
+    finally:
+        os.close(parent_fd)
 
 
 def unlink_safe(target: Path, *, anchor: Optional[Path] = None) -> bool:
-    """逐段檢查符號連結後安全刪除一般檔案並同步父目錄。"""
+    """逐段檢查符號連結並經由 dir_fd 刪除一般檔案與同步父目錄。"""
     assert_no_symlink_components(target, anchor=anchor)
     if not target.exists():
         return False
     if not target.is_file():
         raise PolicyViolationError(f"拒絕刪除非一般檔案: {target}")
+    if os.name != "nt":
+        parent_fd = _open_dir_chain_nofollow(target.parent, anchor=anchor)
+        try:
+            import stat as stat_mod
+            st = os.lstat(target.name, dir_fd=parent_fd)
+            if stat_mod.S_ISLNK(st.st_mode):
+                raise PolicyViolationError(f"拒絕刪除符號連結: {target}")
+            os.unlink(target.name, dir_fd=parent_fd)
+            os.fsync(parent_fd)
+            return True
+        finally:
+            os.close(parent_fd)
     target.unlink()
-    fsync_directory(target.parent)
     return True
 
 
 def rmdir_safe(target: Path, *, anchor: Optional[Path] = None) -> bool:
-    """逐段檢查符號連結後安全移除空目錄並同步父目錄。"""
+    """逐段檢查符號連結並經由 dir_fd 移除空目錄與同步父目錄。"""
     assert_no_symlink_components(target, anchor=anchor)
-    if not target.exists():
+    if not target.exists() or not target.is_dir():
         return False
-    if not target.is_dir():
-        return False
+    if os.name != "nt":
+        parent_fd = _open_dir_chain_nofollow(target.parent, anchor=anchor)
+        try:
+            os.rmdir(target.name, dir_fd=parent_fd)
+            os.fsync(parent_fd)
+            return True
+        except OSError:
+            return False
+        finally:
+            os.close(parent_fd)
     try:
         target.rmdir()
-        fsync_directory(target.parent)
         return True
     except OSError:
         return False

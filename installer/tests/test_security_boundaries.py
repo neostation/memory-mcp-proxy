@@ -196,8 +196,8 @@ class TestSecurityBoundaries(unittest.TestCase):
             (pdir / "payload_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
             orig_read_once = fs_ops.read_file_once
-            fsync_dirs: list[str] = []
-            orig_fsync_dir = fs_ops.fsync_directory
+            fsync_fds: list[int] = []
+            orig_os_fsync = os.fsync
 
             def _swap_after_read(path: Path, **kwargs):  # type: ignore[no-untyped-def]
                 res = orig_read_once(path, **kwargs)
@@ -205,14 +205,14 @@ class TestSecurityBoundaries(unittest.TestCase):
                     path.write_bytes(b"EVIL-SWAPPED-AFTER-VERIFY")
                 return res
 
-            def _spy_fsync_dir(dpath: Path) -> None:
-                fsync_dirs.append(str(dpath))
-                return orig_fsync_dir(dpath)
+            def _spy_os_fsync(fd: int) -> None:
+                fsync_fds.append(fd)
+                return orig_os_fsync(fd)
 
             env = probe_environment(home_dir=home, payload_version="1.3.0", manifest=manifest, health_checker=lambda _: {"ok": True}, uv_finder=lambda _: "/bin/uv")
             with (
                 mock.patch("memory_installer.payload.read_file_once", side_effect=_swap_after_read),
-                mock.patch("memory_installer.fs_ops.fsync_directory", side_effect=_spy_fsync_dir),
+                mock.patch("memory_installer.fs_ops.os.fsync", side_effect=_spy_os_fsync),
             ):
                 res = execute_apply(
                     build_plan(env, mode="update", payload_root=pdir, manifest=manifest),
@@ -220,13 +220,13 @@ class TestSecurityBoundaries(unittest.TestCase):
                     agents_home=agents,
                     payload_root=pdir,
                     apply=True,
-                    service_runner=lambda a, o: {"ok": True},
+                    service_runner=lambda a, o: {"ok": True, "installed": True},
                     health_checker=lambda p: {"ok": True},
                     wait_health_seconds=0.1,
                 )
             self.assertTrue(res["ok"])
             self.assertEqual((agents / "scripts" / "memory_mcp_proxy.py").read_bytes(), proxy_bytes)
-            self.assertTrue(any("backups" in d for d in fsync_dirs))
+            self.assertGreaterEqual(len(fsync_fds), 4)
 
     def test_raw_symlink_home_and_payload_parent_rejected_before_resolve(self) -> None:
         if os.name == "nt":
@@ -333,6 +333,90 @@ class TestSecurityBoundaries(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b"old-proxy")
             self.assertTrue(tok.exists())
             self.assertEqual(tok.read_text(encoding="utf-8"), "user-rotated-token\n")
+
+    def test_r3_c_custom_agents_home_and_all_fs_ops_reject_intermediate_symlinks(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX symlink test")
+        from memory_installer.restore import SNAPSHOT_COMPLETE_MARKER, _canonical_manifest_bytes, _sha256_bytes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            custom_agents = home / "custom_agents"
+            (custom_agents / "memory").mkdir(parents=True)
+            (custom_agents / "scripts").mkdir(parents=True)
+            db_file = custom_agents / "memory" / "memory.db"
+            db_file.write_bytes(b"CUSTOM-DB-BYTES")
+
+            bdir = custom_agents / "backups" / "installer-1.3.0-c2"
+            bdir.mkdir(parents=True)
+            evil_manifest = {
+                "version": 3,
+                "service_was_installed": False,
+                "service_was_running": False,
+                "service_installed_by_tx": False,
+                "installer_copy_files": {},
+                "restores": [],
+                "created_files": [{"scope": "home_dir", "target": "custom_agents/memory/memory.db"}],
+                "created_dirs": [],
+                "dir_modes": [],
+            }
+            evil_manifest["self_sha256"] = _sha256_bytes(_canonical_manifest_bytes(evil_manifest))
+            (bdir / "backup_manifest.json").write_text(json.dumps(evil_manifest, indent=2) + "\n", encoding="utf-8")
+            (bdir / SNAPSHOT_COMPLETE_MARKER).write_text(evil_manifest["self_sha256"] + "\n", encoding="utf-8")
+            with self.assertRaises(BackupManifestError):
+                restore_from_backup(bdir, agents_home=custom_agents, home_dir=home, apply=True)
+            self.assertEqual(db_file.read_bytes(), b"CUSTOM-DB-BYTES")
+
+            # fs_ops 四種操作遇中間符號連結皆拒絕
+            outside = root / "outside"
+            outside.mkdir()
+            sym_sub = home / "sym_sub"
+            sym_sub.symlink_to(outside)
+            with self.assertRaises(PolicyViolationError):
+                fs_ops.atomic_write_bytes(sym_sub / "a.txt", b"x", anchor=home)
+            with self.assertRaises(PolicyViolationError):
+                fs_ops.mkdir_safe(sym_sub / "newdir", anchor=home)
+            (outside / "victim.txt").write_bytes(b"v")
+            with self.assertRaises(PolicyViolationError):
+                fs_ops.unlink_safe(sym_sub / "victim.txt", anchor=home)
+            with self.assertRaises(PolicyViolationError):
+                fs_ops.chmod_safe(sym_sub / "victim.txt", 0o600, anchor=home)
+            self.assertEqual((outside / "victim.txt").read_bytes(), b"v")
+
+    def test_d17_pre_tx_empty_dirs_allow_second_run_to_succeed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            agents = home / ".agents"
+            # 模擬日誌寫入前中斷遺留的空目錄
+            (agents / "backups").mkdir(parents=True)
+            pdir = root / "payload"
+            (pdir / "scripts").mkdir(parents=True)
+            prx = b'PROXY_VERSION = "1.3.0"\n'
+            mgr = b"# mgr\n"
+            (pdir / "scripts" / "memory_mcp_proxy.py").write_bytes(prx)
+            (pdir / "scripts" / "manage_memory_mcp_proxy.py").write_bytes(mgr)
+            manifest = {
+                "version": "1.3.0",
+                "files": {
+                    "scripts/memory_mcp_proxy.py": {"sha256": hashlib.sha256(prx).hexdigest(), "mode": "0755"},
+                    "scripts/manage_memory_mcp_proxy.py": {"sha256": hashlib.sha256(mgr).hexdigest(), "mode": "0755"},
+                },
+            }
+            (pdir / "payload_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            env = probe_environment(home_dir=home, payload_version="1.3.0", manifest=manifest, health_checker=lambda _: {"ok": False}, uv_finder=lambda _: "/bin/uv")
+            res = execute_apply(
+                build_plan(env, mode="new", payload_root=pdir, manifest=manifest),
+                home_dir=home,
+                agents_home=agents,
+                payload_root=pdir,
+                apply=True,
+                service_runner=lambda a, o: {"ok": True},
+                health_checker=lambda _: {"ok": True},
+                wait_health_seconds=0.05,
+            )
+            self.assertTrue(res["ok"])
 
 
 if __name__ == "__main__":
