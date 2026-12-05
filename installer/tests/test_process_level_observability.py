@@ -712,7 +712,10 @@ class TestProcessLevelObservability(unittest.TestCase):
                 (agents / "scripts").mkdir(parents=True)
                 (agents / "security").mkdir(parents=True)
                 (agents / "scripts" / "memory_mcp_proxy.py").write_text('PROXY_VERSION = "1.3.0"\n', encoding="utf-8")
-                (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text("# mgr\n", encoding="utf-8")
+                (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text(
+                    "#!/usr/bin/env python3\nimport json\nprint(json.dumps({'ok': True}))\n",
+                    encoding="utf-8",
+                )
                 (agents / "security" / "mcp_proxy.token").write_text("tok_repair_win_222\n", encoding="utf-8")
                 (home / ".claude").mkdir()
                 (home / ".claude.json").write_text('{"numStartups": 5}\n', encoding="utf-8")
@@ -721,6 +724,10 @@ class TestProcessLevelObservability(unittest.TestCase):
                 fake_cl = bdir / "claude"
                 fake_cl.write_text("#!/bin/sh\nif [ \"$2\" = \"get\" ]; then exit 1; fi\nexit 0\n", encoding="utf-8")
                 fake_cl.chmod(0o755)
+                fake_uv = bdir / "uv"
+                fake_uv.write_text("#!/bin/sh\nshift 2\nexec python3 \"$@\"\n", encoding="utf-8")
+                fake_uv.chmod(0o755)
+                (bdir / "python3").symlink_to(sys.executable)
                 (home / ".codex").mkdir()
                 (home / ".gemini" / "config").mkdir(parents=True)
                 (home / ".gemini" / "config" / "mcp_config.json").write_text('{"mcpServers": {}}\n', encoding="utf-8")
