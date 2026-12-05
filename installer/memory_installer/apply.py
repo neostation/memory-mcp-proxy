@@ -1,4 +1,4 @@
-"""套用執行模組（D3 獨佔備份、D4 交易日誌與中斷復原、D5 完整回滾與結束碼）。"""
+"""套用執行模組（D11 信任模型、D12 完整狀態快照、D13 交易範圍與回滾）。"""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from .fs_ops import (
     mkdir_safe,
     read_file_once,
     resolve_checked_path,
+    rmdir_safe,
     unlink_safe,
 )
 from .payload import load_and_verify_payload_buffers
@@ -27,6 +28,7 @@ from .policy import assert_no_symlink_components, validate_managed_rel_path
 from .probe import default_health_checker
 from .redact import redact_external_output, redact_mapping, redact_text
 from .restore import (
+    BackupManifestError,
     create_exclusive_backup_dir,
     find_latest_backup,
     restore_from_backup,
@@ -47,13 +49,14 @@ def active_tx_path(agents_home: Path) -> Path:
 
 
 def check_uncommitted_transaction(agents_home: Path) -> Optional[Dict[str, Any]]:
-    """檢查是否存在未提交的交易日誌。"""
+    """檢查是否存在未提交的交易日誌（僅讀取日誌，不讀取 token）。"""
     tx_file = active_tx_path(agents_home)
     if not tx_file.is_file() or tx_file.is_symlink():
         return None
     try:
-        data = json.loads(tx_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        raw, _ = read_file_once(tx_file, anchor=agents_home)
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, Exception):
         return {"state": "corrupted", "tx_file": str(tx_file)}
     if isinstance(data, dict) and data.get("state") not in ("committed", "rolled_back"):
         return data
@@ -92,17 +95,20 @@ def _clear_active_tx(agents_home: Path) -> None:
 
 
 def default_service_runner(action: str, opts: Dict[str, Any]) -> Dict[str, Any]:
-    """呼叫 <agents_home>/scripts/manage_memory_mcp_proxy.py 執行服務控制。"""
+    """呼叫 <agents_home>/scripts/manage_memory_mcp_proxy.py 執行服務控制（D7 支援 --python 傳遞）。"""
     agents_home = Path(opts["agents_home"])
     mgr = agents_home / "scripts" / "manage_memory_mcp_proxy.py"
     if not mgr.is_file() or mgr.is_symlink():
         return {"ok": False, "error": f"找不到服務管理腳本: {mgr}"}
 
-    cmd = [sys.executable, str(mgr), action, "--agents-home", str(agents_home)]
+    python_exe = str(opts.get("python_exe") or sys.executable)
+    cmd = [python_exe, str(mgr), action, "--agents-home", str(agents_home)]
     if opts.get("home_dir"):
         cmd.extend(["--home-dir", str(opts["home_dir"])])
     if opts.get("port") and action in ("install", "start", "restart", "status", "health"):
         cmd.extend(["--port", str(opts["port"])])
+    if opts.get("python_exe") and action in ("install", "start", "restart"):
+        cmd.extend(["--python", str(opts["python_exe"])])
 
     proc = subprocess.run(
         cmd,
@@ -147,6 +153,26 @@ def wait_for_health(
         time.sleep(min(poll_interval, max(0.01, deadline - time.monotonic())))
 
 
+def _detect_service_registered(
+    home_dir: Path,
+    agents_home: Path,
+    svc_opts: Dict[str, Any],
+    runner: Callable[[str, Dict[str, Any]], Dict[str, Any]],
+) -> Tuple[bool, Optional[Path]]:
+    """依平台啟動項或服務查詢判定安裝前服務是否已註冊（不以管理腳本存在推定）。"""
+    plist = home_dir / "Library" / "LaunchAgents" / "com.agents.memory-mcp-proxy.plist"
+    if plist.is_file() and not plist.is_symlink():
+        return True, plist
+    if (agents_home / "scripts" / "manage_memory_mcp_proxy.py").is_file():
+        try:
+            st = runner("status", svc_opts)
+            if isinstance(st, dict) and (st.get("registered") or st.get("plist_exists") or st.get("task_exists") or st.get("running")):
+                return True, (plist if plist.is_file() else None)
+        except Exception:
+            pass
+    return False, None
+
+
 def execute_apply(
     plan: Dict[str, Any],
     *,
@@ -157,6 +183,7 @@ def execute_apply(
     backup_override: Optional[Path] = None,
     port: int = 49210,
     wait_health_seconds: float = 10.0,
+    python_exe: Optional[Path] = None,
     selected_clients: Optional[Sequence[str]] = None,
     service_runner: Optional[Callable[[str, Dict[str, Any]], Dict[str, Any]]] = None,
     health_checker: Optional[Callable[[int], Dict[str, Any]]] = None,
@@ -171,7 +198,14 @@ def execute_apply(
 
     if not apply:
         if mode == "restore":
-            target_backup = backup_override or find_latest_backup(agents_home)
+            uncommitted = check_uncommitted_transaction(agents_home)
+            target_backup = backup_override
+            if target_backup is None and uncommitted and isinstance(uncommitted.get("backup_dir"), str):
+                cand = Path(uncommitted["backup_dir"])
+                if cand.is_dir():
+                    target_backup = cand
+            if target_backup is None:
+                target_backup = find_latest_backup(agents_home)
             if target_backup is None:
                 return {"ok": True, "mode": "restore", "applied": False, "dry_run": True, "exit_code": 0, "status": "no_backup_found"}
             preview = restore_from_backup(
@@ -181,7 +215,7 @@ def execute_apply(
                 apply=False,
                 port=port,
             )
-            return redact_mapping({"ok": True, "mode": "restore", "applied": False, "dry_run": True, "exit_code": 0, "restore_preview": preview})
+            return {"ok": True, "mode": "restore", "applied": False, "dry_run": True, "exit_code": 0, "restore_preview": preview}
         return {
             "ok": True,
             "mode": mode,
@@ -192,14 +226,14 @@ def execute_apply(
         }
 
     if mode == "indeterminate":
-        return redact_mapping({
+        return {
             "ok": False,
             "mode": "indeterminate",
             "applied": False,
             "exit_code": 2,
             "error": "無法判定環境狀態，請檢視原因並明確指定模式（例如 update、repair 或 restore）",
             "reasons": plan.get("indeterminate_reasons", []),
-        })
+        }
 
     if mode == "ok":
         return {
@@ -212,24 +246,57 @@ def execute_apply(
         }
 
     if mode == "restore":
-        target_backup = backup_override or find_latest_backup(agents_home)
+        uncommitted = check_uncommitted_transaction(agents_home)
+        target_backup = backup_override
+        if target_backup is None and uncommitted is not None:
+            bdir_raw = uncommitted.get("backup_dir")
+            if not isinstance(bdir_raw, str) or not Path(bdir_raw).is_dir():
+                return redact_mapping({
+                    "ok": False,
+                    "mode": "restore",
+                    "exit_code": 3,
+                    "error": "未提交交易日誌指向的備份目錄遺失或無效，請人工檢查",
+                    "uncommitted_transaction": uncommitted,
+                }, agents_home=agents_home)
+            target_backup = Path(bdir_raw)
+        if target_backup is None:
+            target_backup = find_latest_backup(agents_home)
         if target_backup is None:
             return {"ok": False, "mode": "restore", "exit_code": 2, "error": "找不到可用的備份目錄"}
-        res = restore_from_backup(
-            target_backup,
-            agents_home=agents_home,
-            home_dir=home_dir,
-            apply=True,
-            service_runner=runner,
-            health_checker=checker,
-            restart_service=True,
-            port=port,
-        )
+        try:
+            res = restore_from_backup(
+                target_backup,
+                agents_home=agents_home,
+                home_dir=home_dir,
+                apply=True,
+                service_runner=runner,
+                health_checker=checker,
+                restart_service=True,
+                port=port,
+            )
+        except BackupManifestError as exc:
+            return redact_mapping({
+                "ok": False,
+                "mode": "restore",
+                "applied": False,
+                "rollback_incomplete": True,
+                "exit_code": 3,
+                "error": f"回滾未完成（備份清冊驗證失敗）: {exc}",
+            }, agents_home=agents_home)
+        except Exception as exc:
+            return redact_mapping({
+                "ok": False,
+                "mode": "restore",
+                "applied": False,
+                "rollback_incomplete": True,
+                "exit_code": 3,
+                "error": f"回滾未完成: {exc}",
+            }, agents_home=agents_home)
         if res.get("ok"):
             _clear_active_tx(agents_home)
-        return redact_mapping(res)
+        return redact_mapping(res, agents_home=agents_home)
 
-    # 任何寫入模式前：檢查是否有未提交的交易日誌（D4）
+    # 任何寫入模式前：檢查是否有未提交的交易日誌（D13）
     uncommitted = check_uncommitted_transaction(agents_home)
     if uncommitted is not None:
         bdir_str = uncommitted.get("backup_dir")
@@ -253,23 +320,12 @@ def execute_apply(
             "error": "上次安裝被中斷，請先改用 restore 模式還原後再繼續",
             "uncommitted_transaction": uncommitted,
             "restore_preview": restore_preview,
-        })
+        }, agents_home=agents_home)
 
-    # 前置檢查（D1、D2、磁碟空間）
     assert_no_symlink_components(agents_home, anchor=home_dir)
 
     if mode == "repair":
         selected = set(selected_clients) if selected_clients else set(KNOWN_CLIENTS)
-        backup_dir = create_exclusive_backup_dir(agents_home / "backups", str(plan.get("version", "1.3.0")), anchor=home_dir)
-        backup_pairs: List[Tuple[Path, Path]] = []
-        created_files: List[Path] = []
-
-        def _backup_client(target: Path, rel_name: str) -> None:
-            if target.is_file() and not target.is_symlink():
-                bak = backup_dir / rel_name
-                copy_file_atomic(target, bak, src_anchor=home_dir, dst_anchor=backup_dir)
-                backup_pairs.append((bak, target))
-
         for name, dotdir, inst_name in CLIENT_INSTRUCTION_MAP:
             if name not in selected:
                 continue
@@ -277,21 +333,33 @@ def execute_apply(
             if cdir.is_dir() and not cdir.is_symlink():
                 inst_file = cdir / inst_name
                 if inst_file.is_symlink():
-                    return redact_mapping({"ok": False, "mode": "repair", "exit_code": 2, "error": f"拒絕符號連結客戶端指令檔: {inst_file}"})
-                if inst_file.is_file():
-                    _backup_client(inst_file, f"clients/{name}_{inst_name}")
-                else:
-                    created_files.append(inst_file)
+                    return redact_mapping({"ok": False, "mode": "repair", "exit_code": 2, "error": f"拒絕符號連結客戶端指令檔: {inst_file}"}, agents_home=agents_home)
 
-        restore_info = write_restore_artifacts(
-            backup_dir,
-            backup_pairs=backup_pairs,
-            created_files=created_files,
-            agents_home=agents_home,
-            home_dir=home_dir,
-        )
-        _write_tx_state(agents_home, backup_dir, state="prepared", mode="repair")
+        backup_dir = create_exclusive_backup_dir(agents_home / "backups", str(plan.get("version", "1.3.0")), anchor=home_dir)
+        backup_pairs: List[Tuple[Path, Path]] = []
+        created_files: List[Path] = []
         try:
+            _write_tx_state(agents_home, backup_dir, state="prepared", mode="repair")
+            for name, dotdir, inst_name in CLIENT_INSTRUCTION_MAP:
+                if name not in selected:
+                    continue
+                cdir = home_dir / dotdir
+                if cdir.is_dir() and not cdir.is_symlink():
+                    inst_file = cdir / inst_name
+                    if inst_file.is_file():
+                        bak = backup_dir / "clients" / f"{name}_{inst_name}"
+                        copy_file_atomic(inst_file, bak, src_anchor=home_dir, dst_anchor=backup_dir)
+                        backup_pairs.append((bak, inst_file))
+                    else:
+                        created_files.append(inst_file)
+
+            restore_info = write_restore_artifacts(
+                backup_dir,
+                backup_pairs=backup_pairs,
+                created_files=created_files,
+                agents_home=agents_home,
+                home_dir=home_dir,
+            )
             _write_tx_state(agents_home, backup_dir, state="applying_clients", mode="repair")
             client_res = apply_clients(
                 home_dir,
@@ -311,15 +379,18 @@ def execute_apply(
                 "clients": client_res,
                 "clients_note": "客戶端接線尚未檢查（屬 INST-02 範圍）",
                 "restore": restore_info,
-            })
+            }, agents_home=agents_home)
         except Exception as exc:
-            rb = restore_from_backup(
-                backup_dir,
-                agents_home=agents_home,
-                home_dir=home_dir,
-                apply=True,
-                restart_service=False,
-            )
+            try:
+                rb = restore_from_backup(
+                    backup_dir,
+                    agents_home=agents_home,
+                    home_dir=home_dir,
+                    apply=True,
+                    restart_service=False,
+                )
+            except Exception as rb_exc:
+                rb = {"ok": False, "rollback_incomplete": True, "error": str(rb_exc)}
             if rb.get("ok"):
                 _write_tx_state(agents_home, backup_dir, state="rolled_back", mode="repair")
                 _clear_active_tx(agents_home)
@@ -331,7 +402,6 @@ def execute_apply(
                     "exit_code": 1,
                     "error": redact_text(str(exc), agents_home=agents_home),
                     "rollback": rb,
-                    "restore": restore_info,
                 }, agents_home=agents_home)
             return redact_mapping({
                 "ok": False,
@@ -342,7 +412,6 @@ def execute_apply(
                 "exit_code": 3,
                 "error": redact_text(f"回滾未完成: {exc}", agents_home=agents_home),
                 "rollback": rb,
-                "restore": restore_info,
             }, agents_home=agents_home)
 
     # mode in ("new", "upgrade", "update")
@@ -355,7 +424,6 @@ def execute_apply(
     if shutil.disk_usage(usage_target).free < MIN_REQUIRED_FREE_BYTES:
         return {"ok": False, "mode": mode, "exit_code": 2, "error": "磁碟可用空間不足（至少需 10 MiB）"}
 
-    # 1. 建立目錄骨架（追蹤本次新建的目錄以便回滾清理）
     skeleton_dirs = (
         agents_home,
         agents_home / "memory",
@@ -367,81 +435,129 @@ def execute_apply(
         agents_home / "security",
         agents_home / "backups",
     )
-    created_dirs: List[Path] = []
     for d in skeleton_dirs:
-        if mkdir_safe(d, anchor=home_dir):
-            created_dirs.append(d)
+        assert_no_symlink_components(d, anchor=home_dir)
 
-    chmod_safe(agents_home / "conf", 0o700, anchor=home_dir)
-    chmod_safe(agents_home / "security", 0o700, anchor=home_dir)
+    # D13：唯一允許在交易日誌之前的副作用就是建立備份目錄本身
+    agents_existed_before = agents_home.exists()
+    backups_root_existed_before = (agents_home / "backups").exists()
+    dir_modes_before: List[Tuple[Path, int]] = []
+    if os.name != "nt":
+        for d in skeleton_dirs:
+            if d.is_dir() and not d.is_symlink():
+                dir_modes_before.append((d, d.lstat().st_mode & 0o777))
 
-    # 2. 事前備份與還原腳本（在停服務與寫入之前完成！）
     backup_dir = create_exclusive_backup_dir(agents_home / "backups", str(manifest.get("version", "1.3.0")), anchor=home_dir)
+    created_dirs: List[Path] = []
+    if not agents_existed_before:
+        created_dirs.append(agents_home)
+    if not backups_root_existed_before:
+        created_dirs.append(agents_home / "backups")
+
     backup_pairs: List[Tuple[Path, Path]] = []
     created_files: List[Path] = []
-    service_was_installed = (agents_home / "scripts" / "manage_memory_mcp_proxy.py").is_file()
+    svc_opts: Dict[str, Any] = {"agents_home": agents_home, "home_dir": home_dir, "port": port}
+    if python_exe is not None:
+        svc_opts["python_exe"] = str(python_exe)
 
-    def _backup_if_exists(target: Path, rel_name: str) -> None:
-        if target.is_file() and not target.is_symlink():
-            bak = backup_dir / rel_name
-            copy_file_atomic(target, bak, src_anchor=home_dir, dst_anchor=backup_dir)
-            backup_pairs.append((bak, target))
-
-    files_meta: Dict[str, Dict[str, Any]] = manifest["files"]
-    for rel in sorted(files_meta.keys()):
-        norm_rel = validate_managed_rel_path(rel)
-        dst = agents_home / Path(*norm_rel.split("/"))
-        assert_no_symlink_components(dst, anchor=home_dir)
-        if dst.is_file():
-            _backup_if_exists(dst, norm_rel)
-        else:
-            created_files.append(dst)
-
-    manifest_dst = agents_home / "scripts" / "payload_manifest.json"
-    if manifest_dst.is_file():
-        _backup_if_exists(manifest_dst, "scripts/payload_manifest.json")
-    else:
-        created_files.append(manifest_dst)
-
-    policy_path = agents_home / "memory" / "privacy_policy.json"
-    policy_existed = policy_path.exists()
-    if not policy_existed:
-        created_files.append(policy_path)
-
-    token_path = agents_home / "security" / "mcp_proxy.token"
-    token_existed = token_path.exists()
-    if not token_existed:
-        created_files.append(token_path)
-
-    legacy_hub = agents_home / "scripts" / "memory_gateway_hub.py"
-    if legacy_hub.is_file() and not legacy_hub.is_symlink():
-        _backup_if_exists(legacy_hub, "scripts/memory_gateway_hub.py")
-
-    for raw_as in plan.get("autostart_to_disable", []):
-        ap = Path(raw_as)
-        if ap.is_file() and not ap.is_symlink():
-            _backup_if_exists(ap, f"autostart/{ap.name}")
-
-    restore_info = write_restore_artifacts(
-        backup_dir,
-        backup_pairs=backup_pairs,
-        created_files=created_files,
-        created_dirs=created_dirs,
-        agents_home=agents_home,
-        home_dir=home_dir,
-        service_was_installed=service_was_installed,
-        service_installed_by_tx=False,
-    )
-
-    # 3. 寫入第一筆交易日誌（僅在備份與還原腳本都同步完成後）
-    _write_tx_state(agents_home, backup_dir, state="prepared", mode=mode)
-
-    svc_opts = {"agents_home": agents_home, "home_dir": home_dir, "port": port}
-    autostart_removed: List[str] = []
-
+    # D12/D13：擷取安裝前狀態快照並建立備份與還原腳本，全部同步到磁碟後才寫第一筆交易日誌
     try:
-        # 4. 停服務（在備份與日誌完成之後；失敗立即中止不做任何寫入）
-        if mode in ("upgrade", "update") and service_was_installed:
+        service_was_installed, plist_path = _detect_service_registered(home_dir, agents_home, svc_opts, runner)
+        service_was_running = bool(checker(port).get("ok")) if service_was_installed else False
+
+        def _backup_if_exists(target: Path, rel_name: str, *, src_anchor: Path = home_dir) -> None:
+            if target.is_file() and not target.is_symlink():
+                bak = backup_dir / rel_name
+                copy_file_atomic(target, bak, src_anchor=src_anchor, dst_anchor=backup_dir)
+                backup_pairs.append((bak, target))
+
+        if plist_path is not None:
+            _backup_if_exists(plist_path, f"service/{plist_path.name}")
+
+        files_meta: Dict[str, Dict[str, Any]] = manifest["files"]
+        for rel in sorted(files_meta.keys()):
+            norm_rel = validate_managed_rel_path(rel)
+            dst = agents_home / Path(*norm_rel.split("/"))
+            assert_no_symlink_components(dst, anchor=home_dir)
+            if dst.is_file():
+                _backup_if_exists(dst, norm_rel)
+            else:
+                created_files.append(dst)
+
+        manifest_dst = agents_home / "scripts" / "payload_manifest.json"
+        if manifest_dst.is_file():
+            _backup_if_exists(manifest_dst, "scripts/payload_manifest.json")
+        else:
+            created_files.append(manifest_dst)
+
+        policy_path = agents_home / "memory" / "privacy_policy.json"
+        policy_existed = policy_path.exists()
+        if not policy_existed:
+            created_files.append(policy_path)
+
+        token_path = agents_home / "security" / "mcp_proxy.token"
+        token_existed = token_path.exists()
+        if not token_existed:
+            created_files.append(token_path)
+
+        legacy_hub = agents_home / "scripts" / "memory_gateway_hub.py"
+        if legacy_hub.is_file() and not legacy_hub.is_symlink():
+            _backup_if_exists(legacy_hub, "scripts/memory_gateway_hub.py")
+
+        for raw_as in plan.get("autostart_to_disable", []):
+            ap = Path(raw_as)
+            if ap.is_file() and not ap.is_symlink():
+                _backup_if_exists(ap, f"autostart/{ap.name}")
+
+        selected = set(selected_clients) if selected_clients else set(KNOWN_CLIENTS)
+        for name, dotdir, inst_name in CLIENT_INSTRUCTION_MAP:
+            if name not in selected:
+                continue
+            cdir = home_dir / dotdir
+            if cdir.is_dir() and not cdir.is_symlink():
+                inst_file = cdir / inst_name
+                if inst_file.is_file() and not inst_file.is_symlink():
+                    _backup_if_exists(inst_file, f"clients/{name}_{inst_name}")
+                elif not inst_file.exists():
+                    created_files.append(inst_file)
+
+        restore_info = write_restore_artifacts(
+            backup_dir,
+            backup_pairs=backup_pairs,
+            created_files=created_files,
+            created_dirs=created_dirs,
+            dir_modes=dir_modes_before,
+            agents_home=agents_home,
+            home_dir=home_dir,
+            service_was_installed=service_was_installed,
+            service_was_running=service_was_running,
+            service_installed_by_tx=False,
+        )
+        _write_tx_state(agents_home, backup_dir, state="prepared", mode=mode)
+
+        # 全部副作用皆在交易日誌之後執行：建目錄、改權限、停服務、套用、服務、健康檢查、客戶端
+        _write_tx_state(agents_home, backup_dir, state="creating_dirs", mode=mode)
+        for d in skeleton_dirs:
+            if d not in created_dirs and mkdir_safe(d, anchor=home_dir):
+                created_dirs.append(d)
+        chmod_safe(agents_home / "conf", 0o700, anchor=home_dir)
+        chmod_safe(agents_home / "security", 0o700, anchor=home_dir)
+
+        restore_info = write_restore_artifacts(
+            backup_dir,
+            backup_pairs=backup_pairs,
+            created_files=created_files,
+            created_dirs=created_dirs,
+            dir_modes=dir_modes_before,
+            agents_home=agents_home,
+            home_dir=home_dir,
+            service_was_installed=service_was_installed,
+            service_was_running=service_was_running,
+            service_installed_by_tx=False,
+        )
+        _write_tx_state(agents_home, backup_dir, state="prepared", mode=mode)
+
+        if service_was_installed and service_was_running:
             _write_tx_state(agents_home, backup_dir, state="stopping_service", mode=mode)
             stop_res = runner("stop", svc_opts)
             if not stop_res.get("ok"):
@@ -450,7 +566,6 @@ def execute_apply(
         if fault_hook:
             fault_hook("before_write")
 
-        # 5. 原子寫入 payload（使用記憶體中已驗證雜湊的同一份位元組，不再從磁碟重讀）
         _write_tx_state(agents_home, backup_dir, state="applying_files", mode=mode)
         for rel, meta in files_meta.items():
             norm_rel = validate_managed_rel_path(rel)
@@ -473,6 +588,7 @@ def execute_apply(
                 mode=0o644,
             )
 
+        autostart_removed: List[str] = []
         for raw_as in plan.get("autostart_to_disable", []):
             ap = Path(raw_as)
             if ap.is_file() and not ap.is_symlink():
@@ -482,7 +598,6 @@ def execute_apply(
         if fault_hook:
             fault_hook("after_write")
 
-        # 6. ensure-token -> install -> start -> health
         _write_tx_state(agents_home, backup_dir, state="installing_service", mode=mode)
         tok_res = runner("ensure-token", svc_opts)
         if not tok_res.get("ok"):
@@ -493,9 +608,11 @@ def execute_apply(
             backup_pairs=backup_pairs,
             created_files=created_files,
             created_dirs=created_dirs,
+            dir_modes=dir_modes_before,
             agents_home=agents_home,
             home_dir=home_dir,
             service_was_installed=service_was_installed,
+            service_was_running=service_was_running,
             service_installed_by_tx=True,
         )
         inst_res = runner("install", svc_opts)
@@ -524,8 +641,6 @@ def execute_apply(
             home_dir,
             agents_home,
             apply=True,
-            backup_fn=_backup_if_exists,
-            created_fn=lambda p: created_files.append(p),
             selected_clients=selected_clients,
         )
 
@@ -534,9 +649,11 @@ def execute_apply(
             backup_pairs=backup_pairs,
             created_files=created_files,
             created_dirs=created_dirs,
+            dir_modes=dir_modes_before,
             agents_home=agents_home,
             home_dir=home_dir,
             service_was_installed=service_was_installed,
+            service_was_running=service_was_running,
             service_installed_by_tx=True,
         )
         _write_tx_state(agents_home, backup_dir, state="committed", mode=mode)
@@ -554,18 +671,22 @@ def execute_apply(
             "health": health,
             "clients": client_res,
             "restore": restore_info,
-        })
+        }, agents_home=agents_home)
     except Exception as exc:
-        rollback_res = restore_from_backup(
-            backup_dir,
-            agents_home=agents_home,
-            home_dir=home_dir,
-            apply=True,
-            service_runner=runner,
-            health_checker=checker,
-            restart_service=True,
-            port=port,
-        )
+        try:
+            rollback_res = restore_from_backup(
+                backup_dir,
+                agents_home=agents_home,
+                home_dir=home_dir,
+                apply=True,
+                service_runner=runner,
+                health_checker=checker,
+                restart_service=True,
+                port=port,
+            )
+        except Exception as rb_exc:
+            rollback_res = {"ok": False, "rollback_incomplete": True, "error": str(rb_exc)}
+
         if rollback_res.get("ok"):
             _write_tx_state(agents_home, backup_dir, state="rolled_back", mode=mode)
             _clear_active_tx(agents_home)
@@ -576,10 +697,10 @@ def execute_apply(
                 "rolled_back": True,
                 "rollback_incomplete": False,
                 "exit_code": 1,
-                "error": redact_text(str(exc)),
+                "error": redact_text(str(exc), agents_home=agents_home),
                 "rollback": rollback_res,
-                "restore": restore_info,
-            })
+                "restore": restore_info if "restore_info" in locals() else None,
+            }, agents_home=agents_home)
         return redact_mapping({
             "ok": False,
             "mode": mode,
@@ -587,7 +708,7 @@ def execute_apply(
             "rolled_back": False,
             "rollback_incomplete": True,
             "exit_code": 3,
-            "error": redact_text(f"回滾未完成: {exc}"),
+            "error": redact_text(f"回滾未完成: {exc}", agents_home=agents_home),
             "rollback": rollback_res,
-            "restore": restore_info,
-        })
+            "restore": restore_info if "restore_info" in locals() else None,
+        }, agents_home=agents_home)

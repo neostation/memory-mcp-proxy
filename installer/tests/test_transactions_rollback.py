@@ -66,11 +66,13 @@ class TestTransactionsAndRollback(unittest.TestCase):
 
             # start 永遠失敗（包含回滾時重啟舊版也失敗）
             def _always_fail_start(action: str, opts: Dict[str, Any]) -> Dict[str, Any]:
+                if action == "status":
+                    return {"ok": True, "registered": True, "running": True}
                 if action == "start":
                     return {"ok": False, "error": "service daemon crashed"}
                 return {"ok": True}
 
-            env = probe_environment(home_dir=home, payload_version="1.3.0", health_checker=lambda _: {"ok": False}, uv_finder=lambda _: "/bin/uv")
+            env = probe_environment(home_dir=home, payload_version="1.3.0", health_checker=lambda _: {"ok": True}, uv_finder=lambda _: "/bin/uv")
             res = execute_apply(
                 build_plan(env, payload_root=payload, manifest=manifest),
                 home_dir=home,
@@ -78,7 +80,7 @@ class TestTransactionsAndRollback(unittest.TestCase):
                 payload_root=payload,
                 apply=True,
                 service_runner=_always_fail_start,
-                health_checker=lambda _: {"ok": False},
+                health_checker=lambda _: {"ok": True},
             )
             self.assertFalse(res["ok"])
             self.assertFalse(res["rolled_back"])
@@ -147,11 +149,15 @@ class TestTransactionsAndRollback(unittest.TestCase):
         if os.name == "nt":
             self.skipTest("POSIX SIGKILL test")
 
-        # 替身 manage_memory_mcp_proxy.py：依計數器在第 N 次呼叫時對父行程送出 SIGKILL
+        # 替身 manage_memory_mcp_proxy.py：status 只回報狀態；其餘動作依計數器在第 N 次呼叫時對父行程送出 SIGKILL
         killer_mgr = (
             "#!/usr/bin/env python3\n"
             "import json, os, signal, sys\n"
             "from pathlib import Path\n"
+            "action = sys.argv[1]\n"
+            "if action == 'status':\n"
+            "    print(json.dumps({'ok': True, 'registered': True, 'running': True}))\n"
+            "    sys.exit(0)\n"
             "cnt_file = Path(os.environ['TEST_CALL_COUNT_FILE'])\n"
             "kill_on = int(os.environ.get('TEST_KILL_ON_CALL', '0'))\n"
             "n = int(cnt_file.read_text()) + 1 if cnt_file.exists() else 1\n"
@@ -265,6 +271,71 @@ class TestTransactionsAndRollback(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_snapshot_rollback_for_three_service_starting_states(self) -> None:
+        for state_name, was_reg, was_run in (
+            ("unregistered", False, False),
+            ("registered_stopped", True, False),
+            ("registered_running", True, True),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                home = root / "home"
+                agents = home / ".agents"
+                (agents / "scripts").mkdir(parents=True)
+                (agents / "conf").mkdir(parents=True)
+                if os.name != "nt":
+                    os.chmod(agents / "conf", 0o750)
+                old_proxy = 'PROXY_VERSION = "1.2.0"\n'
+                (agents / "scripts" / "memory_mcp_proxy.py").write_text(old_proxy, encoding="utf-8")
+                (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text("# old mgr\n", encoding="utf-8")
+                payload = _make_payload(root, version="1.3.0")
+                manifest = load_and_verify_manifest(payload)
+
+                calls: list[str] = []
+                state = {"registered": was_reg, "running": was_run}
+
+                def _runner(action: str, opts: Dict[str, Any]) -> Dict[str, Any]:
+                    calls.append(action)
+                    if action == "status":
+                        return {"ok": True, "registered": state["registered"], "running": state["running"]}
+                    if action == "install":
+                        state["registered"] = True
+                    elif action == "uninstall":
+                        state["registered"] = False
+                        state["running"] = False
+                    elif action == "stop":
+                        state["running"] = False
+                    elif action == "start":
+                        state["running"] = True
+                    return {"ok": True}
+
+                def _health(port: int) -> Dict[str, Any]:
+                    # 僅在第一輪新服務啟動後回報不健康以觸發回滾；回滾後回報健康
+                    install_count = len([c for c in calls if c == "install"])
+                    start_count = len([c for c in calls if c == "start"])
+                    if install_count == 1 and start_count == 1 and state["running"]:
+                        return {"ok": False, "error": "new version unhealthy"}
+                    return {"ok": state["running"]}
+
+                env = probe_environment(home_dir=home, payload_version="1.3.0", health_checker=lambda _: {"ok": was_run}, uv_finder=lambda _: "/bin/uv")
+                res = execute_apply(
+                    build_plan(env, mode="update", payload_root=payload, manifest=manifest),
+                    home_dir=home,
+                    agents_home=agents,
+                    payload_root=payload,
+                    apply=True,
+                    service_runner=_runner,
+                    health_checker=_health,
+                    wait_health_seconds=0.05,
+                )
+                self.assertFalse(res["ok"], state_name)
+                self.assertTrue(res["rolled_back"], state_name)
+                self.assertEqual(state["registered"], was_reg, state_name)
+                self.assertEqual(state["running"], was_run, state_name)
+                self.assertEqual((agents / "scripts" / "memory_mcp_proxy.py").read_text(encoding="utf-8"), old_proxy)
+                if os.name != "nt":
+                    self.assertEqual((agents / "conf").lstat().st_mode & 0o777, 0o750)
 
 
 if __name__ == "__main__":
