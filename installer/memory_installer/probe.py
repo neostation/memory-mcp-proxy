@@ -36,6 +36,11 @@ def is_version_older(installed: str, target: str) -> bool:
     return _parse_version_tuple(installed) < _parse_version_tuple(target)
 
 
+def is_version_newer(installed: str, target: str) -> bool:
+    """若 installed > target 回傳 True（疑似降版）。"""
+    return _parse_version_tuple(installed) > _parse_version_tuple(target)
+
+
 def find_uv_binary(home_dir: Path, *, is_windows: Optional[bool] = None) -> Optional[str]:
     """尋找 uv 執行檔路徑，找不到回傳 None。"""
     win = (os.name == "nt") if is_windows is None else is_windows
@@ -196,6 +201,11 @@ def probe_environment(
         indeterminate_reasons.append("無法解析已安裝的 PROXY_VERSION")
     elif payload_version and is_version_older(installed_proxy_version, payload_version):
         recommended_mode = "update"
+    elif payload_version and is_version_newer(installed_proxy_version, payload_version):
+        recommended_mode = "indeterminate"
+        indeterminate_reasons.append(
+            f"已安裝版本（{installed_proxy_version}）高於清冊版本（{payload_version}），疑似降版，無法自動判定"
+        )
     elif not proxy_health.get("ok"):
         recommended_mode = "indeterminate"
         indeterminate_reasons.append("Proxy 健康檢查未通過")
@@ -242,4 +252,5 @@ def probe_environment(
         "recommended_mode": recommended_mode,
         "indeterminate_reasons": indeterminate_reasons,
     }
-    return redact_mapping(result, agents_home=ahome)
+    # N1：預覽／探測路徑絕不讀取本機 token 檔，僅使用通用樣式遮罩
+    return redact_mapping(result)

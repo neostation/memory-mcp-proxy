@@ -153,7 +153,18 @@ class TestProbeAndDryRun(unittest.TestCase):
             )
             self.assertEqual(env_mismatch["recommended_mode"], "indeterminate")
 
-            # 4. 全部符合才為 ok，且附帶客戶端尚未檢查說明
+            # 4. 已安裝版本高於清冊版本（疑似降版）-> indeterminate，auto --apply 不得套用
+            (agents / "scripts" / "memory_mcp_proxy.py").write_text('PROXY_VERSION = "1.4.0"\n', encoding="utf-8")
+            env_newer = probe_environment(
+                home_dir=home,
+                payload_version="1.3.0",
+                manifest=manifest,
+                health_checker=lambda _: {"ok": True},
+                uv_finder=lambda _: "/bin/uv",
+            )
+            self.assertEqual(env_newer["recommended_mode"], "indeterminate")
+
+            # 5. 全部符合才為 ok，且附帶客戶端尚未檢查說明
             (agents / "scripts" / "memory_mcp_proxy.py").write_bytes((payload / "scripts" / "memory_mcp_proxy.py").read_bytes())
             (agents / "mesh" / "daemon.py").write_bytes((payload / "mesh" / "daemon.py").read_bytes())
             env_ok = probe_environment(

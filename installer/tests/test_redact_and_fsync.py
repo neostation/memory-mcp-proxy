@@ -16,6 +16,7 @@ from typing import Any, Dict, List
 INSTALLER_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(INSTALLER_DIR))
 
+import install as install_entry  # noqa: E402
 from memory_installer import fs_ops  # noqa: E402
 
 
@@ -134,6 +135,86 @@ class TestRedactAndFsync(unittest.TestCase):
             self.assertLess(order.index("fsync_file"), order.index("replace"))
             last_fsync_dir = len(order) - 1 - order[::-1].index("fsync_dir")
             self.assertLess(order.index("replace"), last_fsync_dir)
+
+    def test_n1_preview_and_status_never_read_token_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            agents = home / ".agents"
+            (agents / "security").mkdir(parents=True)
+            (agents / "scripts").mkdir(parents=True)
+            tok_path = agents / "security" / "mcp_proxy.token"
+            tok_path.write_text("n1_secret_token_must_never_be_read\n", encoding="utf-8")
+            (agents / "scripts" / "memory_mcp_proxy.py").write_text('PROXY_VERSION = "1.3.0"\n', encoding="utf-8")
+            (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text("# mgr\n", encoding="utf-8")
+
+            read_paths: List[Path] = []
+            orig_read_once = fs_ops.read_file_once
+
+            def _spy_read(path: Path, **kwargs: Any) -> Any:
+                read_paths.append(path)
+                return orig_read_once(path, **kwargs)
+
+            with mock.patch("memory_installer.fs_ops.read_file_once", side_effect=_spy_read):
+                rc1 = install_entry.run_cli(["status", "--home-dir", str(home)], health_checker=lambda _: {"ok": True}, uv_finder=lambda _: "/bin/uv")
+                rc2 = install_entry.run_cli(["auto", "--home-dir", str(home)], health_checker=lambda _: {"ok": True}, uv_finder=lambda _: "/bin/uv")
+                rc3 = install_entry.run_cli(["repair", "--home-dir", str(home)], health_checker=lambda _: {"ok": True}, uv_finder=lambda _: "/bin/uv")
+
+            self.assertEqual(rc1, 0)
+            self.assertEqual(rc2, 0)
+            self.assertEqual(rc3, 0)
+            self.assertFalse(any(p.name == "mcp_proxy.token" for p in read_paths))
+
+    def test_d10_channel_isolated_secret_leaks_all_redacted(self) -> None:
+        from memory_installer.apply import execute_apply
+        from memory_installer.plan import build_plan
+        from memory_installer.probe import probe_environment
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            agents = home / ".agents"
+            (agents / "scripts").mkdir(parents=True)
+            (agents / "security").mkdir(parents=True)
+            local_tok = "tok_channel_local_99887766"
+            (agents / "security" / "mcp_proxy.token").write_text(local_tok + "\n", encoding="utf-8")
+            (agents / "scripts" / "memory_mcp_proxy.py").write_text('PROXY_VERSION = "1.2.0"\n', encoding="utf-8")
+            (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text("# mgr\n", encoding="utf-8")
+
+            pdir = root / "payload"
+            (pdir / "scripts").mkdir(parents=True)
+            prx = b'PROXY_VERSION = "1.3.0"\n'
+            mgr = b"# mgr\n"
+            (pdir / "scripts" / "memory_mcp_proxy.py").write_bytes(prx)
+            (pdir / "scripts" / "manage_memory_mcp_proxy.py").write_bytes(mgr)
+            manifest = {
+                "version": "1.3.0",
+                "files": {
+                    "scripts/memory_mcp_proxy.py": {"sha256": hashlib.sha256(prx).hexdigest(), "mode": "0755"},
+                    "scripts/manage_memory_mcp_proxy.py": {"sha256": hashlib.sha256(mgr).hexdigest(), "mode": "0755"},
+                },
+            }
+            (pdir / "payload_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            # 例外訊息含多種假 token
+            def _exc_runner(action: str, opts: Dict[str, Any]) -> Dict[str, Any]:
+                if action == "start":
+                    raise RuntimeError(f"boom Bearer exc_bearer_123 {local_tok} password=exc_pw_456")
+                return {"ok": True}
+
+            env = probe_environment(home_dir=home, payload_version="1.3.0", manifest=manifest, health_checker=lambda _: {"ok": True}, uv_finder=lambda _: "/bin/uv")
+            res = execute_apply(
+                build_plan(env, mode="update", payload_root=pdir, manifest=manifest),
+                home_dir=home,
+                agents_home=agents,
+                payload_root=pdir,
+                apply=True,
+                service_runner=_exc_runner,
+                health_checker=lambda _: {"ok": True},
+            )
+            dumped = json.dumps(res, ensure_ascii=False)
+            for s in ("exc_bearer_123", local_tok, "exc_pw_456"):
+                self.assertNotIn(s, dumped)
 
 
 if __name__ == "__main__":

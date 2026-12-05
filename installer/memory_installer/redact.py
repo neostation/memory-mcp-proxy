@@ -6,6 +6,8 @@ from pathlib import Path
 import re
 from typing import Any, Iterable, List, Optional, Sequence, Tuple
 
+from .fs_ops import read_file_once
+
 REDACTED = "[REDACTED]"
 DEFAULT_EXTERNAL_OUTPUT_LIMIT = 1024
 
@@ -44,17 +46,18 @@ SENSITIVE_KEY_NAMES = frozenset({
 
 
 def collect_local_secrets(agents_home: Optional[Path]) -> Tuple[str, ...]:
-    """僅在記憶體讀取本機 token 檔內容供遮罩比對使用，絕不輸出。"""
+    """僅在需要呼叫外部程式或套用時才延遲讀取本機 token 檔至記憶體，絕不輸出。"""
     if agents_home is None:
         return ()
     secrets_found: List[str] = []
     tok_path = agents_home / "security" / "mcp_proxy.token"
     if tok_path.is_file() and not tok_path.is_symlink():
         try:
-            raw = tok_path.read_text(encoding="utf-8", errors="ignore").strip()
+            raw_bytes, _ = read_file_once(tok_path, anchor=agents_home)
+            raw = raw_bytes.decode("utf-8", errors="ignore").strip()
             if len(raw) >= 4:
                 secrets_found.append(raw)
-        except OSError:
+        except Exception:
             pass
     return tuple(secrets_found)
 

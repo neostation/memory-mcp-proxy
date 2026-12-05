@@ -147,6 +147,45 @@ class TestEntryScripts(unittest.TestCase):
         self.assertIn("exit 2", ps1_text)
         self.assertIn("InstallUv", ps1_text)
 
+    def test_d7_old_python_version_exits_2_and_invalid_python_flag_exits_2(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX wrapper test")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir()
+            # 1. 偽造舊版 Python (3.9) 包裝器執行 install.py
+            old_py = root / "fake_py39.py"
+            old_py.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "sys.version_info = (3, 9, 18, 'final', 0)\n"
+                "sys.version = '3.9.18'\n"
+                f"exec(open({str(INSTALLER_DIR / 'install.py')!r}).read())\n",
+                encoding="utf-8",
+            )
+            os.chmod(old_py, 0o755)
+            proc = subprocess.run(
+                [str(old_py), "status", "--home-dir", str(home)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("3.11", proc.stderr)
+
+            # 2. --python 指定不具 cryptography 的 Python 時應以結束碼 2 退出且無變更
+            no_crypto_py = root / "no_crypto_py.sh"
+            no_crypto_py.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            os.chmod(no_crypto_py, 0o755)
+            rc = install_entry.run_cli(
+                ["new", "--apply", "--home-dir", str(home), "--python", str(no_crypto_py)],
+                uv_finder=lambda _: "/bin/uv",
+            )
+            self.assertEqual(rc, 2)
+            self.assertFalse((home / ".agents").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

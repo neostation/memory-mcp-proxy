@@ -37,6 +37,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from memory_installer import DEFAULT_PROXY_PORT, read_installer_version  # noqa: E402
 from memory_installer.apply import execute_apply  # noqa: E402
 from memory_installer.fs_ops import resolve_checked_path  # noqa: E402
+from memory_installer.output import emit_json  # noqa: E402
 from memory_installer.pairing import assert_no_cli_secret_flags  # noqa: E402
 from memory_installer.payload import PayloadVerificationError, load_and_verify_manifest, resolve_payload_root  # noqa: E402
 from memory_installer.plan import VALID_MODES, build_plan  # noqa: E402
@@ -101,7 +102,7 @@ def run_cli(
     try:
         assert_no_cli_secret_flags(raw_argv)
     except ValueError as exc:
-        print(json.dumps({"ok": False, "exit_code": 2, "error": redact_text(str(exc))}, ensure_ascii=False, indent=2), file=sys.stderr)
+        emit_json({"ok": False, "exit_code": 2, "error": str(exc)}, stream=sys.stderr)
         return 2
 
     parser = _build_parser()
@@ -112,7 +113,7 @@ def run_cli(
         home_dir = resolve_checked_path(args.home_dir or Path.home())
         agents_home = resolve_checked_path(args.agents_home or (home_dir / ".agents"))
     except PolicyViolationError as exc:
-        print(json.dumps({"ok": False, "exit_code": 2, "error": redact_text(str(exc))}, ensure_ascii=False, indent=2), file=sys.stderr)
+        emit_json({"ok": False, "exit_code": 2, "error": str(exc)}, stream=sys.stderr)
         return 2
     selected_clients: Optional[List[str]] = (
         [c.strip() for c in args.clients.split(",") if c.strip()] if args.clients else None
@@ -125,10 +126,7 @@ def run_cli(
             agents_home=agents_home,
         )
     except PayloadVerificationError as exc:
-        print(
-            json.dumps({"ok": False, "exit_code": 1, "error": redact_text(str(exc), agents_home=agents_home)}, ensure_ascii=False, indent=2),
-            file=sys.stderr,
-        )
+        emit_json({"ok": False, "exit_code": 1, "error": str(exc)}, stream=sys.stderr)
         return 1
 
     manifest: Optional[Dict[str, Any]] = None
@@ -136,10 +134,7 @@ def run_cli(
         try:
             manifest = load_and_verify_manifest(payload_root)
         except PayloadVerificationError as exc:
-            print(
-                json.dumps({"ok": False, "exit_code": 1, "error": redact_text(str(exc), agents_home=agents_home)}, ensure_ascii=False, indent=2),
-                file=sys.stderr,
-            )
+            emit_json({"ok": False, "exit_code": 1, "error": str(exc)}, stream=sys.stderr)
             return 1
 
     payload_version = str(manifest["version"]) if manifest else read_installer_version()
@@ -159,8 +154,7 @@ def run_cli(
         warnings.append("未偵測到 uv；預覽與狀態模式仍可執行，但安裝／升級／更新服務需具備 uv 或以 --python 指定含 cryptography 的 Python。")
 
     if mode == "status":
-        output = redact_mapping({"ok": True, "mode": "status", "warnings": warnings, "environment": env}, agents_home=agents_home)
-        print(json.dumps(output, ensure_ascii=False, indent=2))
+        emit_json({"ok": True, "mode": "status", "warnings": warnings, "environment": env})
         return 0
 
     plan = build_plan(
@@ -175,21 +169,31 @@ def run_cli(
     )
 
     # D7：會安裝、啟動或更新服務的模式在 --apply 前強制檢查 uv 或 --python（含 cryptography）
+    service_runtime = "服務環境由 uv 負責管理（PEP 723 依賴自動解析）"
+    if args.python_exe is not None:
+        service_runtime = f"使用指定 Python 直譯器執行服務: {args.python_exe}"
+
     if args.apply and plan["effective_mode"] in SERVICE_MODES:
         has_valid_python = args.python_exe is not None and _python_has_cryptography(args.python_exe.expanduser())
+        if args.python_exe is not None and not has_valid_python:
+            emit_json(
+                {
+                    "ok": False,
+                    "exit_code": 2,
+                    "error": f"指定的 Python 直譯器（{args.python_exe}）不符要求（需 Python 3.11+ 且具備 cryptography>=42），未做任何變更。",
+                },
+                stream=sys.stderr,
+            )
+            return 2
         if not env.get("uv_ok") and not has_valid_python:
-            print(
-                json.dumps(
-                    {
-                        "ok": False,
-                        "exit_code": 2,
-                        "error": "未偵測到 uv，且未以 --python 指定具備 cryptography>=42 的 Python 3.11+（未做任何變更，不自動下載）。",
-                        "hint": "請先安裝 uv：curl -LsSf https://astral.sh/uv/install.sh | sh（macOS/Linux）或 irm https://astral.sh/uv/install.ps1 | iex（Windows）",
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                file=sys.stderr,
+            emit_json(
+                {
+                    "ok": False,
+                    "exit_code": 2,
+                    "error": "未偵測到 uv，且未以 --python 指定具備 cryptography>=42 的 Python 3.11+（未做任何變更，不自動下載）。",
+                    "hint": "請先安裝 uv：curl -LsSf https://astral.sh/uv/install.sh | sh（macOS/Linux）或 irm https://astral.sh/uv/install.ps1 | iex（Windows）",
+                },
+                stream=sys.stderr,
             )
             return 2
 
@@ -202,12 +206,16 @@ def run_cli(
         backup_override=args.backup_dir,
         port=args.port,
         wait_health_seconds=args.wait_health,
+        python_exe=args.python_exe,
         selected_clients=selected_clients,
         service_runner=service_runner,
         health_checker=health_checker,
     )
-    output = redact_mapping({"warnings": warnings, "environment": env, **result}, agents_home=agents_home)
-    print(json.dumps(output, ensure_ascii=False, indent=2))
+    emit_json(
+        {"warnings": warnings, "service_runtime": service_runtime, "environment": env, **result},
+        agents_home=agents_home,
+        load_local_token=bool(args.apply),
+    )
     return int(result.get("exit_code", 0 if result.get("ok") else 1))
 
 
