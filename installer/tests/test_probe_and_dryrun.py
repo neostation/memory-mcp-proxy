@@ -171,7 +171,7 @@ class TestProbeAndDryRun(unittest.TestCase):
                 home_dir=home,
                 payload_version="1.3.0",
                 manifest=manifest,
-                health_checker=lambda _: {"ok": True},
+                health_checker=lambda _: {"ok": True, "version": "1.3.0"},
                 uv_finder=lambda _: "/bin/uv",
             )
             self.assertEqual(env_ok["recommended_mode"], "ok")
