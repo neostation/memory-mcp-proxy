@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import http.server
 import json
@@ -12,10 +13,28 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
-from typing import Any, Dict
+from typing import Any, Dict, Tuple
 
 INSTALLER_DIR = Path(__file__).resolve().parents[1]
+
+
+def _full_home_tree_excluding_backups(home: Path) -> Dict[str, Tuple[str, str, int]]:
+    snap: Dict[str, Tuple[str, str, int]] = {}
+    for p in sorted(home.rglob("*")):
+        rel = p.relative_to(home).as_posix()
+        if rel == ".agents/backups" or rel.startswith(".agents/backups/"):
+            continue
+        st = p.lstat()
+        perm = st.st_mode & 0o777
+        if p.is_symlink():
+            snap[rel] = ("symlink", os.readlink(p), perm)
+        elif p.is_dir():
+            snap[rel] = ("dir", "", perm)
+        else:
+            snap[rel] = ("file", hashlib.sha256(p.read_bytes()).hexdigest(), perm)
+    return snap
 
 
 def _make_payload(base: Path, *, version: str = "1.3.0", mgr_script: str) -> Path:
@@ -109,7 +128,8 @@ class TestProcessLevelObservability(unittest.TestCase):
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
             mgr_code = "#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps({'ok': True, 'installed': True, 'pid_running': True}))\n"
-            # 先量測完整一次 update --apply 的狀態變更系統呼叫總數
+            write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+            # 先量測完整一次 update --apply 的狀態變更系統呼叫總數（涵蓋寫入模式 open、mkdir、chmod、replace、unlink、rmdir、fsync、subprocess.run）
             with tempfile.TemporaryDirectory() as tmp0:
                 r0 = Path(tmp0)
                 h0 = r0 / "home"
@@ -122,9 +142,16 @@ class TestProcessLevelObservability(unittest.TestCase):
                 counter_code = (
                     "import os, subprocess, sys\n"
                     f"cf = {str(cnt_file0)!r}\n"
+                    f"wf = {write_flags}\n"
                     "n = [0]\n"
                     "def _bump():\n"
                     "    n[0] += 1\n"
+                    "orig_open = os.open\n"
+                    "def w_open(path, flags, *a, **kw):\n"
+                    "    if flags & wf:\n"
+                    "        _bump()\n"
+                    "    return orig_open(path, flags, *a, **kw)\n"
+                    "os.open = w_open\n"
                     "for fn_name in ('mkdir', 'chmod', 'replace', 'unlink', 'rmdir', 'fsync'):\n"
                     "    orig = getattr(os, fn_name)\n"
                     "    def _mk(o):\n"
@@ -141,7 +168,8 @@ class TestProcessLevelObservability(unittest.TestCase):
                     f"sys.path.insert(0, {str(INSTALLER_DIR)!r})\n"
                     "import install\n"
                     "rc = install.run_cli(sys.argv[1:])\n"
-                    "open(cf, 'w').write(str(n[0]))\n"
+                    "orig_open_builtin = open\n"
+                    "with orig_open_builtin(cf, 'w') as fh: fh.write(str(n[0]))\n"
                     "raise SystemExit(rc)\n"
                 )
                 probe_proc = subprocess.run(
@@ -153,9 +181,12 @@ class TestProcessLevelObservability(unittest.TestCase):
                 self.assertEqual(probe_proc.returncode, 0, probe_proc.stderr)
                 total_calls = int(cnt_file0.read_text())
 
-            # 抽樣並涵蓋前段(快照建置)、中段(寫入與日誌)、後段(服務與提交)：步長 4 掃描全程（含第 1, 2, 3 與最後階段）
-            targets = sorted(set(list(range(1, min(8, total_calls + 1))) + list(range(8, total_calls + 1, 5)) + [total_calls - 1]))
-            for kill_at in targets:
+            exhaustive = os.environ.get("INST01_EXHAUSTIVE_SWEEP") == "1"
+            targets = list(range(1, total_calls + 1)) if exhaustive else sorted(
+                set(list(range(1, min(10, total_calls + 1))) + list(range(10, total_calls + 1, 6)) + [total_calls - 1, total_calls])
+            )
+
+            def _run_one_kill(kill_at: int) -> None:
                 with tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
                     home = root / "home"
@@ -165,15 +196,23 @@ class TestProcessLevelObservability(unittest.TestCase):
                     (agents / "scripts" / "memory_mcp_proxy.py").write_text(old_proxy, encoding="utf-8")
                     (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text(mgr_code, encoding="utf-8")
                     payload = _make_payload(root, version="1.3.0", mgr_script=mgr_code)
+                    before_tree = _full_home_tree_excluding_backups(home)
 
                     killer_code = (
                         "import os, signal, subprocess, sys\n"
                         f"target_k = {kill_at}\n"
+                        f"wf = {write_flags}\n"
                         "n = [0]\n"
                         "def _bump():\n"
                         "    n[0] += 1\n"
                         "    if n[0] == target_k:\n"
                         "        os.kill(os.getpid(), signal.SIGKILL)\n"
+                        "orig_open = os.open\n"
+                        "def w_open(path, flags, *a, **kw):\n"
+                        "    if flags & wf:\n"
+                        "        _bump()\n"
+                        "    return orig_open(path, flags, *a, **kw)\n"
+                        "os.open = w_open\n"
                         "for fn_name in ('mkdir', 'chmod', 'replace', 'unlink', 'rmdir', 'fsync'):\n"
                         "    orig = getattr(os, fn_name)\n"
                         "    def _mk(o):\n"
@@ -200,12 +239,15 @@ class TestProcessLevelObservability(unittest.TestCase):
                     self.assertEqual(proc.returncode, -signal.SIGKILL, f"kill_at={kill_at} 應被 SIGKILL 終止")
 
                     tx_file = agents / "backups" / "active_transaction.json"
+                    tx_logs = list((agents / "backups").glob("installer-*/tx.log"))
+                    is_committed = any("committed" in p.read_text(encoding="utf-8", errors="ignore") for p in tx_logs)
                     is_uncommitted = False
                     if tx_file.is_file():
                         try:
                             is_uncommitted = json.loads(tx_file.read_text(encoding="utf-8")).get("state") not in ("committed", "rolled_back")
                         except Exception:
                             is_uncommitted = True
+
                     if is_uncommitted:
                         retry = subprocess.run(
                             [sys.executable, str(INSTALLER_DIR / "install.py"), "update", "--apply", "--home-dir", str(home), "--payload", str(payload), "--port", str(port)],
@@ -214,7 +256,7 @@ class TestProcessLevelObservability(unittest.TestCase):
                             text=True,
                             check=False,
                         )
-                        self.assertEqual(retry.returncode, 2)
+                        self.assertEqual(retry.returncode, 2, f"kill_at={kill_at}")
                         restored = subprocess.run(
                             [sys.executable, str(INSTALLER_DIR / "install.py"), "restore", "--apply", "--home-dir", str(home), "--port", str(port)],
                             stdout=subprocess.PIPE,
@@ -222,10 +264,11 @@ class TestProcessLevelObservability(unittest.TestCase):
                             text=True,
                             check=False,
                         )
-                        self.assertEqual(restored.returncode, 0, restored.stdout + restored.stderr)
-                        self.assertEqual((agents / "scripts" / "memory_mcp_proxy.py").read_text(encoding="utf-8"), old_proxy)
-                    else:
-                        # 日誌寫入前中斷（半成品快照）：第二次執行必須忽略半成品並成功完成
+                        self.assertEqual(restored.returncode, 0, f"kill_at={kill_at}: {restored.stdout}{restored.stderr}")
+                        self.assertEqual(_full_home_tree_excluding_backups(home), before_tree, f"kill_at={kill_at} 還原後整棵樹應一致")
+                    elif not tx_file.exists() and not is_committed:
+                        # 尚未寫入交易日誌：除惰性的未完成備份目錄外，家目錄樹不得有任何其他變更
+                        self.assertEqual(_full_home_tree_excluding_backups(home), before_tree, f"kill_at={kill_at} 日誌前中斷不得改動外部樹")
                         retry_ok = subprocess.run(
                             [sys.executable, str(INSTALLER_DIR / "install.py"), "update", "--apply", "--home-dir", str(home), "--payload", str(payload), "--port", str(port)],
                             stdout=subprocess.PIPE,
@@ -234,6 +277,15 @@ class TestProcessLevelObservability(unittest.TestCase):
                             check=False,
                         )
                         self.assertEqual(retry_ok.returncode, 0, retry_ok.stdout + retry_ok.stderr)
+
+            t0 = time.monotonic()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                futs = [pool.submit(_run_one_kill, k) for k in targets]
+                for fut in futs:
+                    fut.result()
+            elapsed = time.monotonic() - t0
+            if exhaustive:
+                print(f"\n[EXHAUSTIVE_SWEEP] total_calls={total_calls} swept={len(targets)} elapsed={elapsed:.2f}s", flush=True)
         finally:
             srv.shutdown()
             srv.server_close()

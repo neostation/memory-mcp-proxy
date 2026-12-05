@@ -497,8 +497,12 @@ def execute_apply(
                 dir_modes_before.append((d, d.lstat().st_mode & 0o777))
 
     backup_dir = create_exclusive_backup_dir(agents_home / "backups", str(manifest.get("version", "1.3.0")), anchor=home_dir)
-    # 注意：agents_home 與 backups 上層目錄因承載 backup_dir 本身，不列入還原時須移除的 created_dirs
-    created_dirs: List[Path] = []
+    # 注意：agents_home 與 backups 上層目錄因承載 backup_dir 本身，不列入還原時須移除的 created_dirs；
+    # 其餘尚未存在的骨架目錄在寫入不可變快照前預先記入 created_dirs，確保硬中斷還原時可完整清理
+    created_dirs: List[Path] = [
+        d for d in skeleton_dirs
+        if d not in (agents_home, agents_home / "backups") and not d.exists()
+    ]
 
     backup_pairs: List[Tuple[Path, Path]] = []
     created_files: List[Path] = []
@@ -543,8 +547,11 @@ def execute_apply(
 
         policy_path = agents_home / "memory" / "privacy_policy.json"
         policy_existed = policy_path.exists()
+        policy_out_bytes = (json.dumps(DEFAULT_PRIVACY_POLICY, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         if not policy_existed:
             created_files.append(policy_path)
+            import hashlib as _hl2
+            created_expected_hashes[policy_path] = _hl2.sha256(policy_out_bytes).hexdigest()
 
         token_path = agents_home / "security" / "mcp_proxy.token"
         token_existed = token_path.exists()

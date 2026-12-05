@@ -612,6 +612,16 @@ def restore_from_backup(
         if created_files and not any(s.startswith("remove_created_file(") for s in failed_steps):
             completed_steps.append("remove_created_files")
 
+        # 4.5 清理因硬中斷殘留的原子寫入暫存檔（.<name>.*.tmp）
+        for parent_target in [t for _, t, _ in restores] + [p for p, _ in created_files]:
+            if parent_target.parent.is_dir() and not parent_target.parent.is_symlink():
+                for cand in parent_target.parent.glob(f".{parent_target.name}.*.tmp"):
+                    if cand.is_file() and not cand.is_symlink():
+                        try:
+                            unlink_safe(cand, anchor=resolved_home)
+                        except Exception:
+                            pass
+
         # 5. 還原目錄權限與移除本次新建的空目錄
         for dpath, dmode in dir_modes:
             try:
