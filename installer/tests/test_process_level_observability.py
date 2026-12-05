@@ -20,11 +20,11 @@ from typing import Any, Dict, Tuple
 INSTALLER_DIR = Path(__file__).resolve().parents[1]
 
 
-def _full_home_tree_excluding_backups(home: Path) -> Dict[str, Tuple[str, str, int]]:
+def _full_home_tree(home: Path, *, include_backups: bool = True) -> Dict[str, Tuple[str, str, int]]:
     snap: Dict[str, Tuple[str, str, int]] = {}
     for p in sorted(home.rglob("*")):
         rel = p.relative_to(home).as_posix()
-        if rel == ".agents/backups" or rel.startswith(".agents/backups/"):
+        if not include_backups and (rel == ".agents/backups" or rel.startswith(".agents/backups/")):
             continue
         st = p.lstat()
         perm = st.st_mode & 0o777
@@ -35,6 +35,26 @@ def _full_home_tree_excluding_backups(home: Path) -> Dict[str, Tuple[str, str, i
         else:
             snap[rel] = ("file", hashlib.sha256(p.read_bytes()).hexdigest(), perm)
     return snap
+
+
+def _is_orphan_tmp_rel(rel: str) -> bool:
+    name = Path(rel).name
+    return name.startswith(".") and name.endswith(".tmp")
+
+
+def _is_allowed_pre_tx_diff_rel(rel: str, home: Path) -> bool:
+    if _is_orphan_tmp_rel(rel):
+        return True
+    if rel == ".agents/backups":
+        return True
+    if rel.startswith(".agents/backups/"):
+        parts = Path(rel).parts
+        if len(parts) >= 3 and parts[2].startswith("installer-"):
+            bdir = home / ".agents" / "backups" / parts[2]
+            has_complete = (bdir / "SNAPSHOT_COMPLETE").is_file()
+            has_tx_log = (bdir / "tx.log").is_file()
+            return (not has_complete) or (not has_tx_log)
+    return False
 
 
 def _make_payload(base: Path, *, version: str = "1.3.0", mgr_script: str) -> Path:
@@ -107,6 +127,49 @@ class TestProcessLevelObservability(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertFalse(open_log.exists(), f"預覽或狀態模式不應開啟 token 檔: {open_log.read_text() if open_log.exists() else ''}")
 
+            # N1：套用路徑中寫入交易日誌的步驟（_write_tx_state）不得開啟 token 檔
+            tx_log_token_log = root / "tx_log_token_opens.log"
+            preload_apply = (
+                "import builtins, os, sys, traceback\n"
+                f"log_path = {str(tx_log_token_log)!r}\n"
+                "orig_os_open = os.open\n"
+                "orig_open = builtins.open\n"
+                "def _rec(p):\n"
+                "    try:\n"
+                "        s = os.fspath(p)\n"
+                "        if 'mcp_proxy.token' in str(s):\n"
+                "            stk = ''.join(traceback.format_stack())\n"
+                "            if '_write_tx_state' in stk:\n"
+                "                with orig_open(log_path, 'a', encoding='utf-8') as f: f.write(stk + '\\n---\\n')\n"
+                "    except Exception:\n"
+                "        pass\n"
+                "def w_os_open(path, flags, *a, **kw):\n"
+                "    _rec(path)\n"
+                "    return orig_os_open(path, flags, *a, **kw)\n"
+                "def w_open(file, *a, **kw):\n"
+                "    _rec(file)\n"
+                "    return orig_open(file, *a, **kw)\n"
+                "os.open = w_os_open\n"
+                "builtins.open = w_open\n"
+                f"sys.path.insert(0, {str(INSTALLER_DIR)!r})\n"
+                "import install\n"
+                "raise SystemExit(install.run_cli(sys.argv[1:]))\n"
+            )
+            payload_n1 = _make_payload(
+                root,
+                version="1.3.0",
+                mgr_script="#!/usr/bin/env python3\nimport json\nprint(json.dumps({'ok': True, 'installed': True, 'pid_running': True}))\n",
+            )
+            proc_apply = subprocess.run(
+                [sys.executable, "-c", preload_apply, "update", "--apply", "--home-dir", str(home), "--payload", str(payload_n1)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_apply.returncode, 0, proc_apply.stderr)
+            self.assertFalse(tx_log_token_log.exists(), f"套用路徑寫日誌步驟不應開啟 token 檔: {tx_log_token_log.read_text() if tx_log_token_log.exists() else ''}")
+
     def test_process_level_syscall_sigkill_sweep_and_full_recovery(self) -> None:
         if os.name == "nt":
             self.skipTest("POSIX SIGKILL test")
@@ -127,14 +190,29 @@ class TestProcessLevelObservability(unittest.TestCase):
         port = srv.server_address[1]
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
-            mgr_code = "#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps({'ok': True, 'installed': True, 'pid_running': True}))\n"
+            mgr_code = (
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                "action = sys.argv[1]\n"
+                "if action == 'ensure-token' and '--agents-home' in sys.argv:\n"
+                "    ah = pathlib.Path(sys.argv[sys.argv.index('--agents-home') + 1])\n"
+                "    sec = ah / 'security'\n"
+                "    sec.mkdir(parents=True, exist_ok=True)\n"
+                "    tok = sec / 'mcp_proxy.token'\n"
+                "    if not tok.exists():\n"
+                "        tok.write_text('fake_tok_sweep_123456\\n', encoding='utf-8')\n"
+                "print(json.dumps({'ok': True, 'installed': True, 'pid_running': True}))\n"
+            )
             write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
-            # 先量測完整一次 update --apply 的狀態變更系統呼叫總數（涵蓋寫入模式 open、mkdir、chmod、replace、unlink、rmdir、fsync、subprocess.run）
+            # 先量測完整一次 update --apply 的狀態變更系統呼叫總數（含客戶端目錄與流程建立 token）
             with tempfile.TemporaryDirectory() as tmp0:
                 r0 = Path(tmp0)
                 h0 = r0 / "home"
                 a0 = h0 / ".agents"
                 (a0 / "scripts").mkdir(parents=True)
+                (h0 / ".claude").mkdir()
+                (h0 / ".codex").mkdir()
+                (h0 / ".codex" / "AGENTS.md").write_text("# existing codex\n", encoding="utf-8")
                 (a0 / "scripts" / "memory_mcp_proxy.py").write_text('PROXY_VERSION = "1.2.0"\n', encoding="utf-8")
                 (a0 / "scripts" / "manage_memory_mcp_proxy.py").write_text(mgr_code, encoding="utf-8")
                 p0 = _make_payload(r0, version="1.3.0", mgr_script=mgr_code)
@@ -192,11 +270,15 @@ class TestProcessLevelObservability(unittest.TestCase):
                     home = root / "home"
                     agents = home / ".agents"
                     (agents / "scripts").mkdir(parents=True)
+                    (home / ".claude").mkdir()
+                    (home / ".codex").mkdir()
+                    (home / ".codex" / "AGENTS.md").write_text("# existing codex\n", encoding="utf-8")
                     old_proxy = 'PROXY_VERSION = "1.2.0"\n'
                     (agents / "scripts" / "memory_mcp_proxy.py").write_text(old_proxy, encoding="utf-8")
                     (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text(mgr_code, encoding="utf-8")
                     payload = _make_payload(root, version="1.3.0", mgr_script=mgr_code)
-                    before_tree = _full_home_tree_excluding_backups(home)
+                    before_tree_no_bak = _full_home_tree(home, include_backups=False)
+                    before_tree_full = _full_home_tree(home, include_backups=True)
 
                     killer_code = (
                         "import os, signal, subprocess, sys\n"
@@ -240,13 +322,16 @@ class TestProcessLevelObservability(unittest.TestCase):
 
                     tx_file = agents / "backups" / "active_transaction.json"
                     tx_logs = list((agents / "backups").glob("installer-*/tx.log"))
-                    is_committed = any("committed" in p.read_text(encoding="utf-8", errors="ignore") for p in tx_logs)
-                    is_uncommitted = False
+                    tx_state = None
                     if tx_file.is_file():
                         try:
-                            is_uncommitted = json.loads(tx_file.read_text(encoding="utf-8")).get("state") not in ("committed", "rolled_back")
+                            tx_state = json.loads(tx_file.read_text(encoding="utf-8")).get("state")
                         except Exception:
-                            is_uncommitted = True
+                            tx_state = None
+                    is_committed = (tx_state == "committed") or any(
+                        "committed" in p.read_text(encoding="utf-8", errors="ignore") for p in tx_logs
+                    )
+                    is_uncommitted = tx_file.is_file() and tx_state not in ("committed", "rolled_back")
 
                     if is_uncommitted:
                         retry = subprocess.run(
@@ -265,10 +350,36 @@ class TestProcessLevelObservability(unittest.TestCase):
                             check=False,
                         )
                         self.assertEqual(restored.returncode, 0, f"kill_at={kill_at}: {restored.stdout}{restored.stderr}")
-                        self.assertEqual(_full_home_tree_excluding_backups(home), before_tree, f"kill_at={kill_at} 還原後整棵樹應一致")
+                        self.assertEqual(_full_home_tree(home, include_backups=False), before_tree_no_bak, f"kill_at={kill_at} 還原後整棵樹應一致")
                     elif not tx_file.exists() and not is_committed:
-                        # 尚未寫入交易日誌：除惰性的未完成備份目錄外，家目錄樹不得有任何其他變更
-                        self.assertEqual(_full_home_tree_excluding_backups(home), before_tree, f"kill_at={kill_at} 日誌前中斷不得改動外部樹")
+                        # 尚未寫入交易日誌：含備份目錄整棵樹比對，僅允許未完成/未使用備份目錄與暫存檔
+                        after_tree_full = _full_home_tree(home, include_backups=True)
+                        for rel, val in before_tree_full.items():
+                            self.assertEqual(after_tree_full.get(rel), val, f"kill_at={kill_at} 日誌前中斷改動既有路徑 {rel}")
+                        for rel in set(after_tree_full) - set(before_tree_full):
+                            self.assertTrue(
+                                _is_allowed_pre_tx_diff_rel(rel, home),
+                                f"kill_at={kill_at} 日誌前中斷出現允許清單外差異: {rel}",
+                            )
+                        # 殘留對下一次執行須為惰性：status 如實列出未完成備份（若有）且下一次 update 成功
+                        st_proc = subprocess.run(
+                            [sys.executable, str(INSTALLER_DIR / "install.py"), "status", "--home-dir", str(home), "--payload", str(payload)],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            check=False,
+                        )
+                        self.assertEqual(st_proc.returncode, 0, st_proc.stderr)
+                        st_json = json.loads(st_proc.stdout)
+                        incomplete_baks = [
+                            p for p in (agents / "backups").glob("installer-*")
+                            if p.is_dir() and not (p / "SNAPSHOT_COMPLETE").is_file()
+                        ] if (agents / "backups").is_dir() else []
+                        self.assertEqual(
+                            len(st_json["environment"]["existing_state"]["incomplete_backups"]),
+                            len(incomplete_baks),
+                            f"kill_at={kill_at} status 應如實列出未完成備份",
+                        )
                         retry_ok = subprocess.run(
                             [sys.executable, str(INSTALLER_DIR / "install.py"), "update", "--apply", "--home-dir", str(home), "--payload", str(payload), "--port", str(port)],
                             stdout=subprocess.PIPE,
@@ -277,6 +388,28 @@ class TestProcessLevelObservability(unittest.TestCase):
                             check=False,
                         )
                         self.assertEqual(retry_ok.returncode, 0, retry_ok.stdout + retry_ok.stderr)
+                    else:
+                        # 提交之後才被終止：狀態須為完整已提交，且可使用還原功能完整復原
+                        self.assertTrue(is_committed, f"kill_at={kill_at} 應為已提交狀態")
+                        st_proc = subprocess.run(
+                            [sys.executable, str(INSTALLER_DIR / "install.py"), "status", "--home-dir", str(home), "--payload", str(payload)],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            check=False,
+                        )
+                        self.assertEqual(st_proc.returncode, 0, st_proc.stderr)
+                        st_json = json.loads(st_proc.stdout)
+                        self.assertTrue(st_json["environment"]["existing_state"]["files_match_manifest"])
+                        restored = subprocess.run(
+                            [sys.executable, str(INSTALLER_DIR / "install.py"), "restore", "--apply", "--home-dir", str(home), "--port", str(port)],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            check=False,
+                        )
+                        self.assertEqual(restored.returncode, 0, restored.stdout + restored.stderr)
+                        self.assertEqual(_full_home_tree(home, include_backups=False), before_tree_no_bak, f"kill_at={kill_at} 提交後還原應一致")
 
             t0 = time.monotonic()
             with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
@@ -314,7 +447,11 @@ class TestProcessLevelObservability(unittest.TestCase):
             "        print(json.dumps({'ok': False, 'error': f'exception Bearer {sec} password={sec}'}))\n"
             "        sys.exit(1)\n"
             "    if scenario == 'log':\n"
-            "        print(json.dumps({'ok': False, 'error': f'log_leak token={sec}'}))\n"
+            "        svc_log = os.environ.get('TEST_SERVICE_LOG')\n"
+            "        if svc_log:\n"
+            "            with open(svc_log, 'a', encoding='utf-8') as lf:\n"
+            "                lf.write(f'service_log_leak token={sec} Bearer {sec}\\n')\n"
+            "        print(json.dumps({'ok': False, 'error': f'log_leak log={svc_log} token={sec}'}))\n"
             "        sys.exit(1)\n"
             "print(json.dumps({'ok': True}))\n"
         )
@@ -336,14 +473,22 @@ class TestProcessLevelObservability(unittest.TestCase):
                 (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text(leaky_mgr, encoding="utf-8")
                 payload = _make_payload(root, version="1.3.0", mgr_script=leaky_mgr)
 
+                svc_log_path = root / "service_external.log"
                 proc = subprocess.run(
                     [sys.executable, str(INSTALLER_DIR / "install.py"), "update", "--apply", "--home-dir", str(home), "--payload", str(payload)],
-                    env={**os.environ, "TEST_LEAK_SCENARIO": scenario, "TEST_FAKE_SECRET": sec_val},
+                    env={
+                        **os.environ,
+                        "TEST_LEAK_SCENARIO": scenario,
+                        "TEST_FAKE_SECRET": sec_val,
+                        "TEST_SERVICE_LOG": str(svc_log_path),
+                    },
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
                     check=False,
                 )
+                if scenario == "log":
+                    self.assertTrue(svc_log_path.is_file())
                 scan_blob = proc.stdout + "\n" + proc.stderr
                 for f in home.rglob("*"):
                     # 唯一可排除的是 token 檔本身（security/mcp_proxy.token 必然儲存本機 token）
