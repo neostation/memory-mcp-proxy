@@ -335,6 +335,7 @@ def _validate_manifest_entry_target(
     is_created_file: bool = False,
     is_created_dir: bool = False,
     allow_pair_key: bool = False,
+    allow_trigger_agents_md: bool = False,
 ) -> Tuple[Path, str]:
     if scope not in ("agents_home", "home_dir"):
         raise BackupManifestError(f"備份清冊含無效 scope: {scope!r}")
@@ -362,13 +363,14 @@ def _validate_manifest_entry_target(
     if in_agents_scope:
         sub_low = sub_agents_rel.lower()
         pair_key_ok = allow_pair_key and is_allowed_pair_key_rel_path(sub_agents_rel)
+        trigger_md_ok = allow_trigger_agents_md and sub_low == "agents.md"
         if is_created_file:
-            if not pair_key_ok and sub_low not in ALLOWED_CREATED_PROTECTED_EXCEPTIONS and not is_whitelisted_rel_path(sub_agents_rel):
+            if not pair_key_ok and not trigger_md_ok and sub_low not in ALLOWED_CREATED_PROTECTED_EXCEPTIONS and not is_whitelisted_rel_path(sub_agents_rel):
                 raise BackupManifestError(f"新建清單含不允許的路徑: {sub_agents_rel!r}")
         elif not is_created_dir:
-            if not pair_key_ok and is_protected_rel_path(sub_agents_rel):
+            if not pair_key_ok and not trigger_md_ok and is_protected_rel_path(sub_agents_rel):
                 raise BackupManifestError(f"備份清冊試圖還原或修改受保護路徑: {sub_agents_rel!r}")
-            if not pair_key_ok and not is_whitelisted_rel_path(sub_agents_rel) and sub_low not in ("scripts/memory_gateway_hub.py",):
+            if not pair_key_ok and not trigger_md_ok and not is_whitelisted_rel_path(sub_agents_rel) and sub_low not in ("scripts/memory_gateway_hub.py",):
                 raise BackupManifestError(f"備份清冊還原路徑不在白名單內: {sub_agents_rel!r}")
     else:
         if is_created_file and low not in ALLOWED_HOME_CREATED_TARGETS:
@@ -444,6 +446,7 @@ def load_and_validate_backup_manifest(
             raise BackupManifestError(f"備份內安裝器副本驗證失敗（{norm_copy}）: {exc}") from exc
 
     allow_pair_key = manifest.get("tx_kind") == "pair"
+    allow_trigger_agents_md = manifest.get("tx_kind") == "trigger"
     validated_restores: List[Tuple[Path, Path, str]] = []
     for item in manifest.get("restores", []):
         if not isinstance(item, dict):
@@ -467,6 +470,7 @@ def load_and_validate_backup_manifest(
             agents_home=agents_home,
             home_dir=home_dir,
             allow_pair_key=allow_pair_key,
+            allow_trigger_agents_md=allow_trigger_agents_md,
         )
         validated_restores.append((bak_path, target, expected_bak_sha))
 
@@ -484,6 +488,7 @@ def load_and_validate_backup_manifest(
             home_dir=home_dir,
             is_created_file=True,
             allow_pair_key=allow_pair_key,
+            allow_trigger_agents_md=allow_trigger_agents_md,
         )
         created_sha = item.get("created_sha256") if isinstance(item.get("created_sha256"), str) else None
         if created_sha is None:

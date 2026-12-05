@@ -48,8 +48,9 @@ from memory_installer.policy import PolicyViolationError  # noqa: E402
 from memory_installer.probe import probe_environment  # noqa: E402
 from memory_installer.redact import redact_mapping, redact_text  # noqa: E402
 from memory_installer.shim import execute_shim  # noqa: E402
+from memory_installer.trigger import execute_trigger  # noqa: E402
 
-MODES_WITH_STATUS = VALID_MODES + ("status", "pair", "shim")
+MODES_WITH_STATUS = VALID_MODES + ("status", "pair", "shim", "trigger")
 SERVICE_MODES = frozenset({"new", "upgrade", "update"})
 
 
@@ -166,6 +167,20 @@ def run_cli(
             stream=sys.stdout if shim_res.get("ok") else sys.stderr,
         )
         return int(shim_res.get("exit_code", 0 if shim_res.get("ok") else 1))
+
+    if mode == "trigger":
+        trig_res = execute_trigger(
+            home_dir=home_dir,
+            agents_home=agents_home,
+            remove=bool(args.remove),
+            apply=bool(args.apply),
+        )
+        emit_json(
+            trig_res,
+            agents_home=agents_home,
+            stream=sys.stdout if trig_res.get("ok") else sys.stderr,
+        )
+        return int(trig_res.get("exit_code", 0 if trig_res.get("ok") else 1))
 
     selected_clients: Optional[List[str]] = (
         [c.strip() for c in args.clients.split(",") if c.strip()] if args.clients else None
