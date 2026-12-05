@@ -1,0 +1,191 @@
+"""唯讀環境偵測模組（OS、uv、Python、cryptography、Agent、既有狀態分類、health）。"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import sys
+from typing import Any, Callable, Dict, List, Optional, Tuple
+import urllib.error
+import urllib.request
+
+from . import DEFAULT_PROXY_PORT
+from .clients import probe_clients
+from .redact import redact_mapping
+
+_PROXY_VERSION_RE = re.compile(r'^PROXY_VERSION\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)
+
+
+def _parse_version_tuple(ver: str) -> Tuple[int, ...]:
+    parts: List[int] = []
+    for chunk in ver.strip().split("."):
+        num = re.match(r"^(\d+)", chunk)
+        parts.append(int(num.group(1)) if num else 0)
+    return tuple(parts)
+
+
+def is_version_older(installed: str, target: str) -> bool:
+    """若 installed < target 回傳 True。"""
+    return _parse_version_tuple(installed) < _parse_version_tuple(target)
+
+
+def find_uv_binary(home_dir: Path, *, is_windows: Optional[bool] = None) -> Optional[str]:
+    """尋找 uv 執行檔路徑，找不到回傳 None。"""
+    win = (os.name == "nt") if is_windows is None else is_windows
+    exe_name = "uv.exe" if win else "uv"
+    found = shutil.which("uv")
+    if found:
+        return found
+    candidates = [
+        home_dir / ".local" / "bin" / exe_name,
+        home_dir / ".cargo" / "bin" / exe_name,
+    ]
+    if not win:
+        candidates.extend([
+            Path("/opt/homebrew/bin/uv"),
+            Path("/usr/local/bin/uv"),
+        ])
+    for cand in candidates:
+        if cand.is_file() and (win or os.access(cand, os.X_OK)):
+            return str(cand)
+    return None
+
+
+def legacy_autostart_candidates(
+    home_dir: Path,
+    *,
+    platform_name: str,
+    appdata_dir: Optional[Path] = None,
+) -> List[Path]:
+    if platform_name == "win32":
+        base = appdata_dir or (home_dir / "AppData" / "Roaming")
+        return [base / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "na2a_mesh_autostart.vbs"]
+    if platform_name == "darwin":
+        return [home_dir / "Library" / "LaunchAgents" / "com.na2a.mesh.plist"]
+    return [
+        home_dir / ".config" / "systemd" / "user" / "na2a-mesh.service",
+        home_dir / ".config" / "autostart" / "na2a-mesh.desktop",
+    ]
+
+
+def default_health_checker(port: int, timeout: float = 1.5) -> Dict[str, Any]:
+    """透過 HTTP GET /health 查詢本地 proxy 健康狀態（不使用 token）。"""
+    url = f"http://127.0.0.1:{port}/health"
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return {"ok": resp.status == 200 and bool(data.get("ok", True)), **data}
+            return {"ok": resp.status == 200}
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}"}
+
+
+def read_installed_proxy_version(agents_home: Path) -> Optional[str]:
+    proxy_py = agents_home / "scripts" / "memory_mcp_proxy.py"
+    if not proxy_py.is_file() or proxy_py.is_symlink():
+        return None
+    try:
+        text = proxy_py.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    m = _PROXY_VERSION_RE.search(text)
+    return m.group(1) if m else None
+
+
+def probe_environment(
+    *,
+    home_dir: Optional[Path] = None,
+    agents_home: Optional[Path] = None,
+    payload_version: Optional[str] = None,
+    port: int = DEFAULT_PROXY_PORT,
+    platform_override: Optional[str] = None,
+    appdata_override: Optional[Path] = None,
+    health_checker: Optional[Callable[[int], Dict[str, Any]]] = None,
+    uv_finder: Optional[Callable[[Path], Optional[str]]] = None,
+    selected_clients: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """唯讀偵測目標環境與既有記憶架構，回傳狀態與建議模式。"""
+    home = (home_dir or Path.home()).expanduser().resolve()
+    ahome = (agents_home or (home / ".agents")).expanduser().resolve()
+    plat = platform_override or sys.platform
+    is_windows = plat == "win32"
+
+    uv_bin = uv_finder(home) if uv_finder is not None else find_uv_binary(home, is_windows=is_windows)
+    crypto_ok = importlib.util.find_spec("cryptography") is not None
+
+    has_agents_dir = ahome.is_dir() and not ahome.is_symlink()
+    has_memory_db = (ahome / "memory" / "memory.db").is_file()
+    has_identity_pub = (ahome / "security" / "identity.pub").is_file()
+    has_token = (ahome / "security" / "mcp_proxy.token").is_file()
+    conf_dir = ahome / "conf"
+    key_groups = sorted(p.stem for p in conf_dir.glob("*.key") if p.is_file()) if conf_dir.is_dir() else []
+
+    has_proxy_script = (ahome / "scripts" / "memory_mcp_proxy.py").is_file()
+    has_manage_script = (ahome / "scripts" / "manage_memory_mcp_proxy.py").is_file()
+    has_proxy = has_proxy_script and has_manage_script
+    installed_proxy_version = read_installed_proxy_version(ahome)
+
+    has_legacy_mesh = (
+        (ahome / "mesh" / "daemon.py").is_file()
+        or (ahome / "scripts" / "memory_gateway_hub.py").is_file()
+    )
+
+    autostart_files = [
+        str(p)
+        for p in legacy_autostart_candidates(home, platform_name=plat, appdata_dir=appdata_override)
+        if p.exists() and not p.is_symlink()
+    ]
+
+    check_health = health_checker or default_health_checker
+    proxy_health = check_health(port) if has_proxy else {"ok": False, "status": "not_installed"}
+    clients_status = probe_clients(home, ahome, selected_clients=selected_clients)
+
+    has_any_arch = has_proxy or has_legacy_mesh or has_memory_db or has_identity_pub
+    if not has_agents_dir or not has_any_arch:
+        recommended_mode = "new"
+    elif not has_proxy:
+        recommended_mode = "upgrade"
+    elif payload_version and installed_proxy_version and is_version_older(installed_proxy_version, payload_version):
+        recommended_mode = "update"
+    elif clients_status.get("needs_repair"):
+        recommended_mode = "repair"
+    else:
+        recommended_mode = "ok"
+
+    result = {
+        "os": "Windows" if is_windows else ("macOS" if plat == "darwin" else "Linux"),
+        "platform": plat,
+        "arch": platform.machine(),
+        "python_version": sys.version.split()[0],
+        "python_ok": sys.version_info >= (3, 11),
+        "uv_bin": uv_bin,
+        "uv_ok": bool(uv_bin),
+        "cryptography_ok": crypto_ok,
+        "home_dir": str(home),
+        "agents_home": str(ahome),
+        "detected_agents": clients_status.get("detected", []),
+        "clients_status": clients_status,
+        "existing_state": {
+            "has_agents_dir": has_agents_dir,
+            "has_proxy": has_proxy,
+            "installed_proxy_version": installed_proxy_version,
+            "payload_version": payload_version,
+            "has_legacy_mesh": has_legacy_mesh,
+            "has_memory_db": has_memory_db,
+            "has_identity_pub": has_identity_pub,
+            "has_token": has_token,
+            "existing_key_groups": key_groups,
+            "legacy_autostart_files": autostart_files,
+        },
+        "proxy_health": proxy_health,
+        "recommended_mode": recommended_mode,
+    }
+    return redact_mapping(result)

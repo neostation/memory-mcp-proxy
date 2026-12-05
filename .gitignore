@@ -11,3 +11,5 @@ __pycache__/
 .agent-claims/
 # Herdr 多代理交接檔（本機工作狀態，僅此檔案，不是整個 docs/）
 docs/handoff.md
+installer/payload/
+installer/release/

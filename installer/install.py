@@ -1,0 +1,177 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""memory_mcp_proxy 跨平台安裝／升級／修復引導入口（預設僅預覽，--apply 才寫入）。"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+from typing import Any, Callable, Dict, List, Optional, Sequence
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from memory_installer import DEFAULT_PROXY_PORT, read_installer_version  # noqa: E402
+from memory_installer.apply import execute_apply  # noqa: E402
+from memory_installer.pairing import assert_no_cli_secret_flags  # noqa: E402
+from memory_installer.payload import PayloadVerificationError, load_and_verify_manifest, resolve_payload_root  # noqa: E402
+from memory_installer.plan import VALID_MODES, build_plan  # noqa: E402
+from memory_installer.probe import probe_environment  # noqa: E402
+from memory_installer.redact import redact_mapping, redact_text  # noqa: E402
+
+MODES_WITH_STATUS = VALID_MODES + ("status",)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="memory_mcp_proxy 安裝／升級／修復引導（預設 dry-run 預覽，--apply 才寫入）"
+    )
+    parser.add_argument(
+        "command",
+        nargs="?",
+        default="auto",
+        choices=MODES_WITH_STATUS,
+        help="執行模式（預設 auto）",
+    )
+    parser.add_argument("--mode", dest="mode_flag", choices=MODES_WITH_STATUS, default=None, help="以旗標指定模式")
+    parser.add_argument("--apply", action="store_true", help="實際寫入磁碟並套用變更（預設僅預覽）")
+    parser.add_argument("--home-dir", type=Path, default=None, help="覆寫使用者家目錄（測試隔離用）")
+    parser.add_argument("--agents-home", type=Path, default=None, help="覆寫 .agents 目錄（預設 <home>/.agents）")
+    parser.add_argument("--payload", type=Path, default=None, help="指定 payload 目錄路徑")
+    parser.add_argument("--backup-dir", type=Path, default=None, help="restore 模式指定備份目錄")
+    parser.add_argument("--port", type=int, default=DEFAULT_PROXY_PORT, help=f"Proxy 監聽埠（預設 {DEFAULT_PROXY_PORT}）")
+    parser.add_argument("--clients", type=str, default="", help="逗號分隔目標客戶端（claude,codex,gemini,antigravity）")
+    parser.add_argument("--wait-health", type=float, default=10.0, help="啟動後等待 /health 秒數（預設 10）")
+    parser.add_argument("--require-uv", action="store_true", help="若系統缺少 uv 則以結束碼 2 退出")
+    parser.add_argument("--key-file", type=Path, default=None, help="群組金鑰檔路徑（第 2 輪配對使用）")
+    parser.add_argument("--json", action="store_true", help="以 JSON 格式輸出結果")
+    return parser
+
+
+def run_cli(
+    argv: Optional[Sequence[str]] = None,
+    *,
+    service_runner: Optional[Callable[[str, Dict[str, Any]], Dict[str, Any]]] = None,
+    health_checker: Optional[Callable[[int], Dict[str, Any]]] = None,
+    uv_finder: Optional[Callable[[Path], Optional[str]]] = None,
+) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        assert_no_cli_secret_flags(raw_argv)
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": redact_text(str(exc))}, ensure_ascii=False, indent=2), file=sys.stderr)
+        return 2
+
+    parser = _build_parser()
+    args = parser.parse_args(raw_argv)
+
+    if sys.version_info < (3, 11):
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": f"需要 Python 3.11 以上版本，目前為 {sys.version.split()[0]}",
+                    "hint": "請安裝 uv（https://astral.sh/uv）或升級 Python 3.11+。",
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            file=sys.stderr,
+        )
+        return 2
+
+    mode = args.mode_flag or args.command
+    home_dir = (args.home_dir or Path.home()).expanduser().resolve()
+    agents_home = (args.agents_home or (home_dir / ".agents")).expanduser().resolve()
+    selected_clients: Optional[List[str]] = (
+        [c.strip() for c in args.clients.split(",") if c.strip()] if args.clients else None
+    )
+
+    payload_root = resolve_payload_root(
+        payload_override=args.payload,
+        installer_root=SCRIPT_DIR,
+        agents_home=agents_home,
+    )
+    manifest: Optional[Dict[str, Any]] = None
+    if payload_root is not None:
+        try:
+            manifest = load_and_verify_manifest(payload_root)
+        except PayloadVerificationError as exc:
+            print(
+                json.dumps({"ok": False, "error": redact_text(str(exc))}, ensure_ascii=False, indent=2),
+                file=sys.stderr,
+            )
+            return 1
+
+    payload_version = str(manifest["version"]) if manifest else read_installer_version()
+    env = probe_environment(
+        home_dir=home_dir,
+        agents_home=agents_home,
+        payload_version=payload_version,
+        port=args.port,
+        health_checker=health_checker,
+        uv_finder=uv_finder,
+        selected_clients=selected_clients,
+    )
+
+    if args.require_uv and not env.get("uv_ok"):
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": "未偵測到 uv，預設不自動下載。",
+                    "hint": "請先安裝 uv：curl -LsSf https://astral.sh/uv/install.sh | sh（macOS/Linux）或 irm https://astral.sh/uv/install.ps1 | iex（Windows）",
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            file=sys.stderr,
+        )
+        return 2
+
+    if mode == "status":
+        output = redact_mapping({"ok": True, "mode": "status", "environment": env})
+        print(json.dumps(output, ensure_ascii=False, indent=2))
+        return 0
+
+    plan = build_plan(
+        env,
+        mode=mode,
+        payload_root=payload_root,
+        manifest=manifest,
+        agents_home=agents_home,
+        home_dir=home_dir,
+        selected_clients=selected_clients,
+        port=args.port,
+    )
+
+    result = execute_apply(
+        plan,
+        home_dir=home_dir,
+        agents_home=agents_home,
+        payload_root=payload_root,
+        apply=bool(args.apply),
+        backup_override=args.backup_dir,
+        port=args.port,
+        wait_health_seconds=args.wait_health,
+        selected_clients=selected_clients,
+        service_runner=service_runner,
+        health_checker=health_checker,
+    )
+    output = redact_mapping({"environment": env, **result})
+    print(json.dumps(output, ensure_ascii=False, indent=2))
+    return 0 if result.get("ok") else 1
+
+
+def main() -> int:
+    return run_cli()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
