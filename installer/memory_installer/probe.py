@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -100,11 +101,41 @@ def read_installed_proxy_version(agents_home: Path) -> Optional[str]:
     return m.group(1) if m else None
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def check_installed_files_match_manifest(agents_home: Path, manifest: Optional[Dict[str, Any]]) -> Tuple[bool, List[str]]:
+    """檢查已安裝檔案的 SHA256 是否與 manifest 一致。"""
+    if not manifest or not isinstance(manifest.get("files"), dict):
+        return False, ["manifest_unavailable"]
+    mismatches: List[str] = []
+    for rel, meta in manifest["files"].items():
+        if not isinstance(meta, dict) or not isinstance(meta.get("sha256"), str):
+            mismatches.append(f"invalid_meta:{rel}")
+            continue
+        target = agents_home / Path(*str(rel).split("/"))
+        if target.is_symlink() or not target.is_file():
+            mismatches.append(f"missing:{rel}")
+            continue
+        if _sha256_file(target) != meta["sha256"]:
+            mismatches.append(f"hash_mismatch:{rel}")
+    return len(mismatches) == 0, mismatches
+
+
 def probe_environment(
     *,
     home_dir: Optional[Path] = None,
     agents_home: Optional[Path] = None,
     payload_version: Optional[str] = None,
+    manifest: Optional[Dict[str, Any]] = None,
     port: int = DEFAULT_PROXY_PORT,
     platform_override: Optional[str] = None,
     appdata_override: Optional[Path] = None,
@@ -112,7 +143,7 @@ def probe_environment(
     uv_finder: Optional[Callable[[Path], Optional[str]]] = None,
     selected_clients: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """唯讀偵測目標環境與既有記憶架構，回傳狀態與建議模式。"""
+    """唯讀偵測目標環境與既有記憶架構，回傳狀態與建議模式（含 D6 ok 嚴格判定）。"""
     home = (home_dir or Path.home()).expanduser().resolve()
     ahome = (agents_home or (home / ".agents")).expanduser().resolve()
     plat = platform_override or sys.platform
@@ -149,14 +180,32 @@ def probe_environment(
     clients_status = probe_clients(home, ahome, selected_clients=selected_clients)
 
     has_any_arch = has_proxy or has_legacy_mesh or has_memory_db or has_identity_pub
+    indeterminate_reasons: List[str] = []
+    files_match = False
+    file_mismatches: List[str] = []
+    if has_proxy:
+        files_match, file_mismatches = check_installed_files_match_manifest(ahome, manifest)
+
     if not has_agents_dir or not has_any_arch:
         recommended_mode = "new"
     elif not has_proxy:
         recommended_mode = "upgrade"
-    elif payload_version and installed_proxy_version and is_version_older(installed_proxy_version, payload_version):
+    elif installed_proxy_version is None:
+        recommended_mode = "indeterminate"
+        indeterminate_reasons.append("無法解析已安裝的 PROXY_VERSION")
+    elif payload_version and is_version_older(installed_proxy_version, payload_version):
         recommended_mode = "update"
+    elif not proxy_health.get("ok"):
+        recommended_mode = "indeterminate"
+        indeterminate_reasons.append("Proxy 健康檢查未通過")
+    elif manifest is not None and not files_match:
+        recommended_mode = "indeterminate"
+        indeterminate_reasons.append(f"已安裝檔案雜湊與清冊不符（{len(file_mismatches)} 項）")
     elif clients_status.get("needs_repair"):
         recommended_mode = "repair"
+    elif manifest is None:
+        recommended_mode = "indeterminate"
+        indeterminate_reasons.append("缺少 payload_manifest.json，無法驗證已安裝檔案雜湊")
     else:
         recommended_mode = "ok"
 
@@ -173,11 +222,14 @@ def probe_environment(
         "agents_home": str(ahome),
         "detected_agents": clients_status.get("detected", []),
         "clients_status": clients_status,
+        "clients_note": "客戶端接線尚未檢查（屬 INST-02 範圍）",
         "existing_state": {
             "has_agents_dir": has_agents_dir,
             "has_proxy": has_proxy,
             "installed_proxy_version": installed_proxy_version,
             "payload_version": payload_version,
+            "files_match_manifest": files_match,
+            "file_mismatches": file_mismatches,
             "has_legacy_mesh": has_legacy_mesh,
             "has_memory_db": has_memory_db,
             "has_identity_pub": has_identity_pub,
@@ -187,5 +239,6 @@ def probe_environment(
         },
         "proxy_health": proxy_health,
         "recommended_mode": recommended_mode,
+        "indeterminate_reasons": indeterminate_reasons,
     }
     return redact_mapping(result)

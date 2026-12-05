@@ -202,8 +202,25 @@ def execute_apply(
             "plan": plan,
         }
 
+    if mode == "indeterminate":
+        return redact_mapping({
+            "ok": False,
+            "mode": "indeterminate",
+            "applied": False,
+            "exit_code": 2,
+            "error": "無法判定環境狀態，請檢視原因並明確指定模式（例如 update、repair 或 restore）",
+            "reasons": plan.get("indeterminate_reasons", []),
+        })
+
     if mode == "ok":
-        return {"ok": True, "mode": "ok", "applied": False, "status": "unchanged", "exit_code": 0}
+        return {
+            "ok": True,
+            "mode": "ok",
+            "applied": False,
+            "status": "unchanged",
+            "clients_note": "客戶端接線尚未檢查（屬 INST-02 範圍）",
+            "exit_code": 0,
+        }
 
     if mode == "restore":
         target_backup = backup_override or find_latest_backup(agents_home)
@@ -304,6 +321,7 @@ def execute_apply(
                 "applied": True,
                 "exit_code": 0,
                 "clients": client_res,
+                "clients_note": "客戶端接線尚未檢查（屬 INST-02 範圍）",
                 "restore": restore_info,
             })
         except Exception as exc:

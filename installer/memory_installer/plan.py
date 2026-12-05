@@ -95,4 +95,6 @@ def build_plan(
         "autostart_to_disable": autostart_to_disable,
         "service_commands": service_commands,
         "client_actions": client_actions,
+        "indeterminate_reasons": list(env.get("indeterminate_reasons", [])) if effective_mode == "indeterminate" else [],
+        "clients_note": "客戶端接線尚未檢查（屬 INST-02 範圍）",
     }

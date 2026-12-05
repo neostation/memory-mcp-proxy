@@ -163,7 +163,7 @@ class TestInstallerCore(unittest.TestCase):
             self.assertTrue(res1["ok"])
             self.assertEqual(res1["mode"], "new")
 
-            env2 = probe_environment(home_dir=h_new, payload_version="1.3.0", health_checker=svc.health, uv_finder=lambda _: "/bin/uv")
+            env2 = probe_environment(home_dir=h_new, payload_version="1.3.0", manifest=manifest, health_checker=svc.health, uv_finder=lambda _: "/bin/uv")
             self.assertEqual(env2["recommended_mode"], "ok")
             plan2 = build_plan(env2, mode="auto", payload_root=payload, manifest=manifest)
             res2 = execute_apply(plan2, home_dir=h_new, agents_home=h_new / ".agents", payload_root=payload, apply=True, service_runner=svc.runner, health_checker=svc.health)
@@ -182,7 +182,7 @@ class TestInstallerCore(unittest.TestCase):
             res_u = execute_apply(build_plan(env_u, payload_root=payload, manifest=manifest), home_dir=h_upg, agents_home=a_upg, payload_root=payload, apply=True, service_runner=svc_u.runner, health_checker=svc_u.health, wait_health_seconds=0.5)
             self.assertTrue(res_u["ok"])
             self.assertEqual(res_u["mode"], "upgrade")
-            self.assertEqual(probe_environment(home_dir=h_upg, payload_version="1.3.0", health_checker=svc_u.health, uv_finder=lambda _: "/bin/uv")["recommended_mode"], "ok")
+            self.assertEqual(probe_environment(home_dir=h_upg, payload_version="1.3.0", manifest=manifest, health_checker=svc_u.health, uv_finder=lambda _: "/bin/uv")["recommended_mode"], "ok")
 
             # 3. 舊版 proxy 夾具 -> update -> 第二次 ok
             h_upd = root / "h_upd"
@@ -196,23 +196,24 @@ class TestInstallerCore(unittest.TestCase):
             res_p = execute_apply(build_plan(env_p, payload_root=payload, manifest=manifest), home_dir=h_upd, agents_home=a_upd, payload_root=payload, apply=True, service_runner=svc_p.runner, health_checker=svc_p.health, wait_health_seconds=0.5)
             self.assertTrue(res_p["ok"])
             self.assertEqual(res_p["mode"], "update")
-            self.assertEqual(probe_environment(home_dir=h_upd, payload_version="1.3.0", health_checker=svc_p.health, uv_finder=lambda _: "/bin/uv")["recommended_mode"], "ok")
+            self.assertEqual(probe_environment(home_dir=h_upd, payload_version="1.3.0", manifest=manifest, health_checker=svc_p.health, uv_finder=lambda _: "/bin/uv")["recommended_mode"], "ok")
 
             # 4. 新架構缺客戶端夾具 -> repair -> 第二次 ok
             h_rep = root / "h_rep"
             a_rep = h_rep / ".agents"
-            (a_rep / "scripts").mkdir(parents=True)
-            (a_rep / "scripts" / "memory_mcp_proxy.py").write_text('PROXY_VERSION = "1.3.0"\n', encoding="utf-8")
-            (a_rep / "scripts" / "manage_memory_mcp_proxy.py").write_text("# mgr\n", encoding="utf-8")
+            import shutil as _shutil
+            _shutil.copytree(payload, a_rep)
+            (a_rep / "payload_manifest.json").unlink()
             (h_rep / ".claude").mkdir(parents=True)
             (h_rep / ".claude" / "CLAUDE.md").write_text("# My Claude\n", encoding="utf-8")
             svc_r = _FakeServiceController()
-            env_r = probe_environment(home_dir=h_rep, payload_version="1.3.0", health_checker=svc_r.health, uv_finder=lambda _: "/bin/uv")
+            svc_r.running = True
+            env_r = probe_environment(home_dir=h_rep, payload_version="1.3.0", manifest=manifest, health_checker=svc_r.health, uv_finder=lambda _: "/bin/uv")
             self.assertEqual(env_r["recommended_mode"], "repair")
             res_r = execute_apply(build_plan(env_r, payload_root=payload, manifest=manifest), home_dir=h_rep, agents_home=a_rep, payload_root=payload, apply=True, service_runner=svc_r.runner, health_checker=svc_r.health)
             self.assertTrue(res_r["ok"])
             self.assertEqual(res_r["mode"], "repair")
-            self.assertEqual(probe_environment(home_dir=h_rep, payload_version="1.3.0", health_checker=svc_r.health, uv_finder=lambda _: "/bin/uv")["recommended_mode"], "ok")
+            self.assertEqual(probe_environment(home_dir=h_rep, payload_version="1.3.0", manifest=manifest, health_checker=svc_r.health, uv_finder=lambda _: "/bin/uv")["recommended_mode"], "ok")
 
     def test_i3_and_i5_repair_and_upgrade_preserve_protected_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -260,7 +261,7 @@ class TestInstallerCore(unittest.TestCase):
             # repair 只改客戶端檔案，proxy/服務/資料完全不變（I3）
             (home / ".claude" / "CLAUDE.md").write_text("# Reset Claude\n", encoding="utf-8")
             proxy_before = (agents / "scripts" / "memory_mcp_proxy.py").read_bytes()
-            env_r = probe_environment(home_dir=home, payload_version="1.3.0", health_checker=svc.health, uv_finder=lambda _: "/bin/uv")
+            env_r = probe_environment(home_dir=home, payload_version="1.3.0", manifest=manifest, health_checker=svc.health, uv_finder=lambda _: "/bin/uv")
             self.assertEqual(env_r["recommended_mode"], "repair")
             svc.calls.clear()
             res_r = execute_apply(build_plan(env_r, payload_root=payload, manifest=manifest), home_dir=home, agents_home=agents, payload_root=payload, apply=True, service_runner=svc.runner, health_checker=svc.health)

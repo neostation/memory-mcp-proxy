@@ -114,6 +114,7 @@ def run_cli(
         home_dir=home_dir,
         agents_home=agents_home,
         payload_version=payload_version,
+        manifest=manifest,
         port=args.port,
         health_checker=health_checker,
         uv_finder=uv_finder,
