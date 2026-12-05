@@ -123,6 +123,8 @@ class TestTransactionsAndRollback(unittest.TestCase):
             home = root / "home"
             agents = home / ".agents"
             (agents / "scripts").mkdir(parents=True)
+            (agents / "security").mkdir(parents=True)
+            (agents / "security" / "mcp_proxy.token").write_text(("ee" * 32) + "\n", encoding="utf-8")
             (agents / "scripts" / "memory_mcp_proxy.py").write_text('PROXY_VERSION = "1.3.0"\n', encoding="utf-8")
             (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text("# mgr\n", encoding="utf-8")
 

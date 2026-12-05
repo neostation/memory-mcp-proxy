@@ -206,14 +206,16 @@ class TestInstallerCore(unittest.TestCase):
             import shutil as _shutil
             _shutil.copytree(payload, a_rep)
             (a_rep / "payload_manifest.json").unlink()
-            (h_rep / ".claude").mkdir(parents=True)
-            (h_rep / ".claude" / "CLAUDE.md").write_text("# My Claude\n", encoding="utf-8")
+            (a_rep / "security").mkdir(parents=True, exist_ok=True)
+            (a_rep / "security" / "mcp_proxy.token").write_text(("a0" * 32) + "\n", encoding="utf-8")
+            (h_rep / ".codex").mkdir(parents=True)
+            (h_rep / ".codex" / "AGENTS.md").write_text("# My Codex\n", encoding="utf-8")
             svc_r = _FakeServiceController()
             svc_r.running = True
             env_r = probe_environment(home_dir=h_rep, payload_version="1.3.0", manifest=manifest, health_checker=svc_r.health, uv_finder=lambda _: "/bin/uv")
             self.assertEqual(env_r["recommended_mode"], "repair")
             res_r = execute_apply(build_plan(env_r, payload_root=payload, manifest=manifest), home_dir=h_rep, agents_home=a_rep, payload_root=payload, apply=True, service_runner=svc_r.runner, health_checker=svc_r.health)
-            self.assertTrue(res_r["ok"])
+            self.assertTrue(res_r["ok"], res_r)
             self.assertEqual(res_r["mode"], "repair")
             self.assertEqual(probe_environment(home_dir=h_rep, payload_version="1.3.0", manifest=manifest, health_checker=svc_r.health, uv_finder=lambda _: "/bin/uv")["recommended_mode"], "ok")
 
@@ -230,7 +232,7 @@ class TestInstallerCore(unittest.TestCase):
 
             db_bytes = b"SQLITE-DB-BYTES-123"
             key_bytes = b"dummy-group-key-content\n"
-            tok_bytes = b"dummy-proxy-token-abcdef0123456789\n"
+            tok_bytes = (("f0" * 32) + "\n").encode("utf-8")
             agents_md_bytes = b"# Custom Global Instructions\nKeep this untouched.\n"
             agentignore_bytes = b"secret_dir/\n*.pem\n"
             policy_bytes = b'{"local_only_projects": ["custom_proj"]}\n'
