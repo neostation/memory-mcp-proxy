@@ -47,8 +47,9 @@ from memory_installer.plan import VALID_MODES, build_plan  # noqa: E402
 from memory_installer.policy import PolicyViolationError  # noqa: E402
 from memory_installer.probe import probe_environment  # noqa: E402
 from memory_installer.redact import redact_mapping, redact_text  # noqa: E402
+from memory_installer.shim import execute_shim  # noqa: E402
 
-MODES_WITH_STATUS = VALID_MODES + ("status", "pair")
+MODES_WITH_STATUS = VALID_MODES + ("status", "pair", "shim")
 SERVICE_MODES = frozenset({"new", "upgrade", "update"})
 
 
@@ -97,6 +98,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sas", type=str, default=None, help="人工核對後之 6 位數 SAS 驗證碼")
     parser.add_argument("--name", dest="peer_name", type=str, default="peer-device", help="對端設備顯示名稱")
     parser.add_argument("--interactive", action="store_true", help="互動式輸入對端指紋與 SAS")
+    parser.add_argument("--remove", action="store_true", help="移除捷徑或觸發區塊")
+    parser.add_argument("--platform", dest="platform_override", choices=("auto", "posix", "win32"), default="auto", help="指定目標平台（shim 測試用）")
     parser.add_argument("--json", action="store_true", help="以 JSON 格式輸出結果")
     return parser
 
@@ -148,6 +151,21 @@ def run_cli(
             stream=sys.stdout if pair_res.get("ok") else sys.stderr,
         )
         return int(pair_res.get("exit_code", 0 if pair_res.get("ok") else 1))
+
+    if mode == "shim":
+        shim_res = execute_shim(
+            home_dir=home_dir,
+            agents_home=agents_home,
+            remove=bool(args.remove),
+            apply=bool(args.apply),
+            platform_override=None if args.platform_override == "auto" else args.platform_override,
+        )
+        emit_json(
+            shim_res,
+            agents_home=agents_home,
+            stream=sys.stdout if shim_res.get("ok") else sys.stderr,
+        )
+        return int(shim_res.get("exit_code", 0 if shim_res.get("ok") else 1))
 
     selected_clients: Optional[List[str]] = (
         [c.strip() for c in args.clients.split(",") if c.strip()] if args.clients else None
