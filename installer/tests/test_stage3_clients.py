@@ -33,7 +33,7 @@ class TestStage3Clients(unittest.TestCase):
             (agents / "security").mkdir(parents=True)
             (agents / "scripts").mkdir(parents=True)
             (agents / "skills").mkdir(parents=True)
-            tok = "tok_macos_fixture_123456"
+            tok = "aa" * 32
             (agents / "security" / "mcp_proxy.token").write_text(tok + "\n", encoding="utf-8")
 
             # skills 符號連結去重
@@ -133,7 +133,7 @@ class TestStage3Clients(unittest.TestCase):
             agents = home / ".agents"
             (agents / "security").mkdir(parents=True)
             (agents / "skills").mkdir(parents=True)
-            tok = "tok_win_fixture_999"
+            tok = "bb" * 32
             (agents / "security" / "mcp_proxy.token").write_text(tok + "\n", encoding="utf-8")
 
             # Claude：.claude.json 存在但無 mcpServers，且無 .claude/CLAUDE.md
@@ -196,7 +196,7 @@ class TestStage3Clients(unittest.TestCase):
             agents = home / ".agents"
             (agents / "security").mkdir(parents=True)
             (agents / "scripts").mkdir(parents=True)
-            tok = "tok_rollback_clients_777"
+            tok = "cc" * 32
             (agents / "security" / "mcp_proxy.token").write_text(tok + "\n", encoding="utf-8")
 
             # Gemini 為壞 JSON（indeterminate），Codex 正常缺失
@@ -243,7 +243,7 @@ class TestStage3Clients(unittest.TestCase):
             (agents / "scripts").mkdir(parents=True)
             (agents / "scripts" / "memory_mcp_proxy.py").write_text('PROXY_VERSION = "1.3.0"\n', encoding="utf-8")
             (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text("# mgr\n", encoding="utf-8")
-            tok = "tok_inst02_secret_leak_check_999"
+            tok = "dd" * 32
             (agents / "security" / "mcp_proxy.token").write_text(tok + "\n", encoding="utf-8")
             (home / ".codex").mkdir()
             (home / ".gemini").mkdir()
@@ -285,6 +285,66 @@ class TestStage3Clients(unittest.TestCase):
                 if f.is_file():
                     blob += "\n" + f.read_text(encoding="utf-8", errors="ignore")
             self.assertNotIn(tok, blob)
+
+    def test_d40_d41_token_file_permissions_and_prechecks(self) -> None:
+        """D40/D41：含 token 設定檔權限收緊／保留／新建 0600，指令檔保留原權限；缺／空／格式錯 token 拒寫；空 Bearer 判不一致。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            agents = home / ".agents"
+            (agents / "security").mkdir(parents=True)
+            (agents / "scripts").mkdir(parents=True)
+            (agents / "scripts" / "memory_mcp_proxy.py").write_text('PROXY_VERSION = "1.3.0"\n', encoding="utf-8")
+            (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text("# mgr\n", encoding="utf-8")
+            (home / ".codex").mkdir()
+            (home / ".gemini").mkdir()
+            (home / ".gemini" / "config").mkdir()
+
+            # 1) 缺 token、空 token、格式錯誤 token -> repair --apply 一律 exit_code=2 且不寫任何檔案
+            for bad_tok in (None, "", "short-not-hex-token"):
+                tok_file = agents / "security" / "mcp_proxy.token"
+                if bad_tok is None:
+                    if tok_file.exists():
+                        tok_file.unlink()
+                else:
+                    tok_file.write_text(bad_tok, encoding="utf-8")
+                res_bad = subprocess.run(
+                    [sys.executable, str(INSTALLER_DIR / "install.py"), "repair", "--apply", "--clients", "codex,gemini", "--home-dir", str(home)],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+                )
+                self.assertEqual(res_bad.returncode, 2, f"bad_tok={bad_tok!r}")
+                self.assertFalse((home / ".codex" / "config.toml").exists())
+                self.assertFalse((home / ".gemini" / "settings.json").exists())
+
+            # 2) 預覽時 Authorization='Bearer '（空值）判 mismatch，不得判 wired
+            (home / ".gemini" / "settings.json").write_text(
+                json.dumps({"mcpServers": {"memory-mcp-proxy": {"httpUrl": "http://127.0.0.1:49210/mcp", "headers": {"Authorization": "Bearer   "}}}}),
+                encoding="utf-8",
+            )
+            p_empty_bearer = probe_clients(home, agents, port=49210, selected_clients=["gemini"])
+            self.assertEqual(p_empty_bearer["details"]["gemini"]["mcp_status"], "mismatch")
+
+            # 3) D40 權限：0600 原檔保持 0600、0644 原檔收緊為 0600、新建為 0600、全域指令檔保留 0640
+            tok = "ef" * 32
+            (agents / "security" / "mcp_proxy.token").write_text(tok + "\n", encoding="utf-8")
+            codex_toml = home / ".codex" / "config.toml"
+            codex_toml.write_text('model = "gpt-5"\n', encoding="utf-8")
+            gemini_json = home / ".gemini" / "settings.json"
+            codex_inst = home / ".codex" / "AGENTS.md"
+            codex_inst.write_text("# codex inst\n", encoding="utf-8")
+            if os.name != "nt":
+                codex_toml.chmod(0o600)
+                gemini_json.chmod(0o644)
+                codex_inst.chmod(0o640)
+
+            res = apply_clients(home, agents, apply=True, port=49210, selected_clients=["codex", "gemini", "antigravity"])
+            self.assertTrue(res["ok"], res)
+            self.assertIn(str(gemini_json), res["tightened_permissions"])
+            if os.name != "nt":
+                self.assertEqual(codex_toml.lstat().st_mode & 0o777, 0o600)
+                self.assertEqual(gemini_json.lstat().st_mode & 0o777, 0o600)
+                self.assertEqual((home / ".gemini" / "config" / "mcp_config.json").lstat().st_mode & 0o777, 0o600)
+                self.assertEqual(codex_inst.lstat().st_mode & 0o777, 0o640)
 
 
 if __name__ == "__main__":

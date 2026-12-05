@@ -12,7 +12,7 @@ import sys
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from .clients import CLIENT_INSTRUCTION_MAP, KNOWN_CLIENTS, apply_clients, collect_client_write_targets
+from .clients import CLIENT_INSTRUCTION_MAP, KNOWN_CLIENTS, apply_clients, collect_client_write_targets, validate_local_token
 from .fs_ops import (
     atomic_write_bytes,
     chmod_safe,
@@ -384,6 +384,9 @@ def execute_apply(
     assert_no_symlink_components(agents_home, anchor=home_dir)
 
     if mode == "repair":
+        _, tok_err = validate_local_token(agents_home)
+        if tok_err is not None:
+            return redact_mapping({"ok": False, "mode": "repair", "applied": False, "exit_code": 2, "error": tok_err})
         selected = set(selected_clients) if selected_clients else set(KNOWN_CLIENTS)
         for name, dotdir, inst_name in CLIENT_INSTRUCTION_MAP:
             if name not in selected:
@@ -695,6 +698,8 @@ def execute_apply(
             ),
             selected_clients=selected_clients,
         )
+        if not client_res.get("ok"):
+            raise RuntimeError(str(client_res.get("error") or "客戶端接線失敗"))
 
         _write_tx_state(agents_home, backup_dir, state="committed", mode=mode)
         _clear_active_tx(agents_home)

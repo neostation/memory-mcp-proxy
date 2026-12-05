@@ -68,7 +68,7 @@ class TestR5GroupA(unittest.TestCase):
                 if action == "ensure-token":
                     sec = agents / "security"
                     sec.mkdir(parents=True, exist_ok=True)
-                    (sec / "mcp_proxy.token").write_text("fake-tok-r5-a1\n", encoding="utf-8")
+                    (sec / "mcp_proxy.token").write_text(("ab" * 32) + "\n", encoding="utf-8")
                 return {"ok": True, "action": action}
 
             manifest = load_and_verify_manifest(payload)
@@ -190,6 +190,13 @@ class TestR5GroupA(unittest.TestCase):
             fake_uv.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             fake_uv.chmod(0o755)
 
+            def runner_ok(action: str, _opts: Dict[str, Any]) -> Dict[str, Any]:
+                if action == "ensure-token":
+                    sec = agents / "security"
+                    sec.mkdir(parents=True, exist_ok=True)
+                    (sec / "mcp_proxy.token").write_text(("cd" * 32) + "\n", encoding="utf-8")
+                return {"ok": True, "action": action}
+
             manifest = load_and_verify_manifest(payload)
             probe = probe_environment(home_dir=home, payload_version="1.3.0", manifest=manifest, health_checker=lambda _: {"ok": True}, uv_finder=lambda _: str(fake_uv))
             plan = build_plan(probe, mode="new", payload_root=payload, manifest=manifest)
@@ -198,7 +205,7 @@ class TestR5GroupA(unittest.TestCase):
                 home_dir=home,
                 agents_home=agents,
                 payload_root=payload,
-                service_runner=lambda a, _o: {"ok": True, "action": a},
+                service_runner=runner_ok,
                 health_checker=lambda _p: {"ok": True},
                 apply=True,
             )

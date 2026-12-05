@@ -229,7 +229,7 @@ class TestProcessLevelObservability(unittest.TestCase):
                 "    sec.mkdir(parents=True, exist_ok=True)\n"
                 "    tok = sec / 'mcp_proxy.token'\n"
                 "    if not tok.exists():\n"
-                "        tok.write_text('fake_tok_sweep_123456\\n', encoding='utf-8')\n"
+                "        tok.write_text(('a1' * 32) + '\\n', encoding='utf-8')\n"
                 "print(json.dumps({'ok': True, 'installed': True, 'pid_running': True}))\n"
             )
             write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
@@ -693,7 +693,7 @@ class TestProcessLevelObservability(unittest.TestCase):
                 (agents / "security").mkdir(parents=True)
                 (agents / "scripts" / "memory_mcp_proxy.py").write_text('PROXY_VERSION = "1.3.0"\n', encoding="utf-8")
                 (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text("# mgr\n", encoding="utf-8")
-                (agents / "security" / "mcp_proxy.token").write_text("tok_repair_mac_111\n", encoding="utf-8")
+                (agents / "security" / "mcp_proxy.token").write_text(("11" * 32) + "\n", encoding="utf-8")
                 (home / ".codex").mkdir()
                 (home / ".codex" / "config.toml").write_text('model = "gpt-5"\n', encoding="utf-8")
                 (home / ".gemini" / "config").mkdir(parents=True)
@@ -716,7 +716,7 @@ class TestProcessLevelObservability(unittest.TestCase):
                     "#!/usr/bin/env python3\nimport json\nprint(json.dumps({'ok': True}))\n",
                     encoding="utf-8",
                 )
-                (agents / "security" / "mcp_proxy.token").write_text("tok_repair_win_222\n", encoding="utf-8")
+                (agents / "security" / "mcp_proxy.token").write_text(("22" * 32) + "\n", encoding="utf-8")
                 (home / ".claude").mkdir()
                 (home / ".claude.json").write_text('{"numStartups": 5}\n', encoding="utf-8")
                 bdir = root / "bin_claude"

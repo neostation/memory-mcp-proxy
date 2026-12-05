@@ -28,7 +28,7 @@ MCP_SERVER_NAME = "memory-mcp-proxy"
 CODEX_TABLE_NAME = "memory_mcp_proxy"
 
 _CODEX_TABLE_HEADER_RE = re.compile(r"(?m)^\[mcp_servers\.memory_mcp_proxy(?:\.[^\]]+)?\]\s*$")
-_ANY_TABLE_HEADER_RE = re.compile(r"(?m)^\[")
+_TOKEN_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 def _format_agents_import_path(agents_home: Path) -> str:
@@ -144,10 +144,12 @@ def _auth_header_matches(headers: Any, *, token: Optional[str]) -> Tuple[bool, s
     auth = headers.get("Authorization")
     if not isinstance(auth, str) or not auth.startswith("Bearer "):
         return False, "missing_bearer_auth"
+    bearer_val = auth[len("Bearer "):].strip()
+    if not bearer_val:
+        return False, "empty_bearer_token"
     if token is None:
         return True, "shape_ok"
-    expected = f"Bearer {token}"
-    if hmac.compare_digest(auth, expected):
+    if hmac.compare_digest(bearer_val, token):
         return True, "token_ok"
     return False, "token_mismatch"
 
@@ -319,13 +321,18 @@ def _default_claude_runner(args: Sequence[str], *, home_dir: Optional[Path] = No
     )
 
 
-def _load_local_token(agents_home: Path) -> Optional[str]:
+def validate_local_token(agents_home: Path) -> Tuple[Optional[str], Optional[str]]:
+    """D41：驗證本機 mcp_proxy.token 存在且符合 manage_memory_mcp_proxy.py 產生之 64 位十六進位格式。"""
     tok_path = agents_home / "security" / "mcp_proxy.token"
-    if not tok_path.is_file() or is_link_or_reparse(tok_path):
-        return None
+    if not tok_path.exists() or is_link_or_reparse(tok_path) or not tok_path.is_file():
+        return None, "前置條件不足：找不到 mcp_proxy.token，請先讓服務建立權杖"
     raw_bytes, _ = read_file_once(tok_path, anchor=agents_home)
     val = raw_bytes.decode("utf-8", errors="ignore").strip()
-    return val or None
+    if not val:
+        return None, "前置條件不足：mcp_proxy.token 為空，請先讓服務建立有效權杖"
+    if not _TOKEN_HEX_RE.fullmatch(val):
+        return None, "前置條件不足：mcp_proxy.token 格式不符（需為 64 位十六進位字元），請先讓服務重建權杖"
+    return val, None
 
 
 def _combine_client_status(mcp_status: str, inst_status: str) -> str:
@@ -592,22 +599,52 @@ def apply_clients(
             ),
         }
 
-    token = _load_local_token(agents_home) or ""
+    has_any_installed = (
+        ("claude" in selected and ((home_dir / ".claude").is_dir() or (home_dir / ".claude.json").is_file()))
+        or ("codex" in selected and (home_dir / ".codex").is_dir())
+        or ("gemini" in selected and ((home_dir / ".gemini").is_dir() or (home_dir / ".gemini" / "settings.json").is_file()))
+        or ("antigravity" in selected and ((home_dir / ".gemini" / "config").is_dir() or (home_dir / ".gemini" / "antigravity").is_dir()))
+    )
+    token = ""
+    if has_any_installed:
+        tok_val, tok_err = validate_local_token(agents_home)
+        if tok_err is not None:
+            return {
+                "ok": False,
+                "applied": False,
+                "exit_code": 2,
+                "error": tok_err,
+            }
+        assert tok_val is not None
+        token = tok_val
+
     find_claude = claude_cli_finder or (lambda: None if os.environ.get("INST01_DISABLE_CLAUDE_CLI") == "1" else shutil.which("claude"))
     run_claude = claude_runner or (lambda cmd: _default_claude_runner(cmd, home_dir=home_dir))
 
     results: Dict[str, str] = {}
     touched_files: List[str] = []
     skipped_indeterminate: Dict[str, str] = {}
+    tightened_permissions: List[str] = []
     written_real_paths: set[Path] = set()
     backed_up_paths: set[Path] = set()
 
-    def _write_text_with_tracking(target: Path, text: str, bak_rel: str) -> None:
+    def _write_text_with_tracking(target: Path, text: str, bak_rel: str, *, contains_token: bool) -> None:
         real = _resolve_in_home_target(target, home_dir=home_dir)
         if real in written_real_paths:
             return
         existed = real.is_file()
+        write_mode = 0o600 if contains_token else 0o644
         if existed:
+            if os.name != "nt":
+                orig_mode = real.lstat().st_mode & 0o777
+                if contains_token:
+                    if orig_mode & 0o077:
+                        write_mode = 0o600
+                        tightened_permissions.append(str(real))
+                    else:
+                        write_mode = orig_mode
+                else:
+                    write_mode = orig_mode
             if backup_fn is not None and real not in backed_up_paths:
                 backup_fn(real, bak_rel)
                 backed_up_paths.add(real)
@@ -615,7 +652,7 @@ def apply_clients(
             if created_fn is not None:
                 created_fn(real)
             mkdir_safe(real.parent, anchor=home_dir, mode=0o755)
-        atomic_write_text(real, text, anchor=home_dir, mode=0o644)
+        atomic_write_text(real, text, anchor=home_dir, mode=write_mode)
         written_real_paths.add(real)
         if not existed and on_created_written is not None:
             on_created_written(real)
@@ -635,7 +672,7 @@ def apply_clients(
         updated, status = _upsert_policy_import_block(orig, agents_home)
         results[f"{name}_instruction"] = status
         if status != "unchanged":
-            _write_text_with_tracking(real_inst, updated, f"clients/{name}_{inst_name}")
+            _write_text_with_tracking(real_inst, updated, f"clients/{name}_{inst_name}", contains_token=False)
 
     # 1. Claude Code MCP（優先使用 CLI；無 CLI 不直接改 .claude.json）
     if "claude" in selected and ((home_dir / ".claude").is_dir() or (home_dir / ".claude.json").is_file()):
@@ -678,7 +715,7 @@ def apply_clients(
                 results["codex_mcp"] = "indeterminate"
             else:
                 new_toml = _edit_codex_toml_text(raw_text, port=port, token=token)
-                _write_text_with_tracking(cfg_toml, new_toml, "clients/codex_config.toml")
+                _write_text_with_tracking(cfg_toml, new_toml, "clients/codex_config.toml", contains_token=True)
                 # 寫入後再次以 tomllib 驗證
                 real_toml = _resolve_in_home_target(cfg_toml, home_dir=home_dir)
                 tomllib.loads(read_file_once(real_toml, anchor=home_dir)[0].decode("utf-8"))
@@ -707,7 +744,7 @@ def apply_clients(
                 }
                 obj["mcpServers"] = servers
                 out_text = json.dumps(obj, ensure_ascii=False, indent=indent) + "\n"
-                _write_text_with_tracking(gs, out_text, "clients/gemini_settings.json")
+                _write_text_with_tracking(gs, out_text, "clients/gemini_settings.json", contains_token=True)
                 results["gemini_mcp"] = "wired"
 
     # 4. Antigravity (.gemini/config/mcp_config.json，連結只寫實檔一次，antigravity-ide 空檔略過)
@@ -739,7 +776,7 @@ def apply_clients(
                     }
                     obj["mcpServers"] = servers
                     out_text = json.dumps(obj, ensure_ascii=False, indent=indent) + "\n"
-                    _write_text_with_tracking(target_ag, out_text, "clients/antigravity_mcp_config.json")
+                    _write_text_with_tracking(target_ag, out_text, "clients/antigravity_mcp_config.json", contains_token=True)
                     results["antigravity_mcp"] = "wired"
 
     return {
@@ -748,4 +785,5 @@ def apply_clients(
         "results": results,
         "touched_files": touched_files,
         "skipped_indeterminate": skipped_indeterminate,
+        "tightened_permissions": tightened_permissions,
     }
