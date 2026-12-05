@@ -99,7 +99,7 @@ class TestStage2Shim(unittest.TestCase):
             self.assertEqual(again.returncode, 0, again.stderr)
             self.assertEqual(json.loads(again.stdout)["status"], "unchanged")
 
-            # 4) 使用者改過內容後移除被拒
+            # 4) 使用者改過內容後移除被拒，再以 --replace-shim 備份並覆蓋測試 D33
             shim_file.write_text("#!/bin/sh\necho user modified\n", encoding="utf-8")
             refuse_rm = subprocess.run(
                 [sys.executable, str(INSTALLER_DIR / "install.py"), "shim", "--remove", "--apply", "--home-dir", str(home), "--platform", "posix"],
@@ -111,9 +111,9 @@ class TestStage2Shim(unittest.TestCase):
             self.assertEqual(refuse_rm.returncode, 2)
             self.assertTrue(shim_file.is_file())
 
-            # 5) 恢復原始內容（再次套用）後可正常移除，且狀態檔位於 backups 下
+            # 5) 以 --replace-shim 套用覆蓋，再移除會還原回使用者改過的那份內容
             fix = subprocess.run(
-                [sys.executable, str(INSTALLER_DIR / "install.py"), "shim", "--apply", "--home-dir", str(home), "--platform", "posix"],
+                [sys.executable, str(INSTALLER_DIR / "install.py"), "shim", "--apply", "--replace-shim", "--home-dir", str(home), "--platform", "posix"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -123,16 +123,60 @@ class TestStage2Shim(unittest.TestCase):
             self.assertTrue((agents / "backups" / "installer_shim_state.json").is_file())
             self.assertFalse((agents / "conf").exists())
 
-            rm_ok = subprocess.run(
+            rm_restore = subprocess.run(
                 [sys.executable, str(INSTALLER_DIR / "install.py"), "shim", "--remove", "--apply", "--home-dir", str(home), "--platform", "posix"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
                 check=False,
             )
-            self.assertEqual(rm_ok.returncode, 0, rm_ok.stderr)
-            self.assertEqual(json.loads(rm_ok.stdout)["status"], "removed")
-            self.assertFalse(shim_file.exists())
+            self.assertEqual(rm_restore.returncode, 0, rm_restore.stderr)
+            self.assertEqual(json.loads(rm_restore.stdout)["status"], "restored_backup")
+            self.assertEqual(shim_file.read_text(encoding="utf-8"), "#!/bin/sh\necho user modified\n")
+
+    def test_d33_no_overwrite_user_file_replace_backup_and_restore_on_remove(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            bin_dir = home / ".local" / "bin"
+            bin_dir.mkdir(parents=True)
+            shim_file = bin_dir / "memory-installer"
+            orig_bytes = b"#!/bin/sh\necho custom-user-tool\n"
+            shim_file.write_bytes(orig_bytes)
+            if os.name != "nt":
+                shim_file.chmod(0o700)
+
+            # 1) 無狀態記錄且內容不同：預覽與套用皆預設拒絕（exit_code=2），原檔位元組不變
+            for extra in ([], ["--apply"]):
+                p = subprocess.run(
+                    [sys.executable, str(INSTALLER_DIR / "install.py"), "shim", *extra, "--home-dir", str(home), "--platform", "posix"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+                )
+                self.assertEqual(p.returncode, 2, extra)
+                self.assertEqual(shim_file.read_bytes(), orig_bytes)
+
+            # 2) 明確 --replace-shim：先備份原檔再寫入
+            rep = subprocess.run(
+                [sys.executable, str(INSTALLER_DIR / "install.py"), "shim", "--apply", "--replace-shim", "--home-dir", str(home), "--platform", "posix"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+            )
+            self.assertEqual(rep.returncode, 0, rep.stderr)
+            rep_json = json.loads(rep.stdout)
+            self.assertEqual(rep_json["status"], "replaced")
+            bak_path = Path(rep_json["backup_path"])
+            self.assertTrue(bak_path.is_file())
+            self.assertEqual(bak_path.read_bytes(), orig_bytes)
+
+            # 3) 移除捷徑時還原備份原檔（含位元組與權限）
+            rm = subprocess.run(
+                [sys.executable, str(INSTALLER_DIR / "install.py"), "shim", "--remove", "--apply", "--home-dir", str(home), "--platform", "posix"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+            )
+            self.assertEqual(rm.returncode, 0, rm.stderr)
+            self.assertEqual(json.loads(rm.stdout)["status"], "restored_backup")
+            self.assertEqual(shim_file.read_bytes(), orig_bytes)
+            if os.name != "nt":
+                self.assertEqual(shim_file.stat().st_mode & 0o777, 0o700)
 
     def test_windows_shim_static_content(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

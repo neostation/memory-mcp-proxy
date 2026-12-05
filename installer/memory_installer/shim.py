@@ -1,15 +1,19 @@
-"""指令捷徑管理（D30：於 ~/.local/bin 建立／移除固定內容捷徑，不改 shell 設定檔）。"""
+"""指令捷徑管理（D30/D33：於 ~/.local/bin 建立／取代備份／移除還原，不覆蓋使用者既有檔案）。"""
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict, Optional
+import time
+from typing import Any, Dict, List, Optional, Tuple
 
-from .fs_ops import atomic_write_bytes, mkdir_safe, read_file_once, resolve_checked_path, unlink_safe
+from .apply import _clear_active_tx, _record_created_file_hash, _write_tx_state
+from .fs_ops import atomic_write_bytes, copy_file_atomic, mkdir_safe, read_file_once, resolve_checked_path, unlink_safe
 from .policy import PolicyViolationError, assert_no_symlink_components
+from .restore import create_exclusive_backup_dir, restore_from_backup, write_restore_artifacts
 
 SHIM_STATE_FILENAME = "installer_shim_state.json"
 
@@ -79,15 +83,17 @@ def execute_shim(
     home_dir: Path,
     agents_home: Path,
     remove: bool = False,
+    replace: bool = False,
     apply: bool = False,
     platform_override: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """D30：建立或移除 ~/.local/bin/memory-installer（或 .cmd）捷徑，預設乾跑。"""
+    """D30/D33：建立、備份取代或移除捷徑；目標既有檔案非本工具建立者預設拒絕覆蓋，移除時還原備份。"""
     home_dir = resolve_checked_path(home_dir)
     agents_home = resolve_checked_path(agents_home)
     is_win = _is_windows_target(platform_override)
 
-    bin_dir = home_dir / ".local" / "bin"
+    local_dir = home_dir / ".local"
+    bin_dir = local_dir / "bin"
     shim_name = "memory-installer.cmd" if is_win else "memory-installer"
     shim_path = bin_dir / shim_name
     content_text = WINDOWS_SHIM_CONTENT if is_win else POSIX_SHIM_CONTENT
@@ -133,20 +139,39 @@ def execute_shim(
                 "applied": False,
                 "exit_code": 2,
                 "shim_path": str(shim_path),
-                "error": "捷徑內容與記錄雜湊不符（可能經使用者修改），已保留未刪除",
+                "error": "捷徑內容與記錄雜湊不符（可能經使用者修改或非本工具建立），已保留未刪除",
             }
+        backup_raw = rec.get("backup_path") if isinstance(rec, dict) else None
+        backup_sha = rec.get("backup_sha256") if isinstance(rec, dict) else None
+        backup_mode = rec.get("backup_mode") if isinstance(rec, dict) else None
+        has_backup = isinstance(backup_raw, str) and bool(backup_raw) and isinstance(backup_sha, str)
         if not apply:
             return {
                 "ok": True,
                 "mode": "shim",
                 "action": "remove",
-                "status": "would_remove",
+                "status": "would_restore_backup" if has_backup else "would_remove",
                 "applied": False,
                 "dry_run": True,
                 "exit_code": 0,
                 "shim_path": str(shim_path),
             }
-        unlink_safe(shim_path, anchor=home_dir)
+        if has_backup:
+            bak_path = Path(backup_raw)
+            copy_file_atomic(
+                bak_path,
+                shim_path,
+                src_anchor=agents_home,
+                dst_anchor=home_dir,
+                expected_sha256=backup_sha,
+                mode=int(backup_mode) if isinstance(backup_mode, int) else 0o755,
+            )
+            unlink_safe(bak_path, anchor=agents_home)
+            result_status = "restored_backup"
+        else:
+            unlink_safe(shim_path, anchor=home_dir)
+            result_status = "removed"
+
         if state_path.is_file() and str(shim_path) in state:
             del state[str(shim_path)]
             atomic_write_bytes(
@@ -159,17 +184,43 @@ def execute_shim(
             "ok": True,
             "mode": "shim",
             "action": "remove",
-            "status": "removed",
+            "status": result_status,
             "applied": True,
             "exit_code": 0,
             "shim_path": str(shim_path),
         }
 
-    # 建立或更新捷徑
-    exists = shim_path.is_file()
+    # D33：檢查既有目標是否為非本工具建立或經使用者修改
+    exists = shim_path.exists()
+    state = _load_shim_state(state_path, anchor=home_dir)
+    rec = state.get(str(shim_path))
+    recorded_sha = rec.get("sha256") if isinstance(rec, dict) else None
+    cur_sha: Optional[str] = None
+    cur_mode: int = 0o755
     if exists:
+        if not shim_path.is_file():
+            return {"ok": False, "mode": "shim", "exit_code": 2, "error": f"目標非一般檔案，拒絕覆蓋: {shim_path}"}
         _, cur_sha = read_file_once(shim_path, anchor=home_dir)
-        status = "unchanged" if cur_sha == expected_sha else "would_update"
+        cur_mode = shim_path.lstat().st_mode & 0o777
+        if cur_sha == expected_sha:
+            status = "unchanged"
+        elif recorded_sha == cur_sha:
+            status = "would_update"
+        elif replace:
+            status = "would_replace"
+        else:
+            return {
+                "ok": False,
+                "mode": "shim",
+                "action": "install",
+                "status": "conflict",
+                "applied": False,
+                "dry_run": not apply,
+                "exit_code": 2,
+                "shim_path": str(shim_path),
+                "error": "目標位置已有非本工具建立或經使用者修改之檔案，預設拒絕覆蓋（若確定取代請加上 --replace-shim）",
+                "path_advice": path_advice,
+            }
     else:
         status = "would_create"
 
@@ -184,31 +235,111 @@ def execute_shim(
             "exit_code": 0,
             "shim_path": str(shim_path),
             "sha256": expected_sha,
+            "will_backup_existing": status == "would_replace",
             "path_advice": path_advice,
         }
 
-    if status != "unchanged":
+    if status == "unchanged":
+        mkdir_safe(state_dir, anchor=home_dir, mode=0o755)
+        if not isinstance(rec, dict) or rec.get("sha256") != expected_sha:
+            state[str(shim_path)] = {"sha256": expected_sha, "platform": "win32" if is_win else "posix"}
+            atomic_write_bytes(
+                state_path,
+                (json.dumps(state, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+                anchor=home_dir,
+                mode=0o644,
+            )
+        return {
+            "ok": True,
+            "mode": "shim",
+            "action": "install",
+            "status": "unchanged",
+            "applied": True,
+            "exit_code": 0,
+            "shim_path": str(shim_path),
+            "sha256": expected_sha,
+            "state_path": str(state_path),
+            "path_advice": path_advice,
+        }
+
+    tx_started_at_ns = time.time_ns()
+    backup_dir = create_exclusive_backup_dir(state_dir, "shim", anchor=home_dir)
+    backup_pairs: List[Tuple[Path, Path]] = []
+    created_files: List[Path] = []
+    created_hashes: Dict[Path, str] = {}
+    created_dirs: List[Path] = []
+    if not local_dir.exists():
+        created_dirs.append(local_dir)
+    if not bin_dir.exists():
+        created_dirs.append(bin_dir)
+
+    orig_bak_path: Optional[Path] = None
+    try:
+        if exists:
+            bak_for_tx = backup_dir / f"shim_{shim_name}"
+            copy_file_atomic(shim_path, bak_for_tx, src_anchor=home_dir, dst_anchor=backup_dir)
+            backup_pairs.append((bak_for_tx, shim_path))
+        else:
+            created_files.append(shim_path)
+            created_hashes[shim_path] = expected_sha
+
+        write_restore_artifacts(
+            backup_dir,
+            backup_pairs=backup_pairs,
+            created_files=created_files,
+            created_expected_hashes=created_hashes,
+            created_dirs=created_dirs,
+            agents_home=agents_home,
+            home_dir=home_dir,
+            tx_started_at_ns=tx_started_at_ns,
+            tx_kind="shim",
+        )
+        _write_tx_state(agents_home, backup_dir, state="applying_shim", mode="shim")
+
+        new_entry: Dict[str, Any] = {"sha256": expected_sha, "platform": "win32" if is_win else "posix"}
+        if status == "would_replace" and cur_sha is not None:
+            ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+            orig_bak_path = state_dir / f"shim-orig-{shim_name}-{ts}-{os.getpid()}.bak"
+            copy_file_atomic(shim_path, orig_bak_path, src_anchor=home_dir, dst_anchor=agents_home)
+            new_entry["backup_path"] = str(orig_bak_path)
+            new_entry["backup_sha256"] = cur_sha
+            new_entry["backup_mode"] = cur_mode
+        elif isinstance(rec, dict) and isinstance(rec.get("backup_path"), str):
+            new_entry["backup_path"] = rec["backup_path"]
+            new_entry["backup_sha256"] = rec.get("backup_sha256")
+            new_entry["backup_mode"] = rec.get("backup_mode")
+
         mkdir_safe(bin_dir, anchor=home_dir, mode=0o755)
         atomic_write_bytes(shim_path, content_bytes, anchor=home_dir, mode=mode)
-    mkdir_safe(state_dir, anchor=home_dir, mode=0o755)
-    state = _load_shim_state(state_path, anchor=home_dir)
-    state[str(shim_path)] = {"sha256": expected_sha, "platform": "win32" if is_win else "posix"}
-    atomic_write_bytes(
-        state_path,
-        (json.dumps(state, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
-        anchor=home_dir,
-        mode=0o644,
-    )
+        if not exists:
+            _record_created_file_hash(backup_dir, shim_path, agents_home=agents_home, home_dir=home_dir)
+        state[str(shim_path)] = new_entry
+        atomic_write_bytes(
+            state_path,
+            (json.dumps(state, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+            anchor=home_dir,
+            mode=0o644,
+        )
+        _write_tx_state(agents_home, backup_dir, state="committed", mode="shim")
+        _clear_active_tx(agents_home)
+    except Exception as exc:
+        try:
+            restore_from_backup(backup_dir, agents_home=agents_home, home_dir=home_dir, apply=True, restart_service=False)
+        except Exception:
+            pass
+        return {"ok": False, "mode": "shim", "exit_code": 1, "error": str(exc)}
 
+    out_status = "replaced" if status == "would_replace" else ("updated" if exists else "created")
     return {
         "ok": True,
         "mode": "shim",
         "action": "install",
-        "status": "unchanged" if status == "unchanged" else ("updated" if exists else "created"),
+        "status": out_status,
         "applied": True,
         "exit_code": 0,
         "shim_path": str(shim_path),
         "sha256": expected_sha,
         "state_path": str(state_path),
+        "backup_path": str(orig_bak_path) if orig_bak_path else new_entry.get("backup_path"),
         "path_advice": path_advice,
     }

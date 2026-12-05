@@ -100,6 +100,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--name", dest="peer_name", type=str, default="peer-device", help="對端設備顯示名稱")
     parser.add_argument("--interactive", action="store_true", help="互動式輸入對端指紋與 SAS")
     parser.add_argument("--remove", action="store_true", help="移除捷徑或觸發區塊")
+    parser.add_argument("--replace-shim", action="store_true", help="若捷徑目標已有其他檔案，先備份原檔再取代")
     parser.add_argument("--platform", dest="platform_override", choices=("auto", "posix", "win32"), default="auto", help="指定目標平台（shim 測試用）")
     parser.add_argument("--json", action="store_true", help="以 JSON 格式輸出結果")
     return parser
@@ -158,6 +159,7 @@ def run_cli(
             home_dir=home_dir,
             agents_home=agents_home,
             remove=bool(args.remove),
+            replace=bool(args.replace_shim),
             apply=bool(args.apply),
             platform_override=None if args.platform_override == "auto" else args.platform_override,
         )

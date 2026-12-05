@@ -336,6 +336,7 @@ def _validate_manifest_entry_target(
     is_created_dir: bool = False,
     allow_pair_key: bool = False,
     allow_trigger_agents_md: bool = False,
+    allow_shim_targets: bool = False,
 ) -> Tuple[Path, str]:
     if scope not in ("agents_home", "home_dir"):
         raise BackupManifestError(f"備份清冊含無效 scope: {scope!r}")
@@ -373,10 +374,11 @@ def _validate_manifest_entry_target(
             if not pair_key_ok and not trigger_md_ok and not is_whitelisted_rel_path(sub_agents_rel) and sub_low not in ("scripts/memory_gateway_hub.py",):
                 raise BackupManifestError(f"備份清冊還原路徑不在白名單內: {sub_agents_rel!r}")
     else:
-        if is_created_file and low not in ALLOWED_HOME_CREATED_TARGETS:
+        shim_ok = allow_shim_targets and low in (".local/bin/memory-installer", ".local/bin/memory-installer.cmd")
+        if is_created_file and not shim_ok and low not in ALLOWED_HOME_CREATED_TARGETS:
             raise BackupManifestError(f"家目錄範圍新建清單含不允許的路徑: {norm_rel!r}")
         if not is_created_file and not is_created_dir:
-            if not (low.startswith("clients/") or low in ALLOWED_HOME_CREATED_TARGETS or low.startswith(".claude/") or low.startswith(".codex/") or low.startswith(".gemini/") or low.startswith("library/launchagents/")):
+            if not (shim_ok or low.startswith("clients/") or low in ALLOWED_HOME_CREATED_TARGETS or low.startswith(".claude/") or low.startswith(".codex/") or low.startswith(".gemini/") or low.startswith("library/launchagents/")):
                 raise BackupManifestError(f"家目錄範圍還原路徑不在白名單內: {norm_rel!r}")
 
     return target, low
@@ -447,6 +449,7 @@ def load_and_validate_backup_manifest(
 
     allow_pair_key = manifest.get("tx_kind") == "pair"
     allow_trigger_agents_md = manifest.get("tx_kind") == "trigger"
+    allow_shim_targets = manifest.get("tx_kind") == "shim"
     validated_restores: List[Tuple[Path, Path, str]] = []
     for item in manifest.get("restores", []):
         if not isinstance(item, dict):
@@ -471,6 +474,7 @@ def load_and_validate_backup_manifest(
             home_dir=home_dir,
             allow_pair_key=allow_pair_key,
             allow_trigger_agents_md=allow_trigger_agents_md,
+            allow_shim_targets=allow_shim_targets,
         )
         validated_restores.append((bak_path, target, expected_bak_sha))
 
@@ -489,6 +493,7 @@ def load_and_validate_backup_manifest(
             is_created_file=True,
             allow_pair_key=allow_pair_key,
             allow_trigger_agents_md=allow_trigger_agents_md,
+            allow_shim_targets=allow_shim_targets,
         )
         created_sha = item.get("created_sha256") if isinstance(item.get("created_sha256"), str) else None
         if created_sha is None:
