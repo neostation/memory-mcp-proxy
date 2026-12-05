@@ -193,6 +193,33 @@ def probe_environment(
     if has_proxy:
         files_match, file_mismatches = check_installed_files_match_manifest(ahome, manifest)
 
+    running_version = (
+        str(proxy_health.get("version"))
+        if proxy_health.get("ok") and proxy_health.get("version")
+        else None
+    )
+    drift_status = "not_installed"
+    drift_reason: Optional[str] = None
+    drift_action: Optional[str] = None
+    if has_proxy:
+        if running_version is None:
+            drift_status = "indeterminate"
+            drift_reason = "無法取得執行中服務版本，無法判定版本是否一致"
+            drift_action = "inspect_service"
+        elif installed_proxy_version is not None and installed_proxy_version != running_version:
+            drift_status = "drift"
+            drift_action = "update_and_restart"
+            if is_version_older(running_version, installed_proxy_version):
+                drift_reason = f"磁碟檔案已是新版（{installed_proxy_version}），但服務仍執行舊版（{running_version}）"
+            else:
+                drift_reason = f"磁碟檔案為舊版（{installed_proxy_version}），但服務執行新版（{running_version}）"
+        elif manifest is not None and not files_match:
+            drift_status = "hash_mismatch"
+            drift_reason = f"版本一致但已安裝檔案雜湊與清冊不符（{len(file_mismatches)} 項）"
+            drift_action = "update_and_restart"
+        else:
+            drift_status = "consistent"
+
     if not has_agents_dir or not has_any_arch:
         recommended_mode = "new"
     elif not has_proxy:
@@ -200,6 +227,9 @@ def probe_environment(
     elif installed_proxy_version is None:
         recommended_mode = "indeterminate"
         indeterminate_reasons.append("無法解析已安裝的 PROXY_VERSION")
+    elif drift_status == "drift":
+        recommended_mode = "indeterminate"
+        indeterminate_reasons.append(f"版本漂移：{drift_reason}，建議使用 update 模式更新並重啟")
     elif payload_version and is_version_older(installed_proxy_version, payload_version):
         recommended_mode = "update"
     elif payload_version and is_version_newer(installed_proxy_version, payload_version):
@@ -210,6 +240,9 @@ def probe_environment(
     elif not proxy_health.get("ok"):
         recommended_mode = "indeterminate"
         indeterminate_reasons.append("Proxy 健康檢查未通過")
+    elif running_version is None:
+        recommended_mode = "indeterminate"
+        indeterminate_reasons.append("無法取得執行中服務版本，無法判定版本是否一致")
     elif manifest is not None and not files_match:
         recommended_mode = "indeterminate"
         indeterminate_reasons.append(f"已安裝檔案雜湊與清冊不符（{len(file_mismatches)} 項）")
@@ -235,6 +268,15 @@ def probe_environment(
         "detected_agents": clients_status.get("detected", []),
         "clients_status": clients_status,
         "clients_note": "客戶端接線尚未檢查（屬 INST-02 範圍）",
+        "version_drift": {
+            "status": drift_status,
+            "disk_version": installed_proxy_version,
+            "running_version": running_version,
+            "payload_version": payload_version,
+            "files_match_manifest": files_match,
+            "recommended_action": drift_action,
+            "reason": drift_reason,
+        },
         "existing_state": {
             "has_agents_dir": has_agents_dir,
             "has_proxy": has_proxy,
