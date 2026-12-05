@@ -560,25 +560,13 @@ def execute_apply(
         _write_tx_state(agents_home, backup_dir, state="prepared", mode=mode)
 
         # 全部副作用皆在交易日誌之後執行：建目錄、改權限、停服務、套用、服務、健康檢查、客戶端
+        # 注意：快照（backup_manifest.json 與 SNAPSHOT_COMPLETE）一旦寫入即保持不可變，避免中途更新造成不一致
         _write_tx_state(agents_home, backup_dir, state="creating_dirs", mode=mode)
         for d in skeleton_dirs:
             if d not in created_dirs and mkdir_safe(d, anchor=home_dir):
                 created_dirs.append(d)
         chmod_safe(agents_home / "conf", 0o700, anchor=home_dir)
         chmod_safe(agents_home / "security", 0o700, anchor=home_dir)
-
-        restore_info = write_restore_artifacts(
-            backup_dir,
-            backup_pairs=backup_pairs,
-            created_files=created_files,
-            created_dirs=created_dirs,
-            dir_modes=dir_modes_before,
-            agents_home=agents_home,
-            home_dir=home_dir,
-            service_was_installed=service_was_installed,
-            service_was_running=service_was_running,
-            service_installed_by_tx=False,
-        )
         _write_tx_state(agents_home, backup_dir, state="prepared", mode=mode)
 
         if service_was_installed and service_was_running:
@@ -627,18 +615,6 @@ def execute_apply(
         if not tok_res.get("ok"):
             raise RuntimeError(f"服務步驟 ensure-token 失敗: {tok_res.get('error', 'unknown')}")
 
-        restore_info = write_restore_artifacts(
-            backup_dir,
-            backup_pairs=backup_pairs,
-            created_files=created_files,
-            created_dirs=created_dirs,
-            dir_modes=dir_modes_before,
-            agents_home=agents_home,
-            home_dir=home_dir,
-            service_was_installed=service_was_installed,
-            service_was_running=service_was_running,
-            service_installed_by_tx=True,
-        )
         inst_res = runner("install", svc_opts)
         if not inst_res.get("ok"):
             raise RuntimeError(f"服務步驟 install 失敗: {inst_res.get('error', 'unknown')}")
@@ -668,18 +644,6 @@ def execute_apply(
             selected_clients=selected_clients,
         )
 
-        restore_info = write_restore_artifacts(
-            backup_dir,
-            backup_pairs=backup_pairs,
-            created_files=created_files,
-            created_dirs=created_dirs,
-            dir_modes=dir_modes_before,
-            agents_home=agents_home,
-            home_dir=home_dir,
-            service_was_installed=service_was_installed,
-            service_was_running=service_was_running,
-            service_installed_by_tx=True,
-        )
         _write_tx_state(agents_home, backup_dir, state="committed", mode=mode)
         _clear_active_tx(agents_home)
 

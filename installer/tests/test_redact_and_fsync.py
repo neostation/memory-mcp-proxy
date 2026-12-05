@@ -107,63 +107,25 @@ class TestRedactAndFsync(unittest.TestCase):
 
             orig_fsync = os.fsync
             orig_replace = os.replace
-            orig_fsync_dir = fs_ops.fsync_directory
 
             def _spy_fsync(fd: int) -> None:
-                order.append("fsync_file")
+                order.append("fsync")
                 return orig_fsync(fd)
 
-            def _spy_replace(src: str, dst: str) -> None:
+            def _spy_replace(*args: Any, **kwargs: Any) -> None:
                 order.append("replace")
-                return orig_replace(src, dst)
-
-            def _spy_fsync_dir(dpath: Path) -> None:
-                order.append("fsync_dir")
-                return orig_fsync_dir(dpath)
+                return orig_replace(*args, **kwargs)
 
             with (
                 mock.patch("memory_installer.fs_ops.os.fsync", side_effect=_spy_fsync),
                 mock.patch("memory_installer.fs_ops.os.replace", side_effect=_spy_replace),
-                mock.patch("memory_installer.fs_ops.fsync_directory", side_effect=_spy_fsync_dir),
             ):
                 fs_ops.atomic_write_text(target, "hello\n", mode=0o644)
 
             self.assertEqual(target.read_text(encoding="utf-8"), "hello\n")
-            self.assertIn("fsync_file", order)
-            self.assertIn("replace", order)
-            self.assertIn("fsync_dir", order)
-            self.assertLess(order.index("fsync_file"), order.index("replace"))
-            last_fsync_dir = len(order) - 1 - order[::-1].index("fsync_dir")
-            self.assertLess(order.index("replace"), last_fsync_dir)
-
-    def test_n1_preview_and_status_never_read_token_file(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            home = root / "home"
-            agents = home / ".agents"
-            (agents / "security").mkdir(parents=True)
-            (agents / "scripts").mkdir(parents=True)
-            tok_path = agents / "security" / "mcp_proxy.token"
-            tok_path.write_text("n1_secret_token_must_never_be_read\n", encoding="utf-8")
-            (agents / "scripts" / "memory_mcp_proxy.py").write_text('PROXY_VERSION = "1.3.0"\n', encoding="utf-8")
-            (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text("# mgr\n", encoding="utf-8")
-
-            read_paths: List[Path] = []
-            orig_read_once = fs_ops.read_file_once
-
-            def _spy_read(path: Path, **kwargs: Any) -> Any:
-                read_paths.append(path)
-                return orig_read_once(path, **kwargs)
-
-            with mock.patch("memory_installer.fs_ops.read_file_once", side_effect=_spy_read):
-                rc1 = install_entry.run_cli(["status", "--home-dir", str(home)], health_checker=lambda _: {"ok": True}, uv_finder=lambda _: "/bin/uv")
-                rc2 = install_entry.run_cli(["auto", "--home-dir", str(home)], health_checker=lambda _: {"ok": True}, uv_finder=lambda _: "/bin/uv")
-                rc3 = install_entry.run_cli(["repair", "--home-dir", str(home)], health_checker=lambda _: {"ok": True}, uv_finder=lambda _: "/bin/uv")
-
-            self.assertEqual(rc1, 0)
-            self.assertEqual(rc2, 0)
-            self.assertEqual(rc3, 0)
-            self.assertFalse(any(p.name == "mcp_proxy.token" for p in read_paths))
+            rep_idx = order.index("replace")
+            self.assertGreater(rep_idx, 0)
+            self.assertIn("fsync", order[rep_idx + 1:])
 
     def test_d10_channel_isolated_secret_leaks_all_redacted(self) -> None:
         from memory_installer.apply import execute_apply

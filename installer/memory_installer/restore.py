@@ -492,8 +492,16 @@ def restore_from_backup(
             except Exception as exc:
                 failed_steps.append(f"stop_service: {exc}")
 
-        # 2. 若原本未註冊服務但本次交易曾註冊，解除新服務註冊
-        if service_runner is not None and service_installed_by_tx and not service_was_installed:
+        # 2. 若原本未註冊服務但本次交易曾進入安裝服務階段，解除新服務註冊
+        tx_file = agents_home / "backups" / "active_transaction.json"
+        tx_installed = False
+        if tx_file.is_file() and not tx_file.is_symlink():
+            try:
+                tx_data = json.loads(read_file_once(tx_file, anchor=agents_home)[0].decode("utf-8"))
+                tx_installed = tx_data.get("state") in ("installing_service", "starting_service", "verifying")
+            except Exception:
+                pass
+        if service_runner is not None and (service_installed_by_tx or tx_installed) and not service_was_installed:
             if (agents_home / "scripts" / "manage_memory_mcp_proxy.py").is_file():
                 try:
                     un_res = service_runner("uninstall", svc_opts)
