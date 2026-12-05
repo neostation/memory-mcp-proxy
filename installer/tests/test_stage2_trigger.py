@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -147,6 +148,64 @@ class TestStage2Trigger(unittest.TestCase):
             self.assertFalse(res_rb["ok"])
             self.assertTrue(res_rb["rolled_back"])
             self.assertEqual(agents_md.read_bytes(), orig)
+
+    def test_d35_seven_fixtures_exact_roundtrip_0600_mode_and_conservative_remove(self) -> None:
+        """D35：七種夾具插入後移除皆逐位元組還原、保留 0600 權限、編輯相鄰內容後保守移除。"""
+        fixtures = {
+            "lf": b"# Header\nbody\n",
+            "crlf": b"# Header\r\nbody\r\n",
+            "mixed_nl": b"# Header\r\nbody_lf\nline3\r\n",
+            "no_trailing_nl": b"# Header\nbody_without_nl",
+            "empty": b"",
+            "with_local_paths": (
+                b"# Header\n"
+                b"<!-- BEGIN LOCAL_DEVICE_PATHS -->\n"
+                b"ROOT=/Volumes/Projects\n"
+                b"<!-- END LOCAL_DEVICE_PATHS -->\n"
+            ),
+            "adjacent_blank_lines": b"# Header\n\n\n",
+        }
+        for name, orig_bytes in fixtures.items():
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                home = root / "home"
+                agents = home / ".agents"
+                agents.mkdir(parents=True)
+                agents_md = agents / "AGENTS.md"
+                agents_md.write_bytes(orig_bytes)
+                if os.name != "nt":
+                    agents_md.chmod(0o600)
+
+                ins = execute_trigger(home_dir=home, agents_home=agents, apply=True)
+                self.assertTrue(ins["ok"], f"{name}: {ins}")
+                if os.name != "nt":
+                    self.assertEqual(agents_md.lstat().st_mode & 0o777, 0o600, name)
+
+                rem = execute_trigger(home_dir=home, agents_home=agents, remove=True, apply=True)
+                self.assertTrue(rem["ok"], f"{name}: {rem}")
+                self.assertEqual(agents_md.read_bytes(), orig_bytes, f"{name}: 插入後移除應逐位元組還原")
+                if os.name != "nt":
+                    self.assertEqual(agents_md.lstat().st_mode & 0o777, 0o600, name)
+
+        # 使用者在區塊旁編輯過之後的保守移除：保留相鄰使用者內容且回傳說明
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            agents = home / ".agents"
+            agents.mkdir(parents=True)
+            agents_md = agents / "AGENTS.md"
+            agents_md.write_bytes(b"# Header\n")
+            execute_trigger(home_dir=home, agents_home=agents, apply=True)
+            edited = agents_md.read_bytes() + b"# User added after block\nkeep_user_line=true\n"
+            agents_md.write_bytes(edited)
+
+            rem_cons = execute_trigger(home_dir=home, agents_home=agents, remove=True, apply=True)
+            self.assertTrue(rem_cons["ok"], rem_cons)
+            self.assertIn("保守移除", rem_cons.get("note", ""))
+            after = agents_md.read_bytes()
+            self.assertNotIn(TRIGGER_BEGIN.encode("utf-8"), after)
+            self.assertIn(b"# Header", after)
+            self.assertIn(b"# User added after block\nkeep_user_line=true\n", after)
 
 
 if __name__ == "__main__":
