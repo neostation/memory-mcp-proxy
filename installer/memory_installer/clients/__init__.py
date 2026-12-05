@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 import re
-import tempfile
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from ..fs_ops import atomic_write_text
 
 KNOWN_CLIENTS = ("claude", "codex", "gemini", "antigravity")
 CLIENT_INSTRUCTION_MAP = (
@@ -17,31 +17,6 @@ CLIENT_INSTRUCTION_MAP = (
 
 POLICY_IMPORT_BEGIN = "<!-- BEGIN MEMORY_MCP_POLICY_IMPORT -->"
 POLICY_IMPORT_END = "<!-- END MEMORY_MCP_POLICY_IMPORT -->"
-
-
-def _atomic_write_text(target: Path, content: str, mode: Optional[int] = 0o644) -> None:
-    if target.is_symlink():
-        raise RuntimeError(f"拒絕寫入符號連結目標: {target}")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd = -1
-    tmp_path: Optional[Path] = None
-    try:
-        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
-        tmp_path = Path(tmp_name)
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fd = -1
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        if mode is not None and os.name != "nt":
-            os.chmod(tmp_path, mode)
-        os.replace(str(tmp_path), str(target))
-        tmp_path = None
-    finally:
-        if fd >= 0:
-            os.close(fd)
-        if tmp_path is not None and tmp_path.exists():
-            tmp_path.unlink()
 
 
 def _upsert_policy_import_block(raw_text: str, agents_home: Path) -> Tuple[str, str]:
@@ -167,7 +142,7 @@ def apply_clients(
             else:
                 if created_fn is not None:
                     created_fn(inst_file)
-            _atomic_write_text(inst_file, updated, mode=0o644)
+            atomic_write_text(inst_file, updated, mode=0o644)
             touched_files.append(str(inst_file))
 
     return {

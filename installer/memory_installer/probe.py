@@ -241,4 +241,4 @@ def probe_environment(
         "recommended_mode": recommended_mode,
         "indeterminate_reasons": indeterminate_reasons,
     }
-    return redact_mapping(result)
+    return redact_mapping(result, agents_home=ahome)

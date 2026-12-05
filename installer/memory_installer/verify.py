@@ -57,4 +57,4 @@ def verify_installation(
         "permissions": perm,
         "memory_status": status_res,
         "memory_sync_dry_run": sync_res,
-    })
+    }, agents_home=agents_home)

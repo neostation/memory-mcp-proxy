@@ -9,15 +9,15 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .clients import CLIENT_INSTRUCTION_MAP, KNOWN_CLIENTS, apply_clients
+from .fs_ops import atomic_write_bytes
 from .payload import load_and_verify_manifest
 from .policy import assert_no_symlink_components, validate_managed_rel_path
 from .probe import default_health_checker
-from .redact import redact_mapping, redact_text
+from .redact import redact_external_output, redact_mapping, redact_text
 from .restore import (
     create_exclusive_backup_dir,
     find_latest_backup,
@@ -32,31 +32,6 @@ DEFAULT_PRIVACY_POLICY: Dict[str, Any] = {
 }
 
 MIN_REQUIRED_FREE_BYTES = 10 * 1024 * 1024  # 10 MiB
-
-
-def _atomic_write_bytes(target: Path, data: bytes, *, mode: Optional[int] = None) -> None:
-    if target.is_symlink():
-        raise RuntimeError(f"拒絕寫入符號連結目標: {target}")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd = -1
-    tmp_path: Optional[Path] = None
-    try:
-        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
-        tmp_path = Path(tmp_name)
-        with os.fdopen(fd, "wb") as fh:
-            fd = -1
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        if mode is not None and os.name != "nt":
-            os.chmod(tmp_path, mode)
-        os.replace(str(tmp_path), str(target))
-        tmp_path = None
-    finally:
-        if fd >= 0:
-            os.close(fd)
-        if tmp_path is not None and tmp_path.exists():
-            tmp_path.unlink()
 
 
 def active_tx_path(agents_home: Path) -> Path:
@@ -85,16 +60,17 @@ def _write_tx_state(agents_home: Path, backup_dir: Path, *, state: str, mode: st
         "backup_dir": str(backup_dir),
         "updated_at": now,
     }
-    _atomic_write_bytes(
+    atomic_write_bytes(
         active_tx_path(agents_home),
-        (json.dumps(record, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+        (json.dumps(redact_mapping(record, agents_home=agents_home), ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
         mode=0o644,
     )
     log_path = backup_dir / "tx.log"
     prev = log_path.read_text(encoding="utf-8") if log_path.is_file() else ""
-    _atomic_write_bytes(
+    line = redact_text(f"{now} {state} mode={mode}\n", agents_home=agents_home)
+    atomic_write_bytes(
         log_path,
-        (prev + f"{now} {state} mode={mode}\n").encode("utf-8"),
+        (prev + line).encode("utf-8"),
         mode=0o644,
     )
 
@@ -126,7 +102,7 @@ def default_service_runner(action: str, opts: Dict[str, Any]) -> Dict[str, Any]:
         timeout=30.0,
         check=False,
     )
-    raw = proc.stdout.strip()
+    raw = redact_external_output(proc.stdout.strip(), agents_home=agents_home)
     try:
         parsed = json.loads(raw) if raw else {}
     except json.JSONDecodeError:
@@ -135,8 +111,11 @@ def default_service_runner(action: str, opts: Dict[str, Any]) -> Dict[str, Any]:
         parsed = {"result": parsed}
     parsed.setdefault("ok", proc.returncode == 0)
     if proc.returncode != 0 and "error" not in parsed:
-        parsed["error"] = redact_text(proc.stderr.strip() or f"exit code {proc.returncode}")
-    return redact_mapping(parsed)
+        parsed["error"] = redact_external_output(
+            proc.stderr.strip() or f"exit code {proc.returncode}",
+            agents_home=agents_home,
+        )
+    return redact_mapping(parsed, agents_home=agents_home)
 
 
 def wait_for_health(
@@ -341,10 +320,10 @@ def execute_apply(
                     "applied": False,
                     "rolled_back": True,
                     "exit_code": 1,
-                    "error": redact_text(str(exc)),
+                    "error": redact_text(str(exc), agents_home=agents_home),
                     "rollback": rb,
                     "restore": restore_info,
-                })
+                }, agents_home=agents_home)
             return redact_mapping({
                 "ok": False,
                 "mode": "repair",
@@ -352,10 +331,10 @@ def execute_apply(
                 "rolled_back": False,
                 "rollback_incomplete": True,
                 "exit_code": 3,
-                "error": redact_text(f"回滾未完成: {exc}"),
+                "error": redact_text(f"回滾未完成: {exc}", agents_home=agents_home),
                 "rollback": rb,
                 "restore": restore_info,
-            })
+            }, agents_home=agents_home)
 
     # mode in ("new", "upgrade", "update")
     if payload_root is None:
@@ -474,16 +453,16 @@ def execute_apply(
             dst = agents_home / Path(*norm_rel.split("/"))
             assert_no_symlink_components(dst, anchor=home_dir)
             mode_val = int(str(meta.get("mode", "0644")), 8)
-            _atomic_write_bytes(dst, src.read_bytes(), mode=mode_val)
+            atomic_write_bytes(dst, src.read_bytes(), mode=mode_val)
 
-        _atomic_write_bytes(
+        atomic_write_bytes(
             manifest_dst,
             (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
             mode=0o644,
         )
 
         if not policy_existed:
-            _atomic_write_bytes(
+            atomic_write_bytes(
                 policy_path,
                 (json.dumps(DEFAULT_PRIVACY_POLICY, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
                 mode=0o644,

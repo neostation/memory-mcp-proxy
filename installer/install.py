@@ -137,7 +137,7 @@ def run_cli(
         return 2
 
     if mode == "status":
-        output = redact_mapping({"ok": True, "mode": "status", "environment": env})
+        output = redact_mapping({"ok": True, "mode": "status", "environment": env}, agents_home=agents_home)
         print(json.dumps(output, ensure_ascii=False, indent=2))
         return 0
 
@@ -165,7 +165,7 @@ def run_cli(
         service_runner=service_runner,
         health_checker=health_checker,
     )
-    output = redact_mapping({"environment": env, **result})
+    output = redact_mapping({"environment": env, **result}, agents_home=agents_home)
     print(json.dumps(output, ensure_ascii=False, indent=2))
     return int(result.get("exit_code", 0 if result.get("ok") else 1))
 

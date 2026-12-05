@@ -9,9 +9,9 @@ import os
 from pathlib import Path
 import secrets
 import shlex
-import tempfile
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from .fs_ops import atomic_write_bytes
 from .policy import (
     PolicyViolationError,
     assert_no_symlink_components,
@@ -22,31 +22,6 @@ from .policy import (
 
 class BackupManifestError(RuntimeError):
     """備份清冊遺失、遭竄改或包含非法路徑時拋出。"""
-
-
-def _atomic_write_bytes(target: Path, data: bytes, *, mode: Optional[int] = None) -> None:
-    if target.is_symlink():
-        raise PolicyViolationError(f"拒絕寫入符號連結目標: {target}")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd = -1
-    tmp_path: Optional[Path] = None
-    try:
-        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
-        tmp_path = Path(tmp_name)
-        with os.fdopen(fd, "wb") as fh:
-            fd = -1
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        if mode is not None and os.name != "nt":
-            os.chmod(tmp_path, mode)
-        os.replace(str(tmp_path), str(target))
-        tmp_path = None
-    finally:
-        if fd >= 0:
-            os.close(fd)
-        if tmp_path is not None and tmp_path.exists():
-            tmp_path.unlink()
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -150,10 +125,10 @@ def write_restore_artifacts(
     sh_path = backup_dir / "restore.sh"
     ps_path = backup_dir / "restore.ps1"
 
-    _atomic_write_bytes(manifest_path, manifest_bytes, mode=0o644)
-    _atomic_write_bytes(sha_path, (manifest_sha + "\n").encode("utf-8"), mode=0o644)
-    _atomic_write_bytes(sh_path, ("\n".join(sh_lines) + "\n").encode("utf-8"), mode=0o755)
-    _atomic_write_bytes(ps_path, ("\n".join(ps_lines) + "\n").encode("utf-8"), mode=0o644)
+    atomic_write_bytes(manifest_path, manifest_bytes, mode=0o644)
+    atomic_write_bytes(sha_path, (manifest_sha + "\n").encode("utf-8"), mode=0o644)
+    atomic_write_bytes(sh_path, ("\n".join(sh_lines) + "\n").encode("utf-8"), mode=0o755)
+    atomic_write_bytes(ps_path, ("\n".join(ps_lines) + "\n").encode("utf-8"), mode=0o644)
 
     return {
         "manifest": str(manifest_path),
@@ -341,7 +316,7 @@ def restore_from_backup(
     for bak, target in restores:
         try:
             assert_no_symlink_components(target, anchor=resolved_home)
-            _atomic_write_bytes(target, bak.read_bytes(), mode=bak.stat().st_mode & 0o777 if os.name != "nt" else None)
+            atomic_write_bytes(target, bak.read_bytes(), mode=bak.stat().st_mode & 0o777 if os.name != "nt" else None)
             restored_paths.append(str(target))
         except Exception as exc:
             failed_steps.append(f"restore_file({target}): {exc}")
