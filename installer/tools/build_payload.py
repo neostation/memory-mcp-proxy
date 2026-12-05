@@ -14,61 +14,48 @@ import shutil
 import subprocess
 import sys
 import tarfile
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, List, Optional
 
+INSTALLER_DIR = Path(__file__).resolve().parents[1]
+if str(INSTALLER_DIR) not in sys.path:
+    sys.path.insert(0, str(INSTALLER_DIR))
 
-CORE_EXACT_PATHS = frozenset({
-    "scripts/memory_mcp_proxy.py",
-    "scripts/manage_memory_mcp_proxy.py",
-})
-
-CORE_PREFIX_DIRS = ("mesh/", "memory/", "security/")
+from memory_installer.policy import (  # noqa: E402
+    PolicyViolationError,
+    is_protected_rel_path,
+    is_whitelisted_rel_path,
+    normalize_rel_path,
+)
 
 INSTALLER_SYNC_MAP = {
     "installer/install.py": "scripts/memory_install.py",
     "installer/install.ps1": "scripts/memory_install.ps1",
 }
 
-EXCLUDED_BASENAME_PREFIXES = ("test_", "bench_")
-EXCLUDED_SEGMENTS = frozenset({"__pycache__", "conf", ".git", ".agent-claims"})
-EXCLUDED_SUFFIXES = (".pyc", ".pyo", ".key", ".token", ".bak", ".log", ".db", ".db-wal", ".db-shm")
-
-
-def _is_excluded_path(rel_posix: str) -> bool:
-    pure = PurePosixPath(rel_posix)
-    parts = pure.parts
-    if not parts or ".." in parts:
-        return True
-    for part in parts:
-        if part in EXCLUDED_SEGMENTS or part.startswith("."):
-            return True
-        if "agentignore" in part.lower():
-            return True
-    name = pure.name
-    if any(name.startswith(prefix) for prefix in EXCLUDED_BASENAME_PREFIXES):
-        return True
-    if any(name.endswith(suffix) for suffix in EXCLUDED_SUFFIXES):
-        return True
-    return False
-
 
 def map_whitelist_path(rel_posix: str, *, include_installer: bool = True) -> Optional[str]:
-    """若來源路徑符合白名單，回傳目標 payload 相對路徑；否則回傳 None。"""
-    normalized = rel_posix.lstrip("./")
-    if not normalized or _is_excluded_path(normalized):
+    """若來源路徑符合單一來源白名單策略，回傳目標 payload 相對路徑；否則回傳 None。"""
+    raw = rel_posix.lstrip("./")
+    if not raw:
         return None
-    if normalized in CORE_EXACT_PATHS:
-        return normalized
-    for prefix in CORE_PREFIX_DIRS:
-        if normalized.startswith(prefix) and normalized.endswith(".py"):
-            return normalized
+    try:
+        norm = normalize_rel_path(raw)
+    except PolicyViolationError:
+        return None
+
+    target_rel = norm
     if include_installer:
-        if normalized in INSTALLER_SYNC_MAP:
-            return INSTALLER_SYNC_MAP[normalized]
-        if normalized.startswith("installer/memory_installer/") and normalized.endswith(".py"):
-            suffix = normalized[len("installer/memory_installer/"):]
-            return f"scripts/memory_installer/{suffix}"
-    return None
+        if norm in INSTALLER_SYNC_MAP:
+            target_rel = INSTALLER_SYNC_MAP[norm]
+        elif norm.startswith("installer/memory_installer/") and norm.endswith(".py"):
+            suffix = norm[len("installer/memory_installer/"):]
+            target_rel = f"scripts/memory_installer/{suffix}"
+
+    if is_protected_rel_path(target_rel):
+        return None
+    if not is_whitelisted_rel_path(target_rel):
+        return None
+    return target_rel
 
 
 def _resolve_commit(repo_root: Path, commit_ref: str) -> str:

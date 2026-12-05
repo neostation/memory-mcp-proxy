@@ -1,0 +1,219 @@
+"""單一來源的寫入白名單、保護清單、路徑正規化與逐段符號連結檢查策略。"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path, PurePosixPath
+import re
+from typing import Optional
+
+ALLOWED_EXTENSIONS = frozenset({
+    ".py",
+    ".md",
+    ".json",
+    ".sh",
+    ".ps1",
+    ".tsv",
+    ".txt",
+    ".yaml",
+    ".yml",
+    ".toml",
+})
+
+# 核心明確白名單（不得以萬用字元涵蓋 memory/ 內的 db/journal）
+WHITELIST_EXACT_PATHS = frozenset({
+    "scripts/memory_mcp_proxy.py",
+    "scripts/manage_memory_mcp_proxy.py",
+    "scripts/memory_install.py",
+    "scripts/memory_install.ps1",
+    "scripts/payload_manifest.json",
+    "memory/__init__.py",
+    "memory/journal.py",
+    "memory/privacy_guard.py",
+    "memory/replay.py",
+    "memory/hindsight_client/__init__.py",
+    "memory/hindsight_client/common.py",
+    "memory/hindsight_client/project_root_resolver.py",
+    "memory/hindsight_client/workspace_authorization.py",
+    "security/__init__.py",
+    "security/notify.py",
+    "security/pairing.py",
+})
+
+WHITELIST_PREFIX_DIRS = (
+    "mesh/",
+    "scripts/memory_installer/",
+)
+
+# 任何情況都不得透過 payload 或還原覆寫／刪除的受保護路徑
+PROTECTED_EXACT_LOWER = frozenset({
+    "agentignore",
+    ".agentignore",
+    "agents.md",
+    "memory/memory.db",
+    "memory/checkpoints.json",
+    "memory/privacy_policy.json",
+    "rules/host_permissions.json",
+    "rules/local_paths.md",
+    "conf/local_paths.json",
+    "security/identity.pub",
+    "security/trusted_devices.json",
+    "security/mcp_proxy.token",
+})
+
+PROTECTED_PREFIX_LOWER = (
+    "conf/",
+    "memory/journals/",
+)
+
+PROTECTED_SUFFIX_LOWER = (
+    ".db",
+    ".db-wal",
+    ".db-shm",
+    ".db-journal",
+    ".sqlite",
+    ".sqlite3",
+    ".key",
+    ".token",
+    ".bak",
+    ".log",
+    ".pyc",
+    ".pyo",
+)
+
+WINDOWS_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+})
+
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+
+
+class PolicyViolationError(RuntimeError):
+    """違反白名單、保護清單、路徑安全或符號連結策略時拋出。"""
+
+
+def normalize_rel_path(raw_path: str) -> str:
+    """正規化相對路徑；若為絕對路徑、含 '..'、控制字元或 Windows 保留名稱則拋出例外。"""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise PolicyViolationError("空白或無效的路徑")
+    if "\x00" in raw_path:
+        raise PolicyViolationError("路徑含 NUL 字元")
+    if raw_path.startswith(("/", "\\")) or _DRIVE_PREFIX_RE.match(raw_path):
+        raise PolicyViolationError(f"拒絕絕對路徑或磁碟機前綴: {raw_path!r}")
+
+    unified = raw_path.replace("\\", "/")
+    if "//" in unified:
+        raise PolicyViolationError(f"路徑含重複斜線: {raw_path!r}")
+
+    parts = unified.split("/")
+    for seg in parts:
+        if not seg or seg in (".", ".."):
+            raise PolicyViolationError(f"路徑含非法區段: {raw_path!r}")
+        if ":" in seg:
+            raise PolicyViolationError(f"路徑區段含冒號（Windows 不相容）: {raw_path!r}")
+        if seg.endswith(".") or seg.endswith(" "):
+            raise PolicyViolationError(f"路徑區段結尾不可為點或空白: {raw_path!r}")
+        stem = seg.split(".", 1)[0].upper()
+        if stem in WINDOWS_RESERVED_NAMES:
+            raise PolicyViolationError(f"路徑含 Windows 保留裝置名稱: {raw_path!r}")
+
+    return "/".join(parts)
+
+
+def is_protected_rel_path(rel_path: str) -> bool:
+    """判斷正規化後的相對路徑是否屬於保護清單（不分大小寫）。"""
+    norm = normalize_rel_path(rel_path)
+    low = norm.lower()
+    if low in PROTECTED_EXACT_LOWER:
+        return True
+    if any(low.startswith(prefix) for prefix in PROTECTED_PREFIX_LOWER):
+        return True
+    if any(low.endswith(suffix) for suffix in PROTECTED_SUFFIX_LOWER):
+        return True
+    parts_low = [p.lower() for p in low.split("/")]
+    for part in parts_low:
+        if "agentignore" in part:
+            return True
+        if part in ("__pycache__", ".git", ".agent-claims"):
+            return True
+        if part.startswith("agents_") and part.endswith(".md"):
+            return True
+        if part.startswith("checkpoint") and part.endswith(".json"):
+            return True
+    name_low = parts_low[-1]
+    if name_low.startswith(("test_", "bench_")):
+        return True
+    return False
+
+
+def is_whitelisted_rel_path(rel_path: str) -> bool:
+    """判斷正規化後的相對路徑是否符合安裝器寫入白名單。"""
+    norm = normalize_rel_path(rel_path)
+    if is_protected_rel_path(norm):
+        return False
+    low = norm.lower()
+    ext = PurePosixPath(low).suffix
+    if ext not in ALLOWED_EXTENSIONS:
+        return False
+    if low in WHITELIST_EXACT_PATHS:
+        return True
+    for prefix in WHITELIST_PREFIX_DIRS:
+        if low.startswith(prefix) and ext == ".py":
+            return True
+    return False
+
+
+def validate_managed_rel_path(rel_path: str) -> str:
+    """驗證受管目標路徑同時通過正規化、非保護清單與白名單檢查。"""
+    norm = normalize_rel_path(rel_path)
+    if is_protected_rel_path(norm):
+        raise PolicyViolationError(f"拒絕寫入受保護路徑: {rel_path!r}")
+    if not is_whitelisted_rel_path(norm):
+        raise PolicyViolationError(f"拒絕寫入白名單外路徑: {rel_path!r}")
+    return norm
+
+
+def assert_no_symlink_components(target: Path, *, anchor: Optional[Path] = None) -> None:
+    """從 anchor（預設為 target.parent 或 home）起逐段檢查至 target，任何一段為符號連結即拒絕。
+
+    注意：不可先呼叫 .resolve() 再比較，以免繞過中間目錄符號連結檢查。
+    """
+    expanded_target = target.expanduser()
+    if anchor is not None:
+        expanded_anchor = anchor.expanduser()
+        if expanded_anchor.is_symlink():
+            raise PolicyViolationError(f"拒絕符號連結基準目錄: {expanded_anchor}")
+        try:
+            rel = expanded_target.relative_to(expanded_anchor)
+        except ValueError as exc:
+            raise PolicyViolationError(f"路徑 {expanded_target} 不在允許範圍 {expanded_anchor} 內") from exc
+        cur = expanded_anchor
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise PolicyViolationError(f"偵測到符號連結路徑區段: {cur}")
+        return
+
+    # 無 anchor 時，檢查本身與所有可及父目錄（若為相對路徑則由 cwd 起算）
+    if expanded_target.is_symlink():
+        raise PolicyViolationError(f"偵測到符號連結目標: {expanded_target}")
+    parts = expanded_target.parts
+    if not parts:
+        return
+    cur = Path(parts[0])
+    # 跳過系統根符號連結（如 macOS /var -> /private/var）僅當其在 /tmp /var 外不可預測；
+    # 實務上對 /var 這類系統目錄外的使用者路徑仍逐段檢查，若需測試請傳入 anchor=home_dir 或 tmp_root。
+    for part in parts[1:]:
+        cur = cur / part
+        if cur.is_symlink():
+            raise PolicyViolationError(f"偵測到符號連結路徑區段: {cur}")
+
+
+def validate_safe_target(base_dir: Path, rel_path: str, *, anchor: Optional[Path] = None) -> Path:
+    """結合相對路徑正規化與逐段符號連結檢查，回傳安全目標 Path。"""
+    norm = normalize_rel_path(rel_path)
+    target = base_dir / Path(*norm.split("/"))
+    assert_no_symlink_components(target, anchor=anchor or base_dir)
+    return target

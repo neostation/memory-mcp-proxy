@@ -14,6 +14,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .clients import apply_clients
 from .payload import load_and_verify_manifest
+from .policy import assert_no_symlink_components, validate_managed_rel_path
 from .probe import default_health_checker
 from .redact import redact_mapping, redact_text
 from .restore import find_latest_backup, restore_from_backup, write_restore_artifacts
@@ -144,16 +145,16 @@ def execute_apply(
         return redact_mapping(
             restore_from_backup(
                 target_backup,
+                agents_home=agents_home,
+                home_dir=home_dir,
                 apply=True,
                 service_runner=runner,
                 restart_service=True,
-                home_dir=home_dir,
                 port=port,
             )
         )
 
-    if agents_home.is_symlink():
-        raise RuntimeError(f"拒絕符號連結 agents_home: {agents_home}")
+    assert_no_symlink_components(agents_home, anchor=home_dir)
 
     backup_dir = Path(plan["backup_dir"])
     backup_pairs: List[Tuple[Path, Path]] = []
@@ -259,10 +260,12 @@ def execute_apply(
         if fault_hook:
             fault_hook("before_write")
 
-        # 4. 原子寫入 payload
+        # 4. 原子寫入 payload（寫入前再次驗證策略與逐段符號連結）
         for rel, meta in files_meta.items():
-            src = payload_root / rel
-            dst = agents_home / rel
+            norm_rel = validate_managed_rel_path(rel)
+            src = payload_root / Path(*norm_rel.split("/"))
+            dst = agents_home / Path(*norm_rel.split("/"))
+            assert_no_symlink_components(dst, anchor=home_dir)
             mode_val = int(str(meta.get("mode", "0644")), 8)
             _atomic_write_bytes(dst, src.read_bytes(), mode=mode_val)
 
@@ -343,10 +346,11 @@ def execute_apply(
     except Exception as exc:
         rollback_res = restore_from_backup(
             backup_dir,
+            agents_home=agents_home,
+            home_dir=home_dir,
             apply=True,
             service_runner=runner,
             restart_service=True,
-            home_dir=home_dir,
             port=port,
         )
         return redact_mapping({
