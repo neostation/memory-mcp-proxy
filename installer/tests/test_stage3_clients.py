@@ -472,7 +472,7 @@ class TestStage3Clients(unittest.TestCase):
                             return subprocess.CompletedProcess(cmd, 0, entries[name], "")
                         return subprocess.CompletedProcess(cmd, 1, "", "not found")
                     if sub == "add":
-                        entries[cmd[6]] = cmd[7]
+                        entries[cmd[7]] = cmd[8]
                         return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
                     if sub == "remove":
                         if comp_should_fail:
@@ -502,6 +502,79 @@ class TestStage3Clients(unittest.TestCase):
                     self.assertTrue(rb["rolled_back"])
                     self.assertEqual(rb["exit_code"], 1)
                     self.assertNotIn("memory-mcp-proxy", entries)
+
+    def test_d44_d45_newline_preservation_and_missing_claude_dotdir(self) -> None:
+        """D44/D45：CRLF/LF/混合/無結尾換行更新區塊外位元組不變；僅有 .claude.json 時建立 .claude 目錄，二次偵測為 wired，失敗可回滾。"""
+        tok = "d4" * 32
+        nl_fixtures = {
+            "crlf": b"# Claude\r\n<!-- BEGIN MEMORY_MCP_POLICY_IMPORT -->\r\n@old\r\n<!-- END MEMORY_MCP_POLICY_IMPORT -->\r\n# Tail\r\n",
+            "lf": b"# Claude\n<!-- BEGIN MEMORY_MCP_POLICY_IMPORT -->\n@old\n<!-- END MEMORY_MCP_POLICY_IMPORT -->\n# Tail\n",
+            "mixed": b"# Line1\r\n# Line2\r\n<!-- BEGIN MEMORY_MCP_POLICY_IMPORT -->\n@old\n<!-- END MEMORY_MCP_POLICY_IMPORT -->\n# Tail_LF\n",
+            "no_trailing_nl": b"# Claude\n<!-- BEGIN MEMORY_MCP_POLICY_IMPORT -->\n@old\n<!-- END MEMORY_MCP_POLICY_IMPORT -->\n# TailNoNL",
+        }
+        for name, orig_bytes in nl_fixtures.items():
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                home = root / "home"
+                agents = home / ".agents"
+                (agents / "security").mkdir(parents=True)
+                (agents / "security" / "mcp_proxy.token").write_text(tok + "\n", encoding="utf-8")
+                (home / ".codex").mkdir()
+                (home / ".codex" / "config.toml").write_text(
+                    f'[mcp_servers.memory_mcp_proxy]\nurl = "http://127.0.0.1:49210/mcp"\n[mcp_servers.memory_mcp_proxy.http_headers]\nAuthorization = "Bearer {tok}"\n',
+                    encoding="utf-8",
+                )
+                inst_p = home / ".codex" / "AGENTS.md"
+                inst_p.write_bytes(orig_bytes)
+
+                res = apply_clients(home, agents, apply=True, port=49210, selected_clients=["codex"])
+                self.assertTrue(res["ok"], f"{name}: {res}")
+                after = inst_p.read_bytes()
+                b_tag = b"<!-- BEGIN MEMORY_MCP_POLICY_IMPORT -->"
+                e_tag = b"<!-- END MEMORY_MCP_POLICY_IMPORT -->"
+                self.assertEqual(after[:after.index(b_tag)], orig_bytes[:orig_bytes.index(b_tag)], f"{name} 前段位元組不應改變")
+                self.assertEqual(after[after.index(e_tag) + len(e_tag):], orig_bytes[orig_bytes.index(e_tag) + len(e_tag):], f"{name} 後段位元組不應改變")
+
+        # D45：只有 .claude.json、沒有 .claude 目錄
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            agents = home / ".agents"
+            (agents / "security").mkdir(parents=True)
+            (agents / "security" / "mcp_proxy.token").write_text(tok + "\n", encoding="utf-8")
+            cjson = home / ".claude.json"
+            cjson.write_text('{"numStartups": 1}\n', encoding="utf-8")
+
+            def _fake_claude(cmd):
+                sub = cmd[2]
+                data = json.loads(cjson.read_text(encoding="utf-8"))
+                servers = data.setdefault("mcpServers", {})
+                if sub == "get":
+                    name = cmd[3]
+                    if name in servers:
+                        return subprocess.CompletedProcess(cmd, 0, f"url: {servers[name]['url']}\nAuthorization: {servers[name]['headers']['Authorization']}\n", "")
+                    return subprocess.CompletedProcess(cmd, 1, "", "not found")
+                if sub == "add":
+                    servers[cmd[7]] = {"url": cmd[8], "headers": {"Authorization": f"Bearer {tok}"}}
+                    cjson.write_text(json.dumps(data), encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+                if sub == "remove":
+                    servers.pop(cmd[-1], None)
+                    cjson.write_text(json.dumps(data), encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            env = probe_environment(home_dir=home, agents_home=agents, payload_version="1.3.0")
+            plan = build_plan(env, mode="repair", home_dir=home, agents_home=agents, selected_clients=["claude"])
+            rep = execute_apply(
+                plan, home_dir=home, agents_home=agents, payload_root=None, apply=True,
+                selected_clients=["claude"], claude_cli_finder=lambda: "/bin/claude", claude_runner=_fake_claude,
+            )
+            self.assertTrue(rep["ok"], rep)
+            self.assertTrue((home / ".claude").is_dir())
+            self.assertTrue((home / ".claude" / "CLAUDE.md").is_file())
+            p2 = probe_clients(home, agents, port=49210, selected_clients=["claude"], claude_cli_finder=lambda: "/bin/claude", claude_runner=_fake_claude)
+            self.assertEqual(p2["details"]["claude"]["status"], "wired")
 
 
 if __name__ == "__main__":

@@ -135,25 +135,36 @@ def _format_agents_import_path(agents_home: Path) -> str:
     return str(target)
 
 
+def _dominant_newline(raw_text: str) -> str:
+    """D44：依檔案主要換行風格回傳 '\\r\\n' 或 '\\n'；空檔或無法判定時預設 '\\n'。"""
+    if not raw_text:
+        return "\n"
+    crlf_cnt = raw_text.count("\r\n")
+    lf_only_cnt = raw_text.count("\n") - crlf_cnt
+    if crlf_cnt > 0 and crlf_cnt >= lf_only_cnt:
+        return "\r\n"
+    return "\n"
+
+
 def _upsert_policy_import_block(raw_text: str, agents_home: Path) -> Tuple[str, str]:
+    nl = _dominant_newline(raw_text)
     import_ref = _format_agents_import_path(agents_home)
     block = (
-        f"{POLICY_IMPORT_BEGIN}\n"
-        f"@{import_ref}\n"
+        f"{POLICY_IMPORT_BEGIN}{nl}"
+        f"@{import_ref}{nl}"
         f"{POLICY_IMPORT_END}"
     )
-    normalized = raw_text.replace("\r\n", "\n")
     pattern = re.compile(re.escape(POLICY_IMPORT_BEGIN) + r"[\s\S]*?" + re.escape(POLICY_IMPORT_END))
-    match = pattern.search(normalized)
+    match = pattern.search(raw_text)
     if match:
         if match.group(0) == block:
-            return normalized, "unchanged"
-        updated = normalized[:match.start()] + block + normalized[match.end():]
+            return raw_text, "unchanged"
+        updated = raw_text[:match.start()] + block + raw_text[match.end():]
         return updated, "updated"
-    if f"@{import_ref}" in normalized or "@~/.agents/AGENTS.md" in normalized:
-        return normalized, "unchanged"
-    sep = "" if (not normalized or normalized.endswith("\n\n")) else ("\n" if normalized.endswith("\n") else "\n\n")
-    return normalized + sep + block + "\n", "appended"
+    if f"@{import_ref}" in raw_text or "@~/.agents/AGENTS.md" in raw_text:
+        return raw_text, "unchanged"
+    sep = "" if (not raw_text or raw_text.endswith(nl + nl)) else (nl if raw_text.endswith(nl) else nl + nl)
+    return raw_text + sep + block + nl, "appended"
 
 
 def _resolve_in_home_target(path: Path, *, home_dir: Path) -> Path:
@@ -907,11 +918,13 @@ def apply_clients(
             on_created_written(real)
         touched_files.append(str(real))
 
-    # 全域指令檔受管區塊（Claude、Codex、Gemini）
+    # 全域指令檔受管區塊（Claude、Codex、Gemini）；D45：有 .claude.json 但無 .claude 目錄時須建立目錄並寫入 CLAUDE.md
     for name, dotdir, inst_name in CLIENT_INSTRUCTION_MAP:
         if name not in selected:
             continue
         cdir = home_dir / dotdir
+        if name == "claude" and not cdir.exists() and (home_dir / ".claude.json").is_file():
+            mkdir_safe(cdir, anchor=home_dir, mode=0o755)
         if not cdir.is_dir() or is_link_or_reparse(cdir):
             continue
         inst_file = cdir / inst_name

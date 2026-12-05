@@ -407,6 +407,9 @@ def execute_apply(
         backup_dir = create_exclusive_backup_dir(agents_home / "backups", str(plan.get("version", "1.3.0")), anchor=home_dir)
         backup_pairs: List[Tuple[Path, Path]] = []
         created_files: List[Path] = []
+        created_dirs: List[Path] = []
+        if "claude" in selected and not (home_dir / ".claude").exists() and (home_dir / ".claude.json").is_file():
+            created_dirs.append(home_dir / ".claude")
         try:
             for target_p, rel_bak in collect_client_write_targets(home_dir, agents_home, selected_clients=selected_clients):
                 if target_p.is_file() and not is_link_or_reparse(target_p):
@@ -420,6 +423,7 @@ def execute_apply(
                 backup_dir,
                 backup_pairs=backup_pairs,
                 created_files=created_files,
+                created_dirs=created_dirs,
                 agents_home=agents_home,
                 home_dir=home_dir,
                 tx_started_at_ns=tx_started_at_ns,
@@ -598,6 +602,9 @@ def execute_apply(
                 _backup_if_exists(target_p, rel_bak)
             elif not target_p.exists() and not is_link_or_reparse(target_p):
                 created_files.append(target_p)
+        selected_set = set(selected_clients) if selected_clients else set(KNOWN_CLIENTS)
+        if "claude" in selected_set and not (home_dir / ".claude").exists() and (home_dir / ".claude.json").is_file():
+            created_dirs.append(home_dir / ".claude")
 
         restore_info = write_restore_artifacts(
             backup_dir,
