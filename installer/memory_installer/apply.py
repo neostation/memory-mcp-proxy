@@ -12,7 +12,7 @@ import sys
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from .clients import CLIENT_INSTRUCTION_MAP, KNOWN_CLIENTS, apply_clients
+from .clients import CLIENT_INSTRUCTION_MAP, KNOWN_CLIENTS, apply_clients, collect_client_write_targets
 from .fs_ops import (
     atomic_write_bytes,
     chmod_safe,
@@ -392,7 +392,11 @@ def execute_apply(
             if cdir.is_dir() and not is_link_or_reparse(cdir):
                 inst_file = cdir / inst_name
                 if is_link_or_reparse(inst_file):
-                    return redact_mapping({"ok": False, "mode": "repair", "exit_code": 2, "error": f"拒絕符號連結客戶端指令檔: {inst_file}"}, agents_home=agents_home)
+                    try:
+                        rel_target = inst_file.resolve().relative_to(home_dir.resolve())
+                        _ = rel_target
+                    except ValueError:
+                        return redact_mapping({"ok": False, "mode": "repair", "exit_code": 2, "error": f"拒絕符號連結客戶端指令檔: {inst_file}"}, agents_home=agents_home)
 
         tx_started_at_ns = time.time_ns()
         backup_dir = create_exclusive_backup_dir(agents_home / "backups", str(plan.get("version", "1.3.0")), anchor=home_dir)
@@ -400,18 +404,13 @@ def execute_apply(
         created_files: List[Path] = []
         try:
             _write_tx_state(agents_home, backup_dir, state="prepared", mode="repair")
-            for name, dotdir, inst_name in CLIENT_INSTRUCTION_MAP:
-                if name not in selected:
-                    continue
-                cdir = home_dir / dotdir
-                if cdir.is_dir() and not is_link_or_reparse(cdir):
-                    inst_file = cdir / inst_name
-                    if inst_file.is_file():
-                        bak = backup_dir / "clients" / f"{name}_{inst_name}"
-                        copy_file_atomic(inst_file, bak, src_anchor=home_dir, dst_anchor=backup_dir)
-                        backup_pairs.append((bak, inst_file))
-                    else:
-                        created_files.append(inst_file)
+            for target_p, rel_bak in collect_client_write_targets(home_dir, agents_home, selected_clients=selected_clients):
+                if target_p.is_file() and not is_link_or_reparse(target_p):
+                    bak = backup_dir / rel_bak
+                    copy_file_atomic(target_p, bak, src_anchor=home_dir, dst_anchor=backup_dir)
+                    backup_pairs.append((bak, target_p))
+                elif not target_p.exists() and not is_link_or_reparse(target_p):
+                    created_files.append(target_p)
 
             restore_info = write_restore_artifacts(
                 backup_dir,
@@ -426,6 +425,7 @@ def execute_apply(
                 home_dir,
                 agents_home,
                 apply=True,
+                port=port,
                 on_created_written=lambda cf: _record_created_file_hash(
                     backup_dir, cf, agents_home=agents_home, home_dir=home_dir
                 ),
@@ -441,7 +441,7 @@ def execute_apply(
                 "applied": True,
                 "exit_code": 0,
                 "clients": client_res,
-                "clients_note": "客戶端接線尚未檢查（屬 INST-02 範圍）",
+                "clients_note": "已套用四個客戶端（Claude Code、Codex、Gemini CLI、Antigravity）MCP 接線與全域政策匯入",
                 "restore": restore_info,
             }, agents_home=agents_home)
         except Exception as exc:
@@ -583,17 +583,11 @@ def execute_apply(
             if ap.is_file() and not is_link_or_reparse(ap):
                 _backup_if_exists(ap, f"autostart/{ap.name}")
 
-        selected = set(selected_clients) if selected_clients else set(KNOWN_CLIENTS)
-        for name, dotdir, inst_name in CLIENT_INSTRUCTION_MAP:
-            if name not in selected:
-                continue
-            cdir = home_dir / dotdir
-            if cdir.is_dir() and not is_link_or_reparse(cdir):
-                inst_file = cdir / inst_name
-                if inst_file.is_file() and not is_link_or_reparse(inst_file):
-                    _backup_if_exists(inst_file, f"clients/{name}_{inst_name}")
-                elif not inst_file.exists():
-                    created_files.append(inst_file)
+        for target_p, rel_bak in collect_client_write_targets(home_dir, agents_home, selected_clients=selected_clients):
+            if target_p.is_file() and not is_link_or_reparse(target_p):
+                _backup_if_exists(target_p, rel_bak)
+            elif not target_p.exists() and not is_link_or_reparse(target_p):
+                created_files.append(target_p)
 
         restore_info = write_restore_artifacts(
             backup_dir,
@@ -695,6 +689,7 @@ def execute_apply(
             home_dir,
             agents_home,
             apply=True,
+            port=port,
             on_created_written=lambda cf: _record_created_file_hash(
                 backup_dir, cf, agents_home=agents_home, home_dir=home_dir
             ),

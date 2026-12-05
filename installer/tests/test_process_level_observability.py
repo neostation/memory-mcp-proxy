@@ -281,6 +281,7 @@ class TestProcessLevelObservability(unittest.TestCase):
                 )
                 probe_proc = subprocess.run(
                     [sys.executable, "-c", counter_code, "update", "--apply", "--home-dir", str(h0), "--payload", str(p0), "--port", str(port)],
+                    env={**os.environ, "INST01_DISABLE_CLAUDE_CLI": "1"},
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     check=False,
@@ -343,6 +344,7 @@ class TestProcessLevelObservability(unittest.TestCase):
                     )
                     proc = subprocess.run(
                         [sys.executable, "-c", killer_code, "update", "--apply", "--home-dir", str(home), "--payload", str(payload), "--port", str(port)],
+                        env={**os.environ, "INST01_DISABLE_CLAUDE_CLI": "1"},
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                         check=False,
@@ -362,9 +364,11 @@ class TestProcessLevelObservability(unittest.TestCase):
                     )
                     is_uncommitted = tx_file.is_file() and tx_state not in ("committed", "rolled_back")
 
+                    no_claude_env = {**os.environ, "INST01_DISABLE_CLAUDE_CLI": "1"}
                     if is_uncommitted:
                         retry = subprocess.run(
                             [sys.executable, str(INSTALLER_DIR / "install.py"), "update", "--apply", "--home-dir", str(home), "--payload", str(payload), "--port", str(port)],
+                            env=no_claude_env,
                             stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE,
                             text=True,
@@ -373,6 +377,7 @@ class TestProcessLevelObservability(unittest.TestCase):
                         self.assertEqual(retry.returncode, 2, f"kill_at={kill_at}")
                         restored = subprocess.run(
                             [sys.executable, str(INSTALLER_DIR / "install.py"), "restore", "--apply", "--home-dir", str(home), "--port", str(port)],
+                            env=no_claude_env,
                             stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE,
                             text=True,
@@ -393,6 +398,7 @@ class TestProcessLevelObservability(unittest.TestCase):
                         # 殘留對下一次執行須為惰性：status 如實列出未完成備份（若有）且下一次 update 成功
                         st_proc = subprocess.run(
                             [sys.executable, str(INSTALLER_DIR / "install.py"), "status", "--home-dir", str(home), "--payload", str(payload)],
+                            env={**os.environ, "INST01_DISABLE_CLAUDE_CLI": "1"},
                             stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE,
                             text=True,
@@ -411,6 +417,7 @@ class TestProcessLevelObservability(unittest.TestCase):
                         )
                         retry_ok = subprocess.run(
                             [sys.executable, str(INSTALLER_DIR / "install.py"), "update", "--apply", "--home-dir", str(home), "--payload", str(payload), "--port", str(port)],
+                            env={**os.environ, "INST01_DISABLE_CLAUDE_CLI": "1"},
                             stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE,
                             text=True,
@@ -422,6 +429,7 @@ class TestProcessLevelObservability(unittest.TestCase):
                         self.assertTrue(is_committed, f"kill_at={kill_at} 應為已提交狀態")
                         st_proc = subprocess.run(
                             [sys.executable, str(INSTALLER_DIR / "install.py"), "status", "--home-dir", str(home), "--payload", str(payload)],
+                            env={**os.environ, "INST01_DISABLE_CLAUDE_CLI": "1"},
                             stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE,
                             text=True,
@@ -432,6 +440,7 @@ class TestProcessLevelObservability(unittest.TestCase):
                         self.assertTrue(st_json["environment"]["existing_state"]["files_match_manifest"])
                         restored = subprocess.run(
                             [sys.executable, str(INSTALLER_DIR / "install.py"), "restore", "--apply", "--home-dir", str(home), "--port", str(port)],
+                            env=no_claude_env,
                             stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE,
                             text=True,

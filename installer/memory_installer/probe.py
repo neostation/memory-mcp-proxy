@@ -219,7 +219,7 @@ def probe_environment(
 
     check_health = health_checker or default_health_checker
     proxy_health = check_health(port) if has_proxy else {"ok": False, "status": "not_installed"}
-    clients_status = probe_clients(home, ahome, selected_clients=selected_clients)
+    clients_status = probe_clients(home, ahome, selected_clients=selected_clients, port=port)
 
     has_any_arch = has_proxy or has_legacy_mesh or has_memory_db or has_identity_pub
     indeterminate_reasons: List[str] = []
@@ -283,6 +283,10 @@ def probe_environment(
         indeterminate_reasons.append(f"已安裝檔案雜湊與清冊不符（{len(file_mismatches)} 項）")
     elif clients_status.get("needs_repair"):
         recommended_mode = "repair"
+    elif clients_status.get("has_indeterminate"):
+        recommended_mode = "indeterminate"
+        for item in clients_status.get("indeterminate_clients", []):
+            indeterminate_reasons.append(f"客戶端 {item.get('client')} 狀態無法判定")
     elif manifest is None:
         recommended_mode = "indeterminate"
         indeterminate_reasons.append("缺少 payload_manifest.json，無法驗證已安裝檔案雜湊")
@@ -302,7 +306,7 @@ def probe_environment(
         "agents_home": str(ahome),
         "detected_agents": clients_status.get("detected", []),
         "clients_status": clients_status,
-        "clients_note": "客戶端接線尚未檢查（屬 INST-02 範圍）",
+        "clients_note": "已檢查四個客戶端（Claude Code、Codex、Gemini CLI、Antigravity）MCP 接線與全域政策匯入（預覽不讀取 token）",
         "version_drift": {
             "status": drift_status,
             "disk_version": installed_proxy_version,

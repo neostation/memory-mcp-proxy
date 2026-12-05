@@ -175,7 +175,7 @@ class TestProbeAndDryRun(unittest.TestCase):
                 uv_finder=lambda _: "/bin/uv",
             )
             self.assertEqual(env_ok["recommended_mode"], "ok")
-            self.assertIn("客戶端接線尚未檢查", env_ok["clients_note"])
+            self.assertIn("已檢查四個客戶端", env_ok["clients_note"])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,291 @@
+"""INST-02 C 組：四個客戶端接線 adapter（macOS 型／Windows 型夾具、回滾、零讀 token 與洩漏掃描）。"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import tomllib
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+INSTALLER_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(INSTALLER_DIR))
+
+from memory_installer.apply import execute_apply  # noqa: E402
+from memory_installer.clients import apply_clients, probe_clients, resolve_skills_targets  # noqa: E402
+from memory_installer.plan import build_plan  # noqa: E402
+from memory_installer.probe import probe_environment  # noqa: E402
+
+
+class TestStage3Clients(unittest.TestCase):
+    def test_macos_fixture_symlinks_empty_ide_preserve_others_and_token_mismatch_repair(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX symlink fixture")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            agents = home / ".agents"
+            (agents / "security").mkdir(parents=True)
+            (agents / "scripts").mkdir(parents=True)
+            (agents / "skills").mkdir(parents=True)
+            tok = "tok_macos_fixture_123456"
+            (agents / "security" / "mcp_proxy.token").write_text(tok + "\n", encoding="utf-8")
+
+            # skills 符號連結去重
+            for d in (home / ".claude", home / ".codex", home / ".gemini", home / ".gemini" / "config"):
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "skills").symlink_to(agents / "skills")
+            self.assertEqual(resolve_skills_targets(home), [(agents / "skills").resolve()])
+
+            # Antigravity：config/mcp_config.json 為實檔（帶 4 空格縮排與其他 MCP），antigravity/mcp_config.json 指向它，antigravity-ide 為 0-byte 空檔
+            ag_cfg = home / ".gemini" / "config" / "mcp_config.json"
+            ag_cfg.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "other-server": {"url": "http://127.0.0.1:9999"},
+                            "memory-mcp-proxy": {"url": "http://127.0.0.1:49210/mcp", "headers": {"Authorization": "Bearer OLD_TOK"}},
+                        }
+                    },
+                    indent=4,
+                ) + "\n",
+                encoding="utf-8",
+            )
+            (home / ".gemini" / "antigravity").mkdir()
+            (home / ".gemini" / "antigravity" / "mcp_config.json").symlink_to(ag_cfg)
+            (home / ".gemini" / "antigravity-ide").mkdir()
+            ide_empty = home / ".gemini" / "antigravity-ide" / "mcp_config.json"
+            ide_empty.write_bytes(b"")
+
+            # Codex：帶其他設定與註解、token 不一致
+            codex_toml = home / ".codex" / "config.toml"
+            codex_toml.write_text(
+                '# user comment\nmodel = "gpt-5"\n\n'
+                '[mcp_servers.other_tool]\nurl = "http://localhost:8000"\n\n'
+                '[mcp_servers.memory_mcp_proxy]\nurl = "http://127.0.0.1:49210/mcp"\n\n'
+                '[mcp_servers.memory_mcp_proxy.http_headers]\nAuthorization = "Bearer OLD_TOK"\n',
+                encoding="utf-8",
+            )
+            # Gemini：帶其他設定與 token 不一致
+            gemini_json = home / ".gemini" / "settings.json"
+            gemini_json.write_text(
+                json.dumps(
+                    {
+                        "theme": "dark",
+                        "mcpServers": {
+                            "other-gemini": {"httpUrl": "http://localhost:7000"},
+                            "memory-mcp-proxy": {"httpUrl": "http://127.0.0.1:49210/mcp", "headers": {"Authorization": "Bearer OLD_TOK"}},
+                        },
+                    },
+                    indent=2,
+                ) + "\n",
+                encoding="utf-8",
+            )
+            # Claude：指令檔與 .claude.json 皆已接線
+            (home / ".claude.json").write_text(
+                json.dumps({"mcpServers": {"memory-mcp-proxy": {"url": "http://127.0.0.1:49210/mcp", "headers": {"Authorization": "Bearer OLD_TOK"}}}}),
+                encoding="utf-8",
+            )
+            claude_calls: list[list[str]] = []
+
+            def _fake_claude(cmd):
+                claude_calls.append(list(cmd))
+                if cmd[2] == "get":
+                    return subprocess.CompletedProcess(cmd, 0, "url: http://127.0.0.1:49210/mcp\nAuthorization: Bearer OLD_TOK\n", "")
+                return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+
+            res = apply_clients(
+                home,
+                agents,
+                apply=True,
+                port=49210,
+                claude_cli_finder=lambda: "/usr/local/bin/claude",
+                claude_runner=_fake_claude,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["results"]["antigravity_mcp"], "wired")
+            self.assertEqual(res["results"]["codex_mcp"], "wired")
+            self.assertEqual(res["results"]["gemini_mcp"], "wired")
+            self.assertEqual(res["results"]["claude_mcp"], "wired")
+            # antigravity-ide 0-byte 空檔保持 0 bytes
+            self.assertEqual(ide_empty.read_bytes(), b"")
+            # 其他 MCP 與註解保留
+            ag_parsed = json.loads(ag_cfg.read_text(encoding="utf-8"))
+            self.assertIn("other-server", ag_parsed["mcpServers"])
+            self.assertEqual(ag_parsed["mcpServers"]["memory-mcp-proxy"]["headers"]["Authorization"], f"Bearer {tok}")
+            toml_text = codex_toml.read_text(encoding="utf-8")
+            self.assertIn("# user comment", toml_text)
+            self.assertIn("[mcp_servers.other_tool]", toml_text)
+            self.assertEqual(tomllib.loads(toml_text)["mcp_servers"]["memory_mcp_proxy"]["http_headers"]["Authorization"], f"Bearer {tok}")
+            gem_parsed = json.loads(gemini_json.read_text(encoding="utf-8"))
+            self.assertEqual(gem_parsed["theme"], "dark")
+            self.assertIn("other-gemini", gem_parsed["mcpServers"])
+
+    def test_windows_style_fixture_no_python_no_codex_gemini_cli_and_simulated_junctions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            agents = home / ".agents"
+            (agents / "security").mkdir(parents=True)
+            (agents / "skills").mkdir(parents=True)
+            tok = "tok_win_fixture_999"
+            (agents / "security" / "mcp_proxy.token").write_text(tok + "\n", encoding="utf-8")
+
+            # Claude：.claude.json 存在但無 mcpServers，且無 .claude/CLAUDE.md
+            (home / ".claude").mkdir()
+            (home / ".claude.json").write_text('{"numStartups": 10, "projects": {}}\n', encoding="utf-8")
+            # Codex、Gemini、Antigravity：無 CLI，但設定已存在
+            (home / ".codex").mkdir()
+            (home / ".codex" / "config.toml").write_text(
+                f'[mcp_servers.memory_mcp_proxy]\nurl = "http://127.0.0.1:49210/mcp"\n[mcp_servers.memory_mcp_proxy.http_headers]\nAuthorization = "Bearer {tok}"\n',
+                encoding="utf-8",
+            )
+            (home / ".codex" / "AGENTS.md").write_text(f"<!-- BEGIN MEMORY_MCP_POLICY_IMPORT -->\n@{agents / 'AGENTS.md'}\n<!-- END MEMORY_MCP_POLICY_IMPORT -->\n", encoding="utf-8")
+            (home / ".gemini" / "config").mkdir(parents=True)
+            (home / ".gemini" / "settings.json").write_text(
+                json.dumps({"mcpServers": {"memory-mcp-proxy": {"httpUrl": "http://127.0.0.1:49210/mcp", "headers": {"Authorization": f"Bearer {tok}"}}}}),
+                encoding="utf-8",
+            )
+            (home / ".gemini" / "GEMINI.md").write_text(f"<!-- BEGIN MEMORY_MCP_POLICY_IMPORT -->\n@{agents / 'AGENTS.md'}\n<!-- END MEMORY_MCP_POLICY_IMPORT -->\n", encoding="utf-8")
+            (home / ".gemini" / "config" / "mcp_config.json").write_text(
+                json.dumps({"mcpServers": {"memory-mcp-proxy": {"url": "http://127.0.0.1:49210/mcp", "headers": {"Authorization": f"Bearer {tok}"}}}}),
+                encoding="utf-8",
+            )
+
+            # 模擬三個 skills 目錄為 Windows Junction (FILE_ATTRIBUTE_REPARSE_POINT=0x0400)
+            juncs = [home / ".claude" / "skills", home / ".codex" / "skills", home / ".gemini" / "skills"]
+            for j in juncs:
+                j.mkdir()
+            orig_lstat = Path.lstat
+            orig_resolve = Path.resolve
+
+            def fake_lstat(self: Path, *a, **kw):
+                st = orig_lstat(self, *a, **kw)
+                if self in juncs:
+                    return SimpleNamespace(st_mode=st.st_mode, st_file_attributes=0x0400)
+                return SimpleNamespace(st_mode=st.st_mode, st_file_attributes=0)
+
+            def fake_resolve(self: Path, *a, **kw):
+                if self in juncs:
+                    return (agents / "skills").resolve()
+                return orig_resolve(self, *a, **kw)
+
+            with mock.patch.object(Path, "is_symlink", return_value=False), mock.patch.object(Path, "lstat", fake_lstat), mock.patch.object(Path, "resolve", fake_resolve):
+                p = probe_clients(home, agents, port=49210, claude_cli_finder=lambda: "/bin/claude", claude_runner=lambda cmd: subprocess.CompletedProcess(cmd, 1, "", "not found"))
+                self.assertEqual(p["details"]["claude"]["status"], "missing")
+                self.assertEqual(p["details"]["codex"]["status"], "wired")
+                self.assertEqual(p["details"]["gemini"]["status"], "wired")
+                self.assertEqual(p["details"]["antigravity"]["status"], "wired")
+                self.assertTrue(p["needs_repair"])
+                self.assertEqual(p["skills_targets"], [str((agents / "skills").resolve())])
+
+                # 若沒有 claude CLI，Claude 應判為 indeterminate（不直接改 .claude.json），且不阻擋其餘客戶端
+                p_nocli = probe_clients(home, agents, port=49210, claude_cli_finder=lambda: None)
+                self.assertEqual(p_nocli["details"]["claude"]["status"], "indeterminate")
+                self.assertTrue(p_nocli["details"]["claude"]["manual_wiring_required"])
+
+    def test_indeterminate_bad_file_does_not_block_others_and_batch_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            agents = home / ".agents"
+            (agents / "security").mkdir(parents=True)
+            (agents / "scripts").mkdir(parents=True)
+            tok = "tok_rollback_clients_777"
+            (agents / "security" / "mcp_proxy.token").write_text(tok + "\n", encoding="utf-8")
+
+            # Gemini 為壞 JSON（indeterminate），Codex 正常缺失
+            (home / ".gemini").mkdir()
+            bad_gs = home / ".gemini" / "settings.json"
+            bad_gs.write_text("{broken json", encoding="utf-8")
+            (home / ".codex").mkdir()
+            orig_toml = home / ".codex" / "config.toml"
+            orig_toml_bytes = b'model = "o3"\n'
+            orig_toml.write_bytes(orig_toml_bytes)
+
+            # 1) 壞檔不阻擋 Codex 修復，壞檔本身保留不動
+            res = apply_clients(home, agents, apply=True, port=49210, selected_clients=["codex", "gemini"])
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["results"]["codex_mcp"], "wired")
+            self.assertEqual(res["results"]["gemini_mcp"], "indeterminate")
+            self.assertEqual(bad_gs.read_text(encoding="utf-8"), "{broken json")
+
+            # 2) execute_apply repair 遇後續失敗時，整批完整回滾回原始位元組
+            orig_toml.write_bytes(orig_toml_bytes)
+            (home / ".codex" / "AGENTS.md").unlink()
+            env = probe_environment(home_dir=home, agents_home=agents, payload_version="1.3.0")
+            plan = build_plan(env, mode="repair", home_dir=home, agents_home=agents, selected_clients=["codex"])
+            rb_res = execute_apply(
+                plan,
+                home_dir=home,
+                agents_home=agents,
+                payload_root=None,
+                apply=True,
+                selected_clients=["codex"],
+                fault_hook=lambda _s: (_ for _ in ()).throw(RuntimeError("fail after clients")),
+            )
+            self.assertFalse(rb_res["ok"])
+            self.assertTrue(rb_res["rolled_back"])
+            self.assertEqual(orig_toml.read_bytes(), orig_toml_bytes)
+            self.assertFalse((home / ".codex" / "AGENTS.md").exists())
+
+    def test_preview_zero_token_read_and_repair_no_leak_in_logs_and_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            agents = home / ".agents"
+            (agents / "security").mkdir(parents=True)
+            (agents / "scripts").mkdir(parents=True)
+            (agents / "scripts" / "memory_mcp_proxy.py").write_text('PROXY_VERSION = "1.3.0"\n', encoding="utf-8")
+            (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text("# mgr\n", encoding="utf-8")
+            tok = "tok_inst02_secret_leak_check_999"
+            (agents / "security" / "mcp_proxy.token").write_text(tok + "\n", encoding="utf-8")
+            (home / ".codex").mkdir()
+            (home / ".gemini").mkdir()
+
+            # 1) 預覽與狀態模式零讀取 token
+            open_log = root / "inst02_token_opens.log"
+            preload = (
+                "import builtins, os, pathlib, sys\n"
+                f"lp = {str(open_log)!r}\n"
+                "oo, ob, opo, oprb, oprt = os.open, builtins.open, pathlib.Path.open, pathlib.Path.read_bytes, pathlib.Path.read_text\n"
+                "def _r(p):\n"
+                "    if 'mcp_proxy.token' in str(os.fspath(p)):\n"
+                "        with ob(lp, 'a', encoding='utf-8') as f: f.write(str(p) + '\\n')\n"
+                "os.open = lambda p, f, *a, **kw: (_r(p), oo(p, f, *a, **kw))[1]\n"
+                "builtins.open = lambda f, *a, **kw: (_r(f), ob(f, *a, **kw))[1]\n"
+                "pathlib.Path.open = lambda self, *a, **kw: (_r(self), opo(self, *a, **kw))[1]\n"
+                "pathlib.Path.read_bytes = lambda self, *a, **kw: (_r(self), oprb(self, *a, **kw))[1]\n"
+                "pathlib.Path.read_text = lambda self, *a, **kw: (_r(self), oprt(self, *a, **kw))[1]\n"
+                f"sys.path.insert(0, {str(INSTALLER_DIR)!r})\n"
+                "import install\n"
+                "raise SystemExit(install.run_cli(sys.argv[1:]))\n"
+            )
+            for cmd in ("status", "repair"):
+                p = subprocess.run(
+                    [sys.executable, "-c", preload, cmd, "--home-dir", str(home)],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+                )
+                self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertFalse(open_log.exists(), "預覽與狀態模式不應讀取 token")
+
+            # 2) repair --apply 真實子行程輸出與備份／日誌不得洩漏 token
+            rep = subprocess.run(
+                [sys.executable, str(INSTALLER_DIR / "install.py"), "repair", "--apply", "--clients", "codex,gemini", "--home-dir", str(home)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+            )
+            self.assertEqual(rep.returncode, 0, rep.stdout + rep.stderr)
+            blob = rep.stdout + "\n" + rep.stderr
+            for f in (agents / "backups").rglob("*"):
+                if f.is_file():
+                    blob += "\n" + f.read_text(encoding="utf-8", errors="ignore")
+            self.assertNotIn(tok, blob)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -72,17 +72,21 @@ class TestR5GroupA(unittest.TestCase):
                 return {"ok": True, "action": action}
 
             manifest = load_and_verify_manifest(payload)
-            probe = probe_environment(home_dir=home, payload_version="1.3.0", manifest=manifest, health_checker=lambda _: {"ok": True}, uv_finder=lambda _: str(fake_uv))
-            plan = build_plan(probe, mode="new", payload_root=payload, manifest=manifest)
-            res = execute_apply(
-                plan,
-                home_dir=home,
-                agents_home=agents,
-                payload_root=payload,
-                service_runner=runner,
-                health_checker=lambda _p: {"ok": True},
-                apply=True,
-            )
+            os.environ["INST01_DISABLE_CLAUDE_CLI"] = "1"
+            try:
+                probe = probe_environment(home_dir=home, payload_version="1.3.0", manifest=manifest, health_checker=lambda _: {"ok": True}, uv_finder=lambda _: str(fake_uv))
+                plan = build_plan(probe, mode="new", payload_root=payload, manifest=manifest)
+                res = execute_apply(
+                    plan,
+                    home_dir=home,
+                    agents_home=agents,
+                    payload_root=payload,
+                    service_runner=runner,
+                    health_checker=lambda _p: {"ok": True},
+                    apply=True,
+                )
+            finally:
+                os.environ.pop("INST01_DISABLE_CLAUDE_CLI", None)
             self.assertFalse(res["ok"])
             self.assertTrue(res["rolled_back"])
             self.assertFalse(res["rollback_incomplete"])
@@ -113,17 +117,21 @@ class TestR5GroupA(unittest.TestCase):
                 return {"ok": True, "action": action}
 
             manifest = load_and_verify_manifest(payload)
-            probe = probe_environment(home_dir=home, payload_version="1.3.0", manifest=manifest, health_checker=lambda _: {"ok": True}, uv_finder=lambda _: str(fake_uv))
-            plan = build_plan(probe, mode="new", payload_root=payload, manifest=manifest)
-            res = execute_apply(
-                plan,
-                home_dir=home,
-                agents_home=agents,
-                payload_root=payload,
-                service_runner=runner,
-                health_checker=lambda _p: {"ok": True},
-                apply=True,
-            )
+            os.environ["INST01_DISABLE_CLAUDE_CLI"] = "1"
+            try:
+                probe = probe_environment(home_dir=home, payload_version="1.3.0", manifest=manifest, health_checker=lambda _: {"ok": True}, uv_finder=lambda _: str(fake_uv))
+                plan = build_plan(probe, mode="new", payload_root=payload, manifest=manifest)
+                res = execute_apply(
+                    plan,
+                    home_dir=home,
+                    agents_home=agents,
+                    payload_root=payload,
+                    service_runner=runner,
+                    health_checker=lambda _p: {"ok": True},
+                    apply=True,
+                )
+            finally:
+                os.environ.pop("INST01_DISABLE_CLAUDE_CLI", None)
             self.assertFalse(res["ok"])
             self.assertTrue(res["rolled_back"])
             self.assertFalse(res["rollback_incomplete"])

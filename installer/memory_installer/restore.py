@@ -41,9 +41,14 @@ ALLOWED_CREATED_PROTECTED_EXCEPTIONS = frozenset({
     "security/mcp_proxy.token",
 })
 ALLOWED_HOME_CREATED_TARGETS = frozenset({
+    ".claude.json",
     ".claude/claude.md",
     ".codex/agents.md",
+    ".codex/config.toml",
     ".gemini/gemini.md",
+    ".gemini/settings.json",
+    ".gemini/config/mcp_config.json",
+    ".gemini/antigravity/mcp_config.json",
     "library/launchagents/com.agents.memory-mcp-proxy.plist",
 })
 

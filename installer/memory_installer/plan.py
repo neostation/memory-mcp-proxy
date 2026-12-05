@@ -77,10 +77,10 @@ def build_plan(
         ])
         if effective_mode in ("new", "upgrade"):
             autostart_to_disable = list(env.get("existing_state", {}).get("legacy_autostart_files", []))
-            client_actions = plan_clients(hdir, ahome, selected_clients=selected_clients)
+            client_actions = plan_clients(hdir, ahome, selected_clients=selected_clients, port=port)
 
     elif effective_mode == "repair":
-        client_actions = plan_clients(hdir, ahome, selected_clients=selected_clients)
+        client_actions = plan_clients(hdir, ahome, selected_clients=selected_clients, port=port)
 
     return {
         "requested_mode": mode,
@@ -97,5 +97,5 @@ def build_plan(
         "service_commands": service_commands,
         "client_actions": client_actions,
         "indeterminate_reasons": list(env.get("indeterminate_reasons", [])) if effective_mode == "indeterminate" else [],
-        "clients_note": "客戶端接線尚未檢查（屬 INST-02 範圍）",
+        "clients_note": "已檢查四個客戶端（Claude Code、Codex、Gemini CLI、Antigravity）MCP 接線與全域政策匯入（預覽不讀取 token）",
     }
