@@ -5,12 +5,29 @@
 # ///
 """memory_mcp_proxy 跨平台安裝／升級／修復引導入口（預設僅預覽，--apply 才寫入）。"""
 
-from __future__ import annotations
+import json
+import sys
+
+# D7：Python 版本檢查必須是入口檔最前面的動作，早於任何套件匯入
+if sys.version_info < (3, 11):
+    sys.stderr.write(
+        json.dumps(
+            {
+                "ok": False,
+                "exit_code": 2,
+                "error": "需要 Python 3.11 以上版本，目前為 %s" % sys.version.split()[0],
+                "hint": "請安裝 uv（https://astral.sh/uv）或升級 Python 3.11+。",
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n"
+    )
+    raise SystemExit(2)
 
 import argparse
-import json
 from pathlib import Path
-import sys
+import subprocess
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -26,6 +43,23 @@ from memory_installer.probe import probe_environment  # noqa: E402
 from memory_installer.redact import redact_mapping, redact_text  # noqa: E402
 
 MODES_WITH_STATUS = VALID_MODES + ("status",)
+SERVICE_MODES = frozenset({"new", "upgrade", "update"})
+
+
+def _python_has_cryptography(python_exe: Path) -> bool:
+    if not python_exe.is_file():
+        return False
+    try:
+        proc = subprocess.run(
+            [str(python_exe), "-c", "import sys, cryptography; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5.0,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -48,7 +82,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=DEFAULT_PROXY_PORT, help=f"Proxy 監聽埠（預設 {DEFAULT_PROXY_PORT}）")
     parser.add_argument("--clients", type=str, default="", help="逗號分隔目標客戶端（claude,codex,gemini,antigravity）")
     parser.add_argument("--wait-health", type=float, default=10.0, help="啟動後等待 /health 秒數（預設 10）")
-    parser.add_argument("--require-uv", action="store_true", help="若系統缺少 uv 則以結束碼 2 退出")
+    parser.add_argument("--python", dest="python_exe", type=Path, default=None, help="指定具備 Python 3.11+ 與 cryptography 的直譯器路徑")
     parser.add_argument("--key-file", type=Path, default=None, help="群組金鑰檔路徑（第 2 輪配對使用）")
     parser.add_argument("--json", action="store_true", help="以 JSON 格式輸出結果")
     return parser
@@ -65,26 +99,11 @@ def run_cli(
     try:
         assert_no_cli_secret_flags(raw_argv)
     except ValueError as exc:
-        print(json.dumps({"ok": False, "error": redact_text(str(exc))}, ensure_ascii=False, indent=2), file=sys.stderr)
+        print(json.dumps({"ok": False, "exit_code": 2, "error": redact_text(str(exc))}, ensure_ascii=False, indent=2), file=sys.stderr)
         return 2
 
     parser = _build_parser()
     args = parser.parse_args(raw_argv)
-
-    if sys.version_info < (3, 11):
-        print(
-            json.dumps(
-                {
-                    "ok": False,
-                    "error": f"需要 Python 3.11 以上版本，目前為 {sys.version.split()[0]}",
-                    "hint": "請安裝 uv（https://astral.sh/uv）或升級 Python 3.11+。",
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            file=sys.stderr,
-        )
-        return 2
 
     mode = args.mode_flag or args.command
     home_dir = (args.home_dir or Path.home()).expanduser().resolve()
@@ -93,18 +112,26 @@ def run_cli(
         [c.strip() for c in args.clients.split(",") if c.strip()] if args.clients else None
     )
 
-    payload_root = resolve_payload_root(
-        payload_override=args.payload,
-        installer_root=SCRIPT_DIR,
-        agents_home=agents_home,
-    )
+    try:
+        payload_root = resolve_payload_root(
+            payload_override=args.payload,
+            installer_root=SCRIPT_DIR,
+            agents_home=agents_home,
+        )
+    except PayloadVerificationError as exc:
+        print(
+            json.dumps({"ok": False, "exit_code": 1, "error": redact_text(str(exc), agents_home=agents_home)}, ensure_ascii=False, indent=2),
+            file=sys.stderr,
+        )
+        return 1
+
     manifest: Optional[Dict[str, Any]] = None
     if payload_root is not None:
         try:
             manifest = load_and_verify_manifest(payload_root)
         except PayloadVerificationError as exc:
             print(
-                json.dumps({"ok": False, "error": redact_text(str(exc))}, ensure_ascii=False, indent=2),
+                json.dumps({"ok": False, "exit_code": 1, "error": redact_text(str(exc), agents_home=agents_home)}, ensure_ascii=False, indent=2),
                 file=sys.stderr,
             )
             return 1
@@ -121,23 +148,12 @@ def run_cli(
         selected_clients=selected_clients,
     )
 
-    if args.require_uv and not env.get("uv_ok"):
-        print(
-            json.dumps(
-                {
-                    "ok": False,
-                    "error": "未偵測到 uv，預設不自動下載。",
-                    "hint": "請先安裝 uv：curl -LsSf https://astral.sh/uv/install.sh | sh（macOS/Linux）或 irm https://astral.sh/uv/install.ps1 | iex（Windows）",
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            file=sys.stderr,
-        )
-        return 2
+    warnings: List[str] = []
+    if not env.get("uv_ok"):
+        warnings.append("未偵測到 uv；預覽與狀態模式仍可執行，但安裝／升級／更新服務需具備 uv 或以 --python 指定含 cryptography 的 Python。")
 
     if mode == "status":
-        output = redact_mapping({"ok": True, "mode": "status", "environment": env}, agents_home=agents_home)
+        output = redact_mapping({"ok": True, "mode": "status", "warnings": warnings, "environment": env}, agents_home=agents_home)
         print(json.dumps(output, ensure_ascii=False, indent=2))
         return 0
 
@@ -152,6 +168,25 @@ def run_cli(
         port=args.port,
     )
 
+    # D7：會安裝、啟動或更新服務的模式在 --apply 前強制檢查 uv 或 --python（含 cryptography）
+    if args.apply and plan["effective_mode"] in SERVICE_MODES:
+        has_valid_python = args.python_exe is not None and _python_has_cryptography(args.python_exe.expanduser())
+        if not env.get("uv_ok") and not has_valid_python:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "exit_code": 2,
+                        "error": "未偵測到 uv，且未以 --python 指定具備 cryptography>=42 的 Python 3.11+（未做任何變更，不自動下載）。",
+                        "hint": "請先安裝 uv：curl -LsSf https://astral.sh/uv/install.sh | sh（macOS/Linux）或 irm https://astral.sh/uv/install.ps1 | iex（Windows）",
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                file=sys.stderr,
+            )
+            return 2
+
     result = execute_apply(
         plan,
         home_dir=home_dir,
@@ -165,7 +200,7 @@ def run_cli(
         service_runner=service_runner,
         health_checker=health_checker,
     )
-    output = redact_mapping({"environment": env, **result}, agents_home=agents_home)
+    output = redact_mapping({"warnings": warnings, "environment": env, **result}, agents_home=agents_home)
     print(json.dumps(output, ensure_ascii=False, indent=2))
     return int(result.get("exit_code", 0 if result.get("ok") else 1))
 
