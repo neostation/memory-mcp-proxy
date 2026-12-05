@@ -22,7 +22,7 @@ from .fs_ops import (
     read_file_once,
     resolve_checked_path,
 )
-from .policy import PolicyViolationError, assert_no_symlink_components, is_allowed_pair_key_rel_path
+from .policy import PolicyViolationError, assert_no_symlink_components, is_allowed_pair_key_rel_path, is_link_or_reparse
 from .redact import redact_mapping, redact_text
 from .restore import create_exclusive_backup_dir, restore_from_backup, write_restore_artifacts
 
@@ -92,7 +92,7 @@ def _generate_key_bytes(group: str) -> bytes:
 
 def _is_peer_already_approved(agents_home: Path, peer: str) -> bool:
     wl = agents_home / "security" / "trusted_devices.json"
-    if not wl.is_file() or wl.is_symlink():
+    if not wl.is_file() or is_link_or_reparse(wl):
         return False
     try:
         data = json.loads(wl.read_text(encoding="utf-8"))

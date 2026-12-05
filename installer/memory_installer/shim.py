@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .apply import _clear_active_tx, _record_created_file_hash, _write_tx_state
 from .fs_ops import atomic_write_bytes, copy_file_atomic, mkdir_safe, read_file_once, resolve_checked_path, unlink_safe
-from .policy import PolicyViolationError, assert_no_symlink_components
+from .policy import PolicyViolationError, assert_no_symlink_components, is_link_or_reparse
 from .restore import create_exclusive_backup_dir, restore_from_backup, write_restore_artifacts
 
 SHIM_STATE_FILENAME = "installer_shim_state.json"
@@ -68,7 +68,7 @@ def _is_windows_target(platform_override: Optional[str]) -> bool:
 
 
 def _load_shim_state(state_path: Path, *, anchor: Path) -> Dict[str, Any]:
-    if not state_path.is_file() or state_path.is_symlink():
+    if not state_path.is_file() or is_link_or_reparse(state_path):
         return {}
     try:
         raw, _ = read_file_once(state_path, anchor=anchor)

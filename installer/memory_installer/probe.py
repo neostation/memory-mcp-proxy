@@ -1,6 +1,7 @@
 """唯讀環境偵測模組（OS、uv、Python、cryptography、Agent、既有狀態分類、health）。"""
 
 from __future__ import annotations
+from .policy import is_link_or_reparse
 
 import importlib.util
 import hashlib
@@ -132,7 +133,7 @@ def default_health_checker(port: int, timeout: float = 1.5) -> Dict[str, Any]:
 
 def read_installed_proxy_version(agents_home: Path) -> Optional[str]:
     proxy_py = agents_home / "scripts" / "memory_mcp_proxy.py"
-    if not proxy_py.is_file() or proxy_py.is_symlink():
+    if not proxy_py.is_file() or is_link_or_reparse(proxy_py):
         return None
     try:
         text = proxy_py.read_text(encoding="utf-8", errors="ignore")
@@ -163,7 +164,7 @@ def check_installed_files_match_manifest(agents_home: Path, manifest: Optional[D
             mismatches.append(f"invalid_meta:{rel}")
             continue
         target = agents_home / Path(*str(rel).split("/"))
-        if target.is_symlink() or not target.is_file():
+        if is_link_or_reparse(target) or not target.is_file():
             mismatches.append(f"missing:{rel}")
             continue
         if _sha256_file(target) != meta["sha256"]:
@@ -193,7 +194,7 @@ def probe_environment(
     uv_bin = uv_finder(home) if uv_finder is not None else find_uv_binary(home, is_windows=is_windows)
     crypto_ok = importlib.util.find_spec("cryptography") is not None
 
-    has_agents_dir = ahome.is_dir() and not ahome.is_symlink()
+    has_agents_dir = ahome.is_dir() and not is_link_or_reparse(ahome)
     has_memory_db = (ahome / "memory" / "memory.db").is_file()
     has_identity_pub = (ahome / "security" / "identity.pub").is_file()
     has_token = (ahome / "security" / "mcp_proxy.token").is_file()
@@ -213,7 +214,7 @@ def probe_environment(
     autostart_files = [
         str(p)
         for p in legacy_autostart_candidates(home, platform_name=plat, appdata_dir=appdata_override)
-        if p.exists() and not p.is_symlink()
+        if p.exists() and not is_link_or_reparse(p)
     ]
 
     check_health = health_checker or default_health_checker

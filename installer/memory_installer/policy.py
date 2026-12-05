@@ -9,6 +9,29 @@ import sys
 from typing import Optional
 
 _DARWIN_SYSTEM_SYMLINKS = frozenset({"/var", "/tmp", "/etc"})
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+
+
+def is_link_or_reparse(path: Path) -> bool:
+    """D38：同時檢查一般符號連結與 Windows 重解析點（含 Junction）。"""
+    if path.is_symlink():
+        return True
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    attrs = getattr(st, "st_file_attributes", 0)
+    if isinstance(attrs, int) and (attrs & _FILE_ATTRIBUTE_REPARSE_POINT):
+        return True
+    if sys.platform == "win32":
+        is_junc = getattr(path, "is_junction", None)
+        if callable(is_junc):
+            try:
+                if is_junc():
+                    return True
+            except OSError:
+                pass
+    return False
 
 ALLOWED_EXTENSIONS = frozenset({
     ".py",
@@ -199,7 +222,7 @@ def assert_no_symlink_components(target: Path, *, anchor: Optional[Path] = None)
     expanded_target = target.expanduser()
     if anchor is not None:
         expanded_anchor = anchor.expanduser()
-        if expanded_anchor.is_symlink():
+        if is_link_or_reparse(expanded_anchor):
             raise PolicyViolationError(f"拒絕符號連結基準目錄: {expanded_anchor}")
         try:
             rel = expanded_target.relative_to(expanded_anchor)
@@ -208,12 +231,12 @@ def assert_no_symlink_components(target: Path, *, anchor: Optional[Path] = None)
         cur = expanded_anchor
         for part in rel.parts:
             cur = cur / part
-            if cur.is_symlink():
+            if is_link_or_reparse(cur):
                 raise PolicyViolationError(f"偵測到符號連結路徑區段: {cur}")
         return
 
     # 無 anchor 時，從根目錄起逐段檢查至 target（僅在 macOS 略過 /var、/tmp、/etc 系統符號連結）
-    if expanded_target.is_symlink():
+    if is_link_or_reparse(expanded_target):
         raise PolicyViolationError(f"偵測到符號連結目標: {expanded_target}")
     abs_target = Path(os.path.abspath(str(expanded_target)))
     parts = abs_target.parts
@@ -224,7 +247,7 @@ def assert_no_symlink_components(target: Path, *, anchor: Optional[Path] = None)
         cur = cur / part
         if sys.platform == "darwin" and str(cur) in _DARWIN_SYSTEM_SYMLINKS:
             continue
-        if cur.is_symlink():
+        if is_link_or_reparse(cur):
             raise PolicyViolationError(f"偵測到符號連結路徑區段: {cur}")
 
 

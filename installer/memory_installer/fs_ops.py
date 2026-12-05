@@ -9,7 +9,7 @@ import secrets
 import tempfile
 from typing import Optional, Tuple
 
-from .policy import PolicyViolationError, assert_no_symlink_components
+from .policy import PolicyViolationError, assert_no_symlink_components, is_link_or_reparse
 
 
 def resolve_checked_path(raw_path: Path, *, anchor: Optional[Path] = None) -> Path:
@@ -81,7 +81,7 @@ def read_file_once(
         with os.fdopen(fd, "rb") as fh:
             data = fh.read()
     else:
-        if path.is_symlink():
+        if is_link_or_reparse(path):
             raise PolicyViolationError(f"拒絕讀取符號連結檔案: {path}")
         data = path.read_bytes()
 

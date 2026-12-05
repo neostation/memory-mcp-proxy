@@ -31,6 +31,7 @@ from .policy import (
     is_protected_rel_path,
     is_whitelisted_rel_path,
     normalize_rel_path,
+    is_link_or_reparse,
 )
 
 SNAPSHOT_COMPLETE_MARKER = "SNAPSHOT_COMPLETE"
@@ -90,11 +91,11 @@ def _resolve_entry_file() -> Path:
     """D21：取得實際執行中的入口檔（支援 install.py 與部署更名後的 memory_install.py）。"""
     if _pkg.ENTRY_SCRIPT_NAME:
         cand = INSTALLER_ROOT / _pkg.ENTRY_SCRIPT_NAME
-        if cand.is_file() and not cand.is_symlink():
+        if cand.is_file() and not is_link_or_reparse(cand):
             return cand
     for name in ("install.py", "memory_install.py"):
         cand = INSTALLER_ROOT / name
-        if cand.is_file() and not cand.is_symlink():
+        if cand.is_file() and not is_link_or_reparse(cand):
             return cand
     raise FileNotFoundError(f"找不到安裝器入口檔（搜尋目錄: {INSTALLER_ROOT}）")
 
@@ -109,9 +110,9 @@ def _copy_installer_snapshot(backup_dir: Path) -> Tuple[str, Dict[str, str]]:
     hashes[entry_name] = entry_sha
 
     pkg_dir = INSTALLER_ROOT / "memory_installer"
-    if pkg_dir.is_dir() and not pkg_dir.is_symlink():
+    if pkg_dir.is_dir() and not is_link_or_reparse(pkg_dir):
         for src in sorted(pkg_dir.rglob("*.py")):
-            if src.is_symlink() or "__pycache__" in src.parts:
+            if is_link_or_reparse(src) or "__pycache__" in src.parts:
                 continue
             rel = src.relative_to(INSTALLER_ROOT).as_posix()
             _, sha = copy_file_atomic(src, copy_root / Path(*rel.split("/")), dst_anchor=backup_dir, mode=0o644)
@@ -161,7 +162,7 @@ def write_restore_artifacts(
         entry: Dict[str, Any] = {"scope": scope, "target": target_rel}
         if created in expected_map:
             entry["created_sha256"] = expected_map[created]
-        elif created.is_file() and not created.is_symlink():
+        elif created.is_file() and not is_link_or_reparse(created):
             try:
                 _, c_sha = read_file_once(created, anchor=resolved_home)
                 entry["created_sha256"] = c_sha
@@ -292,17 +293,17 @@ def write_restore_artifacts(
 
 def is_snapshot_complete(backup_dir: Path) -> bool:
     marker = backup_dir / SNAPSHOT_COMPLETE_MARKER
-    return marker.is_file() and not marker.is_symlink()
+    return marker.is_file() and not is_link_or_reparse(marker)
 
 
 def list_incomplete_backups(agents_home: Path) -> List[str]:
     """D24：列出尚未完成（缺少 SNAPSHOT_COMPLETE）的惰性備份目錄，不自動刪除。"""
     backups_root = agents_home / "backups"
-    if not backups_root.is_dir() or backups_root.is_symlink():
+    if not backups_root.is_dir() or is_link_or_reparse(backups_root):
         return []
     incomplete: List[str] = []
     for p in sorted(backups_root.iterdir()):
-        if p.is_dir() and not p.is_symlink() and p.name.startswith("installer-") and not is_snapshot_complete(p):
+        if p.is_dir() and not is_link_or_reparse(p) and p.name.startswith("installer-") and not is_snapshot_complete(p):
             incomplete.append(str(p))
     return incomplete
 
@@ -310,12 +311,12 @@ def list_incomplete_backups(agents_home: Path) -> List[str]:
 def find_latest_backup(agents_home: Path) -> Optional[Path]:
     """尋找最近一次「已完成快照標記」的備份目錄。"""
     backups_root = agents_home / "backups"
-    if not backups_root.is_dir() or backups_root.is_symlink():
+    if not backups_root.is_dir() or is_link_or_reparse(backups_root):
         return None
     candidates = [
         p for p in backups_root.iterdir()
         if p.is_dir()
-        and not p.is_symlink()
+        and not is_link_or_reparse(p)
         and p.name.startswith("installer-")
         and is_snapshot_complete(p)
         and (p / "backup_manifest.json").is_file()
@@ -388,7 +389,7 @@ def _load_tx_created_hashes(backup_dir: Path) -> Dict[Tuple[str, str], str]:
     """D20：從 tx.log 讀取非 payload 新建檔建立當下記錄的雜湊。"""
     hashes: Dict[Tuple[str, str], str] = {}
     log_path = backup_dir / "tx.log"
-    if not log_path.is_file() or log_path.is_symlink():
+    if not log_path.is_file() or is_link_or_reparse(log_path):
         return hashes
     try:
         raw, _ = read_file_once(log_path, anchor=backup_dir)
@@ -414,7 +415,7 @@ def load_and_validate_backup_manifest(
         raise BackupManifestError(f"備份快照尚未完成（缺少 {SNAPSHOT_COMPLETE_MARKER}），拒絕使用: {backup_dir}")
 
     manifest_path = backup_dir / "backup_manifest.json"
-    if manifest_path.is_symlink() or not manifest_path.is_file():
+    if is_link_or_reparse(manifest_path) or not manifest_path.is_file():
         raise BackupManifestError(f"找不到備份清冊: {manifest_path}")
 
     manifest_bytes, _ = read_file_once(manifest_path, anchor=backup_dir)
@@ -633,9 +634,9 @@ def restore_from_backup(
         #    缺少雜湊時，若修改時間不早於交易開始時間視為本次建立並刪除，否則保留且判定回滾未完成）
         for cpath, expected_sha in created_files:
             try:
-                if not cpath.exists() and not cpath.is_symlink():
+                if not cpath.exists() and not is_link_or_reparse(cpath):
                     continue
-                if cpath.is_symlink():
+                if is_link_or_reparse(cpath):
                     kept_modified_paths.add(cpath)
                     attention_needed.append({"path": str(cpath), "reason": "目標為符號連結，保留並標記回滾未完成"})
                     failed_steps.append(f"unverified_created_symlink({cpath}): 目標為符號連結")
@@ -664,9 +665,9 @@ def restore_from_backup(
 
         # 4.5 清理因硬中斷殘留的原子寫入暫存檔（.<name>.*.tmp）
         for parent_target in [t for _, t, _ in restores] + [p for p, _ in created_files]:
-            if parent_target.parent.is_dir() and not parent_target.parent.is_symlink():
+            if parent_target.parent.is_dir() and not is_link_or_reparse(parent_target.parent):
                 for cand in parent_target.parent.glob(f".{parent_target.name}.*.tmp"):
-                    if cand.is_file() and not cand.is_symlink():
+                    if cand.is_file() and not is_link_or_reparse(cand):
                         try:
                             unlink_safe(cand, anchor=resolved_home)
                         except Exception:

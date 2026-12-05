@@ -7,7 +7,7 @@ import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..fs_ops import atomic_write_text, read_file_once, resolve_checked_path
-from ..policy import PolicyViolationError
+from ..policy import PolicyViolationError, is_link_or_reparse
 
 KNOWN_CLIENTS = ("claude", "codex", "gemini", "antigravity")
 CLIENT_INSTRUCTION_MAP = (
@@ -56,13 +56,13 @@ def probe_clients(
         if name not in selected:
             continue
         cdir = home_dir / dotdir
-        if not cdir.is_dir() or cdir.is_symlink():
+        if not cdir.is_dir() or is_link_or_reparse(cdir):
             details[name] = {"installed": False}
             continue
         detected.append(name)
         inst_file = cdir / inst_name
         has_import = False
-        if inst_file.is_file() and not inst_file.is_symlink():
+        if inst_file.is_file() and not is_link_or_reparse(inst_file):
             content = inst_file.read_text(encoding="utf-8", errors="ignore")
             _, status = _upsert_policy_import_block(content, agents_home)
             has_import = status == "unchanged"
@@ -76,7 +76,7 @@ def probe_clients(
 
     if "antigravity" in selected:
         ag_dir = home_dir / ".gemini" / "antigravity"
-        ag_installed = ag_dir.is_dir() and not ag_dir.is_symlink()
+        ag_installed = ag_dir.is_dir() and not is_link_or_reparse(ag_dir)
         if ag_installed:
             detected.append("antigravity")
         details["antigravity"] = {"installed": ag_installed}
@@ -128,10 +128,10 @@ def apply_clients(
         if name not in selected:
             continue
         cdir = home_dir / dotdir
-        if not cdir.is_dir() or cdir.is_symlink():
+        if not cdir.is_dir() or is_link_or_reparse(cdir):
             continue
         inst_file = cdir / inst_name
-        if inst_file.is_symlink():
+        if is_link_or_reparse(inst_file):
             raise PolicyViolationError(f"拒絕寫入符號連結客戶端指令檔: {inst_file}")
         existed_before = inst_file.is_file()
         orig = read_file_once(inst_file, anchor=home_dir)[0].decode("utf-8") if existed_before else ""

@@ -1,6 +1,7 @@
 """安裝後驗證模組（health、memory_status、memory_sync dry_run、權限檢查）。"""
 
 from __future__ import annotations
+from .policy import is_link_or_reparse
 
 import os
 from pathlib import Path
@@ -21,7 +22,7 @@ def check_permissions(agents_home: Path) -> Dict[str, Any]:
         (agents_home / "security", 0o700),
         (agents_home / "security" / "mcp_proxy.token", 0o600),
     ):
-        if path.exists() and not path.is_symlink():
+        if path.exists() and not is_link_or_reparse(path):
             mode = path.stat().st_mode & 0o777
             if mode & ~expected_max:
                 issues.append({"path": str(path), "mode": oct(mode), "expected": oct(expected_max)})

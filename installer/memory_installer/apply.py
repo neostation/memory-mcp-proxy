@@ -24,7 +24,7 @@ from .fs_ops import (
     unlink_safe,
 )
 from .payload import load_and_verify_payload_buffers
-from .policy import assert_no_symlink_components, normalize_rel_path, validate_managed_rel_path
+from .policy import assert_no_symlink_components, normalize_rel_path, validate_managed_rel_path, is_link_or_reparse
 from .probe import default_health_checker, evaluate_health_payload, find_uv_binary
 from .redact import redact_external_output, redact_mapping, redact_text
 from .restore import (
@@ -52,7 +52,7 @@ def active_tx_path(agents_home: Path) -> Path:
 def check_uncommitted_transaction(agents_home: Path) -> Optional[Dict[str, Any]]:
     """檢查是否存在未提交的交易日誌（僅讀取日誌，不讀取 token）。"""
     tx_file = active_tx_path(agents_home)
-    if not tx_file.is_file() or tx_file.is_symlink():
+    if not tx_file.is_file() or is_link_or_reparse(tx_file):
         return None
     try:
         raw, _ = read_file_once(tx_file, anchor=agents_home)
@@ -98,7 +98,7 @@ def _record_created_file_hash(
     home_dir: Path,
 ) -> None:
     """D20/D25：非 payload 新建檔建立後立即於記憶體計算雜湊並寫入 tx.log（不輸出檔案內容）。"""
-    if not target.is_file() or target.is_symlink():
+    if not target.is_file() or is_link_or_reparse(target):
         return
     _, sha = read_file_once(target, anchor=home_dir)
     scope, rel = _resolve_scope_rel(target, agents_home=agents_home, home_dir=home_dir)
@@ -111,7 +111,7 @@ def _record_created_file_hash(
 
 def _clear_active_tx(agents_home: Path) -> None:
     tx_file = active_tx_path(agents_home)
-    if tx_file.is_file() and not tx_file.is_symlink():
+    if tx_file.is_file() and not is_link_or_reparse(tx_file):
         unlink_safe(tx_file, anchor=agents_home)
 
 
@@ -122,7 +122,7 @@ def default_service_runner(action: str, opts: Dict[str, Any]) -> Dict[str, Any]:
     agents_home = Path(opts["agents_home"])
     home_dir = Path(opts["home_dir"]) if opts.get("home_dir") else agents_home.parent
     mgr = agents_home / "scripts" / "manage_memory_mcp_proxy.py"
-    if not mgr.is_file() or mgr.is_symlink():
+    if not mgr.is_file() or is_link_or_reparse(mgr):
         return {"ok": False, "error": f"找不到服務管理腳本: {mgr}"}
 
     explicit_py = opts.get("python_exe")
@@ -207,7 +207,7 @@ def _detect_service_registered(
 ) -> Tuple[bool, Optional[Path]]:
     """D18：使用 manage_memory_mcp_proxy.py status 實際回傳的 'installed' 欄位與平台啟動檔判定服務是否已註冊。"""
     plist = home_dir / "Library" / "LaunchAgents" / "com.agents.memory-mcp-proxy.plist"
-    if plist.is_file() and not plist.is_symlink():
+    if plist.is_file() and not is_link_or_reparse(plist):
         return True, plist
     if (agents_home / "scripts" / "manage_memory_mcp_proxy.py").is_file():
         try:
@@ -215,7 +215,7 @@ def _detect_service_registered(
             if isinstance(st, dict) and bool(st.get("installed")):
                 p_raw = st.get("plist_path")
                 p_obj = Path(p_raw) if isinstance(p_raw, str) and p_raw else None
-                return True, (p_obj if p_obj and p_obj.is_file() and not p_obj.is_symlink() else None)
+                return True, (p_obj if p_obj and p_obj.is_file() and not is_link_or_reparse(p_obj) else None)
         except Exception:
             pass
     return False, None
@@ -389,9 +389,9 @@ def execute_apply(
             if name not in selected:
                 continue
             cdir = home_dir / dotdir
-            if cdir.is_dir() and not cdir.is_symlink():
+            if cdir.is_dir() and not is_link_or_reparse(cdir):
                 inst_file = cdir / inst_name
-                if inst_file.is_symlink():
+                if is_link_or_reparse(inst_file):
                     return redact_mapping({"ok": False, "mode": "repair", "exit_code": 2, "error": f"拒絕符號連結客戶端指令檔: {inst_file}"}, agents_home=agents_home)
 
         tx_started_at_ns = time.time_ns()
@@ -404,7 +404,7 @@ def execute_apply(
                 if name not in selected:
                     continue
                 cdir = home_dir / dotdir
-                if cdir.is_dir() and not cdir.is_symlink():
+                if cdir.is_dir() and not is_link_or_reparse(cdir):
                     inst_file = cdir / inst_name
                     if inst_file.is_file():
                         bak = backup_dir / "clients" / f"{name}_{inst_name}"
@@ -508,7 +508,7 @@ def execute_apply(
     dir_modes_before: List[Tuple[Path, int]] = []
     if os.name != "nt":
         for d in skeleton_dirs:
-            if d.is_dir() and not d.is_symlink():
+            if d.is_dir() and not is_link_or_reparse(d):
                 dir_modes_before.append((d, d.lstat().st_mode & 0o777))
 
     tx_started_at_ns = time.time_ns()
@@ -532,7 +532,7 @@ def execute_apply(
         service_was_running = bool(checker(port).get("ok")) if service_was_installed else False
 
         def _backup_if_exists(target: Path, rel_name: str, *, src_anchor: Path = home_dir) -> None:
-            if target.is_file() and not target.is_symlink():
+            if target.is_file() and not is_link_or_reparse(target):
                 bak = backup_dir / rel_name
                 copy_file_atomic(target, bak, src_anchor=src_anchor, dst_anchor=backup_dir)
                 backup_pairs.append((bak, target))
@@ -575,12 +575,12 @@ def execute_apply(
             created_files.append(token_path)
 
         legacy_hub = agents_home / "scripts" / "memory_gateway_hub.py"
-        if legacy_hub.is_file() and not legacy_hub.is_symlink():
+        if legacy_hub.is_file() and not is_link_or_reparse(legacy_hub):
             _backup_if_exists(legacy_hub, "scripts/memory_gateway_hub.py")
 
         for raw_as in plan.get("autostart_to_disable", []):
             ap = Path(raw_as)
-            if ap.is_file() and not ap.is_symlink():
+            if ap.is_file() and not is_link_or_reparse(ap):
                 _backup_if_exists(ap, f"autostart/{ap.name}")
 
         selected = set(selected_clients) if selected_clients else set(KNOWN_CLIENTS)
@@ -588,9 +588,9 @@ def execute_apply(
             if name not in selected:
                 continue
             cdir = home_dir / dotdir
-            if cdir.is_dir() and not cdir.is_symlink():
+            if cdir.is_dir() and not is_link_or_reparse(cdir):
                 inst_file = cdir / inst_name
-                if inst_file.is_file() and not inst_file.is_symlink():
+                if inst_file.is_file() and not is_link_or_reparse(inst_file):
                     _backup_if_exists(inst_file, f"clients/{name}_{inst_name}")
                 elif not inst_file.exists():
                     created_files.append(inst_file)
@@ -655,7 +655,7 @@ def execute_apply(
         autostart_removed: List[str] = []
         for raw_as in plan.get("autostart_to_disable", []):
             ap = Path(raw_as)
-            if ap.is_file() and not ap.is_symlink():
+            if ap.is_file() and not is_link_or_reparse(ap):
                 unlink_safe(ap, anchor=home_dir)
                 autostart_removed.append(str(ap))
 
@@ -664,7 +664,7 @@ def execute_apply(
 
         _write_tx_state(agents_home, backup_dir, state="installing_service", mode=mode)
         tok_res = runner("ensure-token", svc_opts)
-        if not token_existed and token_path.is_file() and not token_path.is_symlink():
+        if not token_existed and token_path.is_file() and not is_link_or_reparse(token_path):
             _record_created_file_hash(backup_dir, token_path, agents_home=agents_home, home_dir=home_dir)
         if not tok_res.get("ok"):
             raise RuntimeError(f"服務步驟 ensure-token 失敗: {tok_res.get('error', 'unknown')}")

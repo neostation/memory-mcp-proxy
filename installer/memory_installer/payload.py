@@ -11,6 +11,7 @@ from .policy import (
     PolicyViolationError,
     assert_no_symlink_components,
     validate_managed_rel_path,
+    is_link_or_reparse,
 )
 
 
@@ -49,12 +50,12 @@ def resolve_payload_root(
 
 def _find_manifest_file(payload_root: Path) -> Path:
     direct = payload_root / "payload_manifest.json"
-    if direct.is_symlink():
+    if is_link_or_reparse(direct):
         raise PayloadVerificationError(f"拒絕符號連結 manifest: {direct}")
     if direct.is_file():
         return direct
     synced = payload_root / "scripts" / "payload_manifest.json"
-    if synced.is_symlink():
+    if is_link_or_reparse(synced):
         raise PayloadVerificationError(f"拒絕符號連結 manifest: {synced}")
     if synced.is_file():
         assert_no_symlink_components(synced, anchor=payload_root)
@@ -97,7 +98,7 @@ def load_and_verify_payload_buffers(payload_root: Path) -> Tuple[Dict[str, Any],
             raise PayloadVerificationError(f"manifest 項目格式錯誤: {norm_rel}")
 
         target = payload_root / Path(*norm_rel.split("/"))
-        if not target.is_file() and not target.is_symlink():
+        if not target.is_file() and not is_link_or_reparse(target):
             raise PayloadVerificationError(f"payload 缺少檔案: {norm_rel}")
         try:
             data, _ = read_file_once(target, anchor=payload_root, expected_sha256=meta["sha256"])

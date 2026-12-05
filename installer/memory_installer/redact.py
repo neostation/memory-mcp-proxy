@@ -1,6 +1,7 @@
 """集中式機敏資訊遮罩模組（D8：本機 token 集合＋通用樣式＋外部輸出截斷）。"""
 
 from __future__ import annotations
+from .policy import is_link_or_reparse
 
 from pathlib import Path
 import re
@@ -51,7 +52,7 @@ def collect_local_secrets(agents_home: Optional[Path]) -> Tuple[str, ...]:
         return ()
     secrets_found: List[str] = []
     tok_path = agents_home / "security" / "mcp_proxy.token"
-    if tok_path.is_file() and not tok_path.is_symlink():
+    if tok_path.is_file() and not is_link_or_reparse(tok_path):
         try:
             raw_bytes, _ = read_file_once(tok_path, anchor=agents_home)
             raw = raw_bytes.decode("utf-8", errors="ignore").strip()
