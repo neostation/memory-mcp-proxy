@@ -849,6 +849,214 @@ class TestProcessLevelObservability(unittest.TestCase):
                 for forbidden in (local_tok, sec_val):
                     self.assertNotIn(forbidden, scan_blob, f"scenario={scenario} 洩漏 {forbidden}")
 
+    def test_d50_windows_hard_interrupt_terminate_process_sweep(self) -> None:
+        """D50：Windows 版硬中斷掃描（TerminateProcess 立即終止，涵蓋更新、配對新建、捷徑新建、觸發插入、修復 Windows 型夾具）。"""
+        if os.name != "nt":
+            self.skipTest("Windows TerminateProcess test")
+
+        write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+        exhaustive = os.environ.get("INST01_EXHAUSTIVE_SWEEP") == "1"
+
+        def _base_win_env(home: Path, bdir: Optional[Path] = None) -> Dict[str, str]:
+            env = {
+                k: v for k, v in os.environ.items()
+                if k.upper() in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "PATH", "PYTHONUTF8", "TEMP", "TMP")
+            }
+            if bdir is not None:
+                env["PATH"] = f"{bdir};{env.get('PATH', '')}"
+            env["HOME"] = str(home)
+            env["USERPROFILE"] = str(home)
+            env["APPDATA"] = str(home / "AppData" / "Roaming")
+            env["LOCALAPPDATA"] = str(home / "AppData" / "Local")
+            env["INST01_DISABLE_CLAUDE_CLI"] = "1"
+            return env
+
+        def _sweep_win(sc_name: str, setup_fn) -> None:
+            with tempfile.TemporaryDirectory() as tmp0:
+                r0 = Path(tmp0)
+                h0 = r0 / "home"
+                cli_args0, env0 = setup_fn(r0, h0)
+                cnt_file0 = r0 / "total.txt"
+                counter_code = (
+                    "import os, subprocess, sys\n"
+                    f"cf = {str(cnt_file0)!r}\n"
+                    f"wf = {write_flags}\n"
+                    "n = [0]\n"
+                    "def _bump():\n"
+                    "    n[0] += 1\n"
+                    "orig_open = os.open\n"
+                    "def w_open(path, flags, *a, **kw):\n"
+                    "    if flags & wf:\n"
+                    "        _bump()\n"
+                    "    return orig_open(path, flags, *a, **kw)\n"
+                    "os.open = w_open\n"
+                    "for fn_name in ('mkdir', 'chmod', 'replace', 'unlink', 'rmdir'):\n"
+                    "    orig = getattr(os, fn_name)\n"
+                    "    def _mk(o):\n"
+                    "        def w(*a, **kw):\n"
+                    "            _bump()\n"
+                    "            return o(*a, **kw)\n"
+                    "        return w\n"
+                    "    setattr(os, fn_name, _mk(orig))\n"
+                    "orig_sub = subprocess.run\n"
+                    "def w_sub(*a, **kw):\n"
+                    "    _bump()\n"
+                    "    return orig_sub(*a, **kw)\n"
+                    "subprocess.run = w_sub\n"
+                    f"sys.path.insert(0, {str(INSTALLER_DIR)!r})\n"
+                    "import install\n"
+                    "rc = install.run_cli(sys.argv[1:])\n"
+                    "orig_open_builtin = open\n"
+                    "with orig_open_builtin(cf, 'w', encoding='utf-8') as fh: fh.write(str(n[0]))\n"
+                    "raise SystemExit(rc)\n"
+                )
+                probe_proc = subprocess.run(
+                    [sys.executable, "-c", counter_code, *cli_args0],
+                    env=env0,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                )
+                self.assertEqual(probe_proc.returncode, 0, f"{sc_name}: {probe_proc.stderr}")
+                total_calls = int(cnt_file0.read_text(encoding="utf-8"))
+                self.assertGreater(total_calls, 2)
+
+            if exhaustive:
+                targets = list(range(1, total_calls + 1))
+            else:
+                pts = {1, 2, max(1, total_calls // 4), max(1, total_calls // 2), max(1, (3 * total_calls) // 4), max(1, total_calls - 1), total_calls}
+                targets = sorted(pts)
+
+            def _run_kill(kill_at: int) -> None:
+                with tempfile.TemporaryDirectory() as tmp:
+                    r = Path(tmp)
+                    home = r / "home"
+                    cli_args, env = setup_fn(r, home)
+                    before_tree_no_bak = _full_home_tree(home, include_backups=False)
+                    agents = home / ".agents"
+
+                    kill_code = (
+                        "import ctypes, os, subprocess, sys\n"
+                        f"kill_at = {kill_at}\n"
+                        f"wf = {write_flags}\n"
+                        "n = [0]\n"
+                        "def _bump():\n"
+                        "    n[0] += 1\n"
+                        "    if n[0] == kill_at:\n"
+                        "        k32 = ctypes.windll.kernel32\n"
+                        "        k32.TerminateProcess(k32.GetCurrentProcess(), 137)\n"
+                        "orig_open = os.open\n"
+                        "def w_open(path, flags, *a, **kw):\n"
+                        "    if flags & wf:\n"
+                        "        _bump()\n"
+                        "    return orig_open(path, flags, *a, **kw)\n"
+                        "os.open = w_open\n"
+                        "for fn_name in ('mkdir', 'chmod', 'replace', 'unlink', 'rmdir'):\n"
+                        "    orig = getattr(os, fn_name)\n"
+                        "    def _mk(o):\n"
+                        "        def w(*a, **kw):\n"
+                        "            _bump()\n"
+                        "            return o(*a, **kw)\n"
+                        "        return w\n"
+                        "    setattr(os, fn_name, _mk(orig))\n"
+                        "orig_sub = subprocess.run\n"
+                        "def w_sub(*a, **kw):\n"
+                        "    _bump()\n"
+                        "    return orig_sub(*a, **kw)\n"
+                        "subprocess.run = w_sub\n"
+                        f"sys.path.insert(0, {str(INSTALLER_DIR)!r})\n"
+                        "import install\n"
+                        "raise SystemExit(install.run_cli(sys.argv[1:]))\n"
+                    )
+                    proc = subprocess.run(
+                        [sys.executable, "-c", kill_code, *cli_args],
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 137, f"{sc_name} kill_at={kill_at} rc={proc.returncode}")
+                    bdirs = sorted((agents / "backups").glob("installer-*")) if (agents / "backups").is_dir() else []
+                    if bdirs:
+                        restored = subprocess.run(
+                            [sys.executable, str(INSTALLER_DIR / "install.py"), "restore", "--apply", "--home-dir", str(home), "--backup-dir", str(bdirs[0])],
+                            env=env,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            check=False,
+                        )
+                        self.assertEqual(restored.returncode, 0, f"{sc_name} kill_at={kill_at}: {restored.stdout} {restored.stderr}")
+                    self.assertEqual(_full_home_tree(home, include_backups=False), before_tree_no_bak, f"{sc_name} kill_at={kill_at} 還原應一致")
+
+            for k in targets:
+                _run_kill(k)
+
+        srv, port = _start_health_server()
+        try:
+            def _setup_update(r: Path, home: Path):
+                agents = home / ".agents"
+                (agents / "scripts").mkdir(parents=True)
+                (agents / "security").mkdir(parents=True)
+                (agents / "security" / "mcp_proxy.token").write_text(("12" * 32) + "\n", encoding="utf-8")
+                mgr_code = "import json, sys\nprint(json.dumps({'ok': True, 'installed': True, 'pid_running': True}))\n"
+                (agents / "scripts" / "memory_mcp_proxy.py").write_text('PROXY_VERSION = "1.2.0"\n', encoding="utf-8")
+                (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text(mgr_code, encoding="utf-8")
+                bdir = r / "bin"
+                bdir.mkdir()
+                uv_cmd = bdir / "uv.cmd"
+                uv_cmd.write_text(f'@echo off\r\n"{sys.executable}" %3 %4 %5 %6 %7 %8 %9\r\n', encoding="utf-8")
+                payload = _make_payload(r, version="1.3.0", mgr_script=mgr_code)
+                return ["update", "--apply", "--home-dir", str(home), "--payload", str(payload), "--port", str(port)], _base_win_env(home, bdir)
+
+            def _setup_pair(r: Path, home: Path):
+                agents = home / ".agents"
+                (agents / "scripts").mkdir(parents=True)
+                (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text("print('{}')\n", encoding="utf-8")
+                bdir = r / "bin"
+                bdir.mkdir()
+                (bdir / "uv.cmd").write_text('@echo off\r\necho {"ok": true}\r\nexit /b 0\r\n', encoding="utf-8")
+                return ["pair", "--apply", "--generate-key", "--group", "win_grp", "--home-dir", str(home)], _base_win_env(home, bdir)
+
+            def _setup_shim(r: Path, home: Path):
+                home.mkdir(parents=True, exist_ok=True)
+                return ["shim", "--apply", "--home-dir", str(home), "--platform", "win32"], _base_win_env(home)
+
+            def _setup_trigger(r: Path, home: Path):
+                (home / ".claude").mkdir(parents=True, exist_ok=True)
+                (home / ".claude" / "CLAUDE.md").write_text("# user\r\n", encoding="utf-8")
+                return ["trigger", "--apply", "--home-dir", str(home)], _base_win_env(home)
+
+            def _setup_repair_win(r: Path, home: Path):
+                agents = home / ".agents"
+                (agents / "security").mkdir(parents=True, exist_ok=True)
+                (agents / "security" / "mcp_proxy.token").write_text(("34" * 32) + "\n", encoding="utf-8")
+                (home / ".claude.json").write_text('{"numStartups": 1}\r\n', encoding="utf-8")
+                (home / ".codex").mkdir(parents=True)
+                (home / ".codex" / "config.toml").write_text('model = "gpt-5"\r\n', encoding="utf-8")
+                (home / ".gemini").mkdir(parents=True)
+                (home / ".gemini" / "settings.json").write_text('{"theme": "dark"}\r\n', encoding="utf-8")
+                (home / ".gemini" / "config").mkdir(parents=True)
+                (home / ".gemini" / "config" / "mcp_config.json").write_text('{"mcpServers": {}}\r\n', encoding="utf-8")
+                return ["repair", "--apply", "--home-dir", str(home)], _base_win_env(home)
+
+            for sc_name, fn in (
+                ("win_update", _setup_update),
+                ("win_pair_new_key", _setup_pair),
+                ("win_shim_new", _setup_shim),
+                ("win_trigger_insert", _setup_trigger),
+                ("win_repair_clients", _setup_repair_win),
+            ):
+                _sweep_win(sc_name, fn)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
