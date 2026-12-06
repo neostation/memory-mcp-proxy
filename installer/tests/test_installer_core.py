@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, Iterator, List, Tuple
 
 INSTALLER_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(INSTALLER_DIR))
@@ -20,6 +24,31 @@ from memory_installer.payload import PayloadVerificationError, load_and_verify_m
 from memory_installer.plan import build_plan  # noqa: E402
 from memory_installer.probe import probe_environment  # noqa: E402
 from memory_installer.redact import redact_mapping, redact_text  # noqa: E402
+
+
+@contextlib.contextmanager
+def _temporary_dir_retry_on_busy() -> Iterator[str]:
+    """建立暫存目錄並於清理時針對目錄非空或暫時占用做有限重試（因應 Windows 真實 CLI 背景日誌釋放延遲）。"""
+    tmp_dir = tempfile.mkdtemp()
+    try:
+        yield tmp_dir
+    finally:
+        # 真實 claude 命令列在 Windows 結束後其背景日誌（mcp-logs-*）子目錄釋放偶有延遲，
+        # 可能觸發 WinError 145（ENOTEMPTY）或暫時占用；僅針對該類錯誤做有限重試與容錯。
+        transient_errnos = {errno.ENOTEMPTY, errno.EBUSY, errno.EACCES, errno.EPERM}
+        transient_winerrors = {5, 32, 145}
+        for attempt in range(5):
+            try:
+                shutil.rmtree(tmp_dir)
+                break
+            except OSError as exc:
+                is_transient = exc.errno in transient_errnos or getattr(exc, "winerror", None) in transient_winerrors
+                if not is_transient:
+                    raise
+                if attempt < 4:
+                    time.sleep(0.15)
+                else:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def _snapshot_tree(root: Path) -> Dict[str, str]:
@@ -220,7 +249,7 @@ class TestInstallerCore(unittest.TestCase):
             self.assertEqual(probe_environment(home_dir=h_rep, payload_version="1.3.0", manifest=manifest, health_checker=svc_r.health, uv_finder=lambda _: "/bin/uv")["recommended_mode"], "ok")
 
     def test_i3_and_i5_repair_and_upgrade_preserve_protected_bytes(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with _temporary_dir_retry_on_busy() as tmp:
             root = Path(tmp)
             home = root / "home"
             agents = home / ".agents"
