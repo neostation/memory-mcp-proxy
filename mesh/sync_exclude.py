@@ -1,0 +1,412 @@
+"""FEAT-05：技能刪除標記（Tombstone）與同步排除清單管理模組（D71–D75）。
+
+僅使用 Python 標準函式庫；所有檔案寫入採原子替換，POSIX 環境設定 0600 權限。
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fnmatch
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+
+EXCLUDE_VERSION = 1
+TOMBSTONE_VERSION = 1
+DEFAULT_ABSENCE_SECONDS = 120.0
+DEFAULT_ABSENCE_ROUNDS = 2
+DEFAULT_REINSTALL_ROUNDS = 2
+
+
+def _iso_from_ts(ts: float) -> str:
+    return dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
+    """原子寫入 JSON 設定檔，於 POSIX 環境設為 0600。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if os.name != "nt":
+            os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+        if os.name != "nt":
+            os.chmod(path, 0o600)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _backup_corrupt_file(path: Path, ts: float) -> None:
+    """保留損毀或版本不符的設定檔為 .corrupt 副本。"""
+    if not path.exists():
+        return
+    stamp = dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    corrupt_path = path.with_name(f"{path.name}.corrupt.{stamp}")
+    if corrupt_path.exists():
+        corrupt_path = path.with_name(f"{path.name}.corrupt.{stamp}.{os.getpid()}")
+    try:
+        os.replace(path, corrupt_path)
+        if os.name != "nt":
+            os.chmod(corrupt_path, 0o600)
+    except OSError:
+        pass
+
+
+def _compute_skill_hash_prefix(skill_dir: Path) -> Optional[str]:
+    """計算技能目錄內容雜湊前綴；若目錄無任何檔案則回傳 None（空殼）。"""
+    files_meta: List[str] = []
+    try:
+        for p in sorted(skill_dir.rglob("*")):
+            if p.is_file() and not p.is_symlink():
+                rel = p.relative_to(skill_dir).as_posix()
+                h = hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+                files_meta.append(f"{rel}:{h}")
+    except OSError:
+        return None
+    if not files_meta:
+        return None
+    return hashlib.sha256("|".join(files_meta).encode("utf-8")).hexdigest()[:12]
+
+
+class SyncExcludeManager:
+    """集中管理 sync_exclude.json 與 skill_tombstones.json 之載入、過濾與狀態機推進。"""
+
+    def __init__(self, agents_root: Path, *, clock: Optional[Callable[[], float]] = None) -> None:
+        self.agents_root = Path(agents_root)
+        self.conf_dir = self.agents_root / "conf"
+        self.exclude_file = self.conf_dir / "sync_exclude.json"
+        self.tombstone_file = self.conf_dir / "skill_tombstones.json"
+        self._clock: Callable[[], float] = clock or time.time
+
+        self._exclude_cache_key: Optional[Tuple[int, int]] = None
+        self._exclude_data: Dict[str, Any] = self._empty_exclude()
+        self._tombstone_cache_key: Optional[Tuple[int, int]] = None
+        self._tombstone_data: Dict[str, Any] = self._empty_tombstones()
+        self.last_config_error: str = ""
+
+    @staticmethod
+    def _empty_exclude() -> Dict[str, Any]:
+        return {"version": EXCLUDE_VERSION, "skills": [], "paths": []}
+
+    @staticmethod
+    def _empty_tombstones() -> Dict[str, Any]:
+        return {
+            "version": TOMBSTONE_VERSION,
+            "seen": {},
+            "absent": {},
+            "reinstall_streak": {},
+            "tombstones": {},
+        }
+
+    def _load_json_safe(self, path: Path, expected_version: int, empty_factory: Callable[[], Dict[str, Any]]) -> Dict[str, Any]:
+        if not path.exists():
+            return empty_factory()
+        try:
+            raw = path.read_text(encoding="utf-8")
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict) or parsed.get("version") != expected_version:
+                raise ValueError("invalid_schema_or_version")
+            return parsed
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            self.last_config_error = f"{path.name}: {exc}"
+            _backup_corrupt_file(path, self._clock())
+            return empty_factory()
+
+    def reload_if_changed(self) -> None:
+        """依檔案 mtime_ns 與 size 快取重載設定檔；損毀時安全失敗並記錄錯誤。"""
+        self.last_config_error = ""
+        # 1. sync_exclude.json
+        if not self.exclude_file.exists():
+            self._exclude_cache_key = None
+            self._exclude_data = self._empty_exclude()
+        else:
+            try:
+                st = self.exclude_file.stat()
+                key = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                key = None
+            if key is None or key != self._exclude_cache_key:
+                data = self._load_json_safe(self.exclude_file, EXCLUDE_VERSION, self._empty_exclude)
+                skills = [str(s) for s in data.get("skills", []) if isinstance(s, str) and s.strip()]
+                paths = [str(p) for p in data.get("paths", []) if isinstance(p, str) and p.strip()]
+                self._exclude_data = {"version": EXCLUDE_VERSION, "skills": skills, "paths": paths}
+                self._exclude_cache_key = key if not self.last_config_error else None
+
+        # 2. skill_tombstones.json
+        if not self.tombstone_file.exists():
+            self._tombstone_cache_key = None
+            self._tombstone_data = self._empty_tombstones()
+        else:
+            try:
+                st = self.tombstone_file.stat()
+                key = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                key = None
+            if key is None or key != self._tombstone_cache_key:
+                data = self._load_json_safe(self.tombstone_file, TOMBSTONE_VERSION, self._empty_tombstones)
+                self._tombstone_data = {
+                    "version": TOMBSTONE_VERSION,
+                    "seen": dict(data.get("seen") or {}) if isinstance(data.get("seen"), dict) else {},
+                    "absent": dict(data.get("absent") or {}) if isinstance(data.get("absent"), dict) else {},
+                    "reinstall_streak": dict(data.get("reinstall_streak") or {}) if isinstance(data.get("reinstall_streak"), dict) else {},
+                    "tombstones": dict(data.get("tombstones") or {}) if isinstance(data.get("tombstones"), dict) else {},
+                }
+                self._tombstone_cache_key = key if not self.last_config_error else None
+
+    @property
+    def excluded_skills(self) -> Set[str]:
+        return set(self._exclude_data.get("skills", []))
+
+    @property
+    def excluded_paths(self) -> List[str]:
+        return list(self._exclude_data.get("paths", []))
+
+    @property
+    def tombstoned_skills(self) -> Set[str]:
+        return set(self._tombstone_data.get("tombstones", {}).keys())
+
+    def is_skill_excluded(self, skill_name: str) -> bool:
+        """判斷技能是否被排除清單或刪除標記命中。"""
+        return skill_name in self.excluded_skills or skill_name in self.tombstoned_skills
+
+    def is_rel_excluded(self, rel_posix: str) -> bool:
+        """判斷相對 agents_root 的 POSIX 路徑是否被排除清單或刪除標記命中。"""
+        norm = rel_posix.replace("\\", "/").lstrip("./")
+        if norm.startswith("skills/"):
+            parts = norm.split("/", 2)
+            if len(parts) >= 2 and self.is_skill_excluded(parts[1]):
+                return True
+        for pat in self.excluded_paths:
+            pat_norm = pat.replace("\\", "/").lstrip("./")
+            if fnmatch.fnmatch(norm, pat_norm):
+                return True
+            if pat_norm.endswith("/**") and norm.startswith(pat_norm[:-3].rstrip("/") + "/"):
+                return True
+        return False
+
+    def advance_tombstones(
+        self,
+        skills_root: Path,
+        *,
+        builtin_excluded: Iterable[str] = (),
+        applying_skills: Optional[Set[str]] = None,
+        on_tombstone: Optional[Callable[[str], None]] = None,
+    ) -> List[str]:
+        """推進自動標記狀態機，回傳本輪新標記的技能名稱清單（D73）。"""
+        self.reload_if_changed()
+        if not skills_root.exists():
+            return []
+        try:
+            entries = list(skills_root.iterdir())
+        except OSError:
+            # 技能根目錄無法讀取或列出時，本輪完全不做標記判斷
+            return []
+
+        builtin_set = set(builtin_excluded)
+        applying_set = set(applying_skills or ())
+        now = self._clock()
+        now_iso = _iso_from_ts(now)
+
+        present_hashes: Dict[str, str] = {}
+        shell_skills: Set[str] = set()
+        for d in entries:
+            if not (d.is_dir() or (d.is_symlink() and d.exists())):
+                continue
+            if d.name in builtin_set:
+                continue
+            h = _compute_skill_hash_prefix(d)
+            if h is None:
+                # 空殼目錄（無任何檔案）：不更新 seen，也不標記為不存在
+                shell_skills.add(d.name)
+            else:
+                present_hashes[d.name] = h
+
+        seen = dict(self._tombstone_data.get("seen", {}))
+        absent = dict(self._tombstone_data.get("absent", {}))
+        reinstall_streak = dict(self._tombstone_data.get("reinstall_streak", {}))
+        tombstones = dict(self._tombstone_data.get("tombstones", {}))
+        dirty = False
+        newly_tombstoned: List[str] = []
+
+        # 1. 處理本機存在的技能（更新 seen 或處理自動標記重新安裝）
+        for s_name, h in present_hashes.items():
+            if s_name in absent:
+                del absent[s_name]
+                dirty = True
+            if s_name in tombstones:
+                reason = tombstones[s_name].get("reason", "auto")
+                if reason == "manual":
+                    # 手動標記不會因目錄重新出現而自動解除
+                    continue
+                streak = int(reinstall_streak.get(s_name, 0)) + 1
+                if streak >= DEFAULT_REINSTALL_ROUNDS:
+                    del tombstones[s_name]
+                    reinstall_streak.pop(s_name, None)
+                    seen[s_name] = {"hash": h, "last_seen": now_iso}
+                else:
+                    reinstall_streak[s_name] = streak
+                dirty = True
+            else:
+                prev = seen.get(s_name)
+                if not isinstance(prev, dict) or prev.get("hash") != h or prev.get("last_seen") != now_iso:
+                    seen[s_name] = {"hash": h, "last_seen": now_iso}
+                    dirty = True
+
+        # 2. 處理曾經 seen、現在目錄完全不存在的技能
+        for s_name in list(seen.keys()):
+            if s_name in present_hashes or s_name in shell_skills or s_name in applying_set or s_name in tombstones:
+                continue
+            # 確認目錄真的完全不存在
+            if (skills_root / s_name).exists():
+                continue
+            rec = absent.get(s_name)
+            if not isinstance(rec, dict):
+                absent[s_name] = {"first_absent_ts": now, "first_absent_at": now_iso, "count": 1}
+                dirty = True
+            else:
+                first_ts = float(rec.get("first_absent_ts", now))
+                count = int(rec.get("count", 0)) + 1
+                if count >= DEFAULT_ABSENCE_ROUNDS and (now - first_ts) >= DEFAULT_ABSENCE_SECONDS:
+                    tombstones[s_name] = {"deleted_at": now_iso, "reason": "auto"}
+                    absent.pop(s_name, None)
+                    reinstall_streak.pop(s_name, None)
+                    newly_tombstoned.append(s_name)
+                    dirty = True
+                    if on_tombstone is not None:
+                        on_tombstone(s_name)
+                else:
+                    absent[s_name] = {"first_absent_ts": first_ts, "first_absent_at": rec.get("first_absent_at", now_iso), "count": count}
+                    dirty = True
+
+        if dirty:
+            self._tombstone_data = {
+                "version": TOMBSTONE_VERSION,
+                "seen": seen,
+                "absent": absent,
+                "reinstall_streak": reinstall_streak,
+                "tombstones": tombstones,
+            }
+            _atomic_write_json(self.tombstone_file, self._tombstone_data)
+            try:
+                st = self.tombstone_file.stat()
+                self._tombstone_cache_key = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                self._tombstone_cache_key = None
+
+        return newly_tombstoned
+
+    def add_exclude(self, item: str, *, is_path: bool = False, apply: bool = False) -> Dict[str, Any]:
+        self.reload_if_changed()
+        data = {"version": EXCLUDE_VERSION, "skills": list(self._exclude_data["skills"]), "paths": list(self._exclude_data["paths"])}
+        key = "paths" if is_path else "skills"
+        changed = item not in data[key]
+        if changed:
+            data[key].append(item)
+            if apply:
+                _atomic_write_json(self.exclude_file, data)
+                self._exclude_data = data
+        return {"ok": True, "action": "exclude-add", "target": item, "kind": key, "changed": changed, "applied": apply}
+
+    def remove_exclude(self, item: str, *, is_path: bool = False, apply: bool = False) -> Dict[str, Any]:
+        self.reload_if_changed()
+        data = {"version": EXCLUDE_VERSION, "skills": list(self._exclude_data["skills"]), "paths": list(self._exclude_data["paths"])}
+        key = "paths" if is_path else "skills"
+        changed = item in data[key]
+        if changed:
+            data[key] = [x for x in data[key] if x != item]
+            if apply:
+                _atomic_write_json(self.exclude_file, data)
+                self._exclude_data = data
+        return {"ok": True, "action": "exclude-remove", "target": item, "kind": key, "changed": changed, "applied": apply}
+
+    def add_manual_tombstone(self, skill_name: str, *, apply: bool = False) -> Dict[str, Any]:
+        self.reload_if_changed()
+        tombstones = dict(self._tombstone_data.get("tombstones", {}))
+        now_iso = _iso_from_ts(self._clock())
+        tombstones[skill_name] = {"deleted_at": now_iso, "reason": "manual"}
+        if apply:
+            self._tombstone_data["tombstones"] = tombstones
+            _atomic_write_json(self.tombstone_file, self._tombstone_data)
+        return {"ok": True, "action": "tombstone-add", "skill": skill_name, "applied": apply}
+
+    def clear_tombstone(self, skill_name: str, *, apply: bool = False) -> Dict[str, Any]:
+        self.reload_if_changed()
+        tombstones = dict(self._tombstone_data.get("tombstones", {}))
+        changed = skill_name in tombstones
+        if changed:
+            del tombstones[skill_name]
+            if apply:
+                self._tombstone_data["tombstones"] = tombstones
+                _atomic_write_json(self.tombstone_file, self._tombstone_data)
+        return {"ok": True, "action": "tombstone-clear", "skill": skill_name, "changed": changed, "applied": apply}
+
+    def get_status(self) -> Dict[str, Any]:
+        self.reload_if_changed()
+        tombstones = [
+            {"skill": k, "deleted_at": v.get("deleted_at"), "reason": v.get("reason")}
+            for k, v in sorted(self._tombstone_data.get("tombstones", {}).items())
+        ]
+        return {
+            "ok": True,
+            "excluded_skills": sorted(self._exclude_data.get("skills", [])),
+            "excluded_paths": sorted(self._exclude_data.get("paths", [])),
+            "tombstones": tombstones,
+            "config_error": self.last_config_error,
+        }
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="FEAT-05 技能刪除標記與同步排除清單管理 CLI")
+    parser.add_argument("--agents-home", type=Path, default=Path.home() / ".agents", help="agents 家目錄路徑")
+    parser.add_argument("--apply", action="store_true", help="實際寫入設定（預設僅乾跑預覽）")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_add = sub.add_parser("exclude-add", help="新增排除技能或路徑樣式")
+    p_add.add_argument("target", help="技能名稱或相對路徑樣式")
+    p_add.add_argument("--path", action="store_true", help="將 target 視為相對路徑樣式")
+
+    p_rm = sub.add_parser("exclude-remove", help="移除排除技能或路徑樣式")
+    p_rm.add_argument("target", help="技能名稱或相對路徑樣式")
+    p_rm.add_argument("--path", action="store_true", help="將 target 視為相對路徑樣式")
+
+    sub.add_parser("tombstone-list", help="列出目前刪除標記")
+    p_tc = sub.add_parser("tombstone-clear", help="清除指定技能之刪除標記")
+    p_tc.add_argument("skill", help="技能名稱")
+
+    sub.add_parser("status", help="顯示目前排除與標記狀態")
+
+    args = parser.parse_args(argv)
+    mgr = SyncExcludeManager(args.agents_home)
+    if args.cmd == "exclude-add":
+        out = mgr.add_exclude(args.target, is_path=args.path, apply=args.apply)
+    elif args.cmd == "exclude-remove":
+        out = mgr.remove_exclude(args.target, is_path=args.path, apply=args.apply)
+    elif args.cmd == "tombstone-list":
+        st = mgr.get_status()
+        out = {"ok": True, "tombstones": st["tombstones"], "config_error": st["config_error"]}
+    elif args.cmd == "tombstone-clear":
+        out = mgr.clear_tombstone(args.skill, apply=args.apply)
+    else:
+        out = mgr.get_status()
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
