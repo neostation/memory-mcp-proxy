@@ -679,7 +679,7 @@ class TestStage3Clients(unittest.TestCase):
                 calls_2.append(list(args))
                 if args[0] == "whoami":
                     return subprocess.CompletedProcess(args, 0, '"HOST\\fake_secret_user","S-1-5-21-1000"\n', "")
-                if "/inheritance:r" in args:
+                if "/inheritance:d" in args:
                     tightened_set = True
                     return subprocess.CompletedProcess(args, 0, "Successfully processed 1 files\n", "")
                 if tightened_set:
@@ -1169,7 +1169,7 @@ class TestStage3Clients(unittest.TestCase):
             def win_acl_other_principal(args):
                 if args[0] == "whoami":
                     return subprocess.CompletedProcess(args, 0, '"HOST\\u","S-1-5-21-1000"\n', "")
-                if "/inheritance:r" in args:
+                if "/inheritance:d" in args:
                     tightened_flag["done"] = True
                     return subprocess.CompletedProcess(args, 0, "ok\n", "")
                 if tightened_flag["done"]:
@@ -1278,7 +1278,7 @@ class TestStage3Clients(unittest.TestCase):
             def runner_icacls_missing(args):
                 if args[0] == "whoami":
                     return subprocess.CompletedProcess(args, 0, '"HOST\\AliceSecret","S-1-5-21-1000"\n', "")
-                if "/inheritance:r" in args:
+                if args[0] == "icacls":
                     raise FileNotFoundError("icacls")
                 return subprocess.CompletedProcess(
                     args, 0,
@@ -1295,7 +1295,7 @@ class TestStage3Clients(unittest.TestCase):
             def runner_icacls_nonzero(args):
                 if args[0] == "whoami":
                     return subprocess.CompletedProcess(args, 0, '"HOST\\AliceSecret","S-1-5-21-1000"\n', "")
-                if "/inheritance:r" in args:
+                if args[0] == "icacls":
                     return subprocess.CompletedProcess(args, 5, "", "Access denied for AliceSecret")
                 return subprocess.CompletedProcess(
                     args, 0,
@@ -1312,7 +1312,7 @@ class TestStage3Clients(unittest.TestCase):
             def runner_verify_still_broad(args):
                 if args[0] == "whoami":
                     return subprocess.CompletedProcess(args, 0, '"HOST\\AliceSecret","S-1-5-21-1000"\n', "")
-                if "/inheritance:r" in args:
+                if args[0] == "icacls" or (isinstance(args, list) and "Set-Acl" in " ".join(args)):
                     return subprocess.CompletedProcess(args, 0, "ok\n", "")
                 return subprocess.CompletedProcess(
                     args, 0,
@@ -1333,9 +1333,9 @@ class TestStage3Clients(unittest.TestCase):
 
             for fn, expected_tools in [
                 (runner_get_acl_fail, ["whoami", "get_acl_query"]),
-                (runner_icacls_missing, ["whoami", "get_acl_query", "icacls_inheritance"]),
-                (runner_icacls_nonzero, ["whoami", "get_acl_query", "icacls_inheritance"]),
-                (runner_verify_still_broad, ["whoami", "get_acl_query", "icacls_inheritance", "get_acl_after_inheritance", "icacls_remove", "icacls_grant", "get_acl_verify"]),
+                (runner_icacls_missing, ["whoami", "get_acl_query", "icacls_grant", "restore_acl_sddl", "get_acl_restore_verify"]),
+                (runner_icacls_nonzero, ["whoami", "get_acl_query", "icacls_grant", "restore_acl_sddl", "get_acl_restore_verify"]),
+                (runner_verify_still_broad, ["whoami", "get_acl_query", "icacls_grant", "icacls_inheritance_copy", "get_acl_after_inheritance", "icacls_remove", "get_acl_verify", "restore_acl_sddl", "get_acl_restore_verify"]),
             ]:
                 res = clients_mod._inspect_and_tighten_windows_acl(target_sample, acl_runner=fn)
                 self.assertEqual(res["status"], "unverified")
@@ -1556,7 +1556,7 @@ class TestStage3Clients(unittest.TestCase):
                         return subprocess.CompletedProcess(args, 0, '"主機\\使用者","S-1-5-21-1000"\n', "")
                     if args[0] == "icacls":
                         _st["icacls_calls"].append(list(args))
-                        if "/inheritance:r" in args:
+                        if "/inheritance:d" in args:
                             _st["inh_done"] = True
                         elif "/remove:g" in args:
                             idx = args.index("/remove:g")
@@ -1580,7 +1580,7 @@ class TestStage3Clients(unittest.TestCase):
                 self.assertEqual(res["status"], "tightened", f"{cname}: {res}")
                 self.assertTrue(res["tightened"])
                 all_args = [a for call in state["icacls_calls"] for a in call]
-                self.assertIn("/inheritance:r", all_args)
+                self.assertIn("/inheritance:d", all_args)
                 self.assertIn("/remove:g", all_args)
                 self.assertIn("/grant:r", all_args)
                 for rem in expected_removes:
@@ -1736,8 +1736,8 @@ class TestStage3Clients(unittest.TestCase):
                             return subprocess.CompletedProcess(args, 0, f'"HOST\\User","{owner_sid}"\n', "")
                         if args[0] == "icacls":
                             _cnt["count"] += 1
-                            if "/inheritance:r" in args and len(args) == 3:
-                                if _mode == "delete_inherited":
+                            if ("/inheritance:r" in args or "/inheritance:d" in args) and len(args) == 3:
+                                if "/inheritance:r" in args and _mode == "delete_inherited":
                                     _aces[:] = [a for a in _aces if a["Source"] != "inherited"]
                                 else:
                                     for a in _aces:
@@ -1793,7 +1793,7 @@ class TestStage3Clients(unittest.TestCase):
                 if args[:2] == ["whoami", "/user"]:
                     return subprocess.CompletedProcess(args, 0, f'"HOST\\User","{owner_sid}"\n', "")
                 if args[0] == "icacls":
-                    if "/inheritance:r" in args:
+                    if "/inheritance:d" in args:
                         return subprocess.CompletedProcess(args, 0, "ok\n", "")
                     if "/remove:g" in args:
                         # 模擬外部同時移除了 S-1-1-0 導致此次 /remove:g 回傳 1
@@ -1812,6 +1812,195 @@ class TestStage3Clients(unittest.TestCase):
             self.assertTrue(race_state["first_remove_called"])
             self.assertEqual(race_res["status"], "tightened", race_res)
             self.assertTrue(any(d.get("status") == "absent_ignored" for d in race_res["diagnostics"]))
+
+    def test_d67_stateful_acl_with_access_check_failsafe_restore_and_escalation(self) -> None:
+        """D67：模擬器驗證每步存取權不遺失、/inheritance:d 不會誤觸刪除語意、每步失敗皆立即還原且還原失敗升為結束碼 3。"""
+        import memory_installer.clients as clients_mod
+        from memory_installer.apply import execute_apply
+        from memory_installer.plan import build_plan
+        from memory_installer.probe import probe_environment
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "cfg.json"
+            target.write_text('{"ok": true}\n', encoding="utf-8")
+            owner_sid = "S-1-5-21-100-200-300-1001"
+
+            def can_owner_read(aces_list) -> bool:
+                if not aces_list:
+                    return False
+                has_deny = any(a["Type"] == "Deny" and a["Sid"].upper() == owner_sid.upper() for a in aces_list)
+                if has_deny:
+                    return False
+                return any(a["Type"] == "Allow" and a["Sid"].upper() == owner_sid.upper() for a in aces_list)
+
+            # 1) 只有繼承規則（完全無顯式規則）在安全順序下全程保持目前使用者可讀，且絕不呼叫 /inheritance:r
+            inherited_only = [
+                {"Sid": "S-1-5-18", "Type": "Allow", "Rights": "FullControl", "Source": "inherited"},
+                {"Sid": "S-1-5-32-544", "Type": "Allow", "Rights": "FullControl", "Source": "inherited"},
+                {"Sid": owner_sid, "Type": "Allow", "Rights": "FullControl", "Source": "inherited"},
+                {"Sid": "S-1-5-21-100-200-300-1005", "Type": "Allow", "Rights": "Read", "Source": "inherited"},
+            ]
+            aces = [dict(a) for a in inherited_only]
+            orig_snapshot = json.dumps(aces)
+            icacls_cmds = []
+
+            def safe_sim(args, _aces=aces, _snap=orig_snapshot, _cmds=icacls_cmds):
+                if args[:2] == ["whoami", "/user"]:
+                    return subprocess.CompletedProcess(args, 0, f'"HOST\\User","{owner_sid}"\n', "")
+                cmd_str = " ".join(str(a) for a in args)
+                if "Set-Acl" in cmd_str:
+                    _aces[:] = json.loads(_snap)
+                    return subprocess.CompletedProcess(args, 0, "restored\n", "")
+                if ".Sddl" in cmd_str:
+                    return subprocess.CompletedProcess(args, 0, "O:OWNER_SDDL", "")
+                if args[0] == "icacls":
+                    _cmds.append(list(args))
+                    if "/inheritance:r" in args:
+                        # 模擬刪除語意：若產品誤用 /inheritance:r 會清空繼承規則
+                        _aces[:] = [a for a in _aces if a["Source"] != "inherited"]
+                    elif "/inheritance:d" in args:
+                        for a in _aces:
+                            a["Source"] = "explicit"
+                    elif "/remove:g" in args:
+                        tsid = args[args.index("/remove:g") + 1].lstrip("*").upper()
+                        _aces[:] = [a for a in _aces if not (a["Source"] == "explicit" and a["Type"] == "Allow" and a["Sid"].upper() == tsid)]
+                    elif "/grant:r" in args:
+                        for tok in args[args.index("/grant:r") + 1:]:
+                            sp, rt = tok.lstrip("*").split(":", 1)
+                            su = sp.upper()
+                            _aces[:] = [a for a in _aces if not (a["Source"] == "explicit" and a["Type"] == "Allow" and a["Sid"].upper() == su)]
+                            _aces.append({"Sid": su, "Type": "Allow", "Rights": rt, "Source": "explicit"})
+                    # 關鍵不變量：任何步驟後擁有者絕不失去存取權
+                    if not can_owner_read(_aces):
+                        raise AssertionError(f"擁有者在中間狀態失去存取權: {args} -> {_aces}")
+                    return subprocess.CompletedProcess(args, 0, "ok\n", "")
+                return subprocess.CompletedProcess(
+                    args, 0,
+                    json.dumps({"OwnerSid": owner_sid, "Entries": [{"Sid": a["Sid"], "Type": a["Type"], "Rights": a["Rights"]} for a in _aces]}),
+                    "",
+                )
+
+            res_ok = clients_mod._inspect_and_tighten_windows_acl(
+                target, acl_runner=safe_sim, read_checker=lambda _p: can_owner_read(aces)
+            )
+            self.assertEqual(res_ok["status"], "tightened", res_ok)
+            self.assertTrue(res_ok["tightened"])
+            self.assertFalse(any("/inheritance:r" in c for c in icacls_cmds))
+            self.assertTrue(any("/inheritance:d" in c for c in icacls_cmds))
+
+            # 2) 每一步注入失敗 -> 必須立即還原為原始 ACL 且維持可讀，回報 unverified + acl_restored=True
+            for fail_point in ("grant", "inh_copy", "mid_empty", "mid_bad_json", "remove", "verify_fail", "read_check_fail"):
+                f_aces = [dict(a) for a in inherited_only]
+                f_snap = json.dumps(f_aces)
+                state = {"mid_queries": 0}
+
+                def fail_sim(args, _fp=fail_point, _fa=f_aces, _fs=f_snap, _st=state):
+                    if args[:2] == ["whoami", "/user"]:
+                        return subprocess.CompletedProcess(args, 0, f'"HOST\\User","{owner_sid}"\n', "")
+                    cmd_str = " ".join(str(a) for a in args)
+                    if "Set-Acl" in cmd_str:
+                        _fa[:] = json.loads(_fs)
+                        return subprocess.CompletedProcess(args, 0, "restored\n", "")
+                    if ".Sddl" in cmd_str:
+                        return subprocess.CompletedProcess(args, 0, "O:ORIG_SDDL", "")
+                    if args[0] == "icacls":
+                        if "/grant:r" in args and _fp == "grant":
+                            return subprocess.CompletedProcess(args, 5, "", "grant failed")
+                        if "/inheritance:d" in args and _fp == "inh_copy":
+                            return subprocess.CompletedProcess(args, 5, "", "inh failed")
+                        if "/remove:g" in args and _fp == "remove":
+                            return subprocess.CompletedProcess(args, 5, "", "remove failed")
+                        if "/inheritance:d" in args:
+                            for a in _fa:
+                                a["Source"] = "explicit"
+                        elif "/grant:r" in args:
+                            for tok in args[args.index("/grant:r") + 1:]:
+                                sp, rt = tok.lstrip("*").split(":", 1)
+                                su = sp.upper()
+                                _fa[:] = [a for a in _fa if not (a["Source"] == "explicit" and a["Type"] == "Allow" and a["Sid"].upper() == su)]
+                                _fa.append({"Sid": su, "Type": "Allow", "Rights": rt, "Source": "explicit"})
+                        elif "/remove:g" in args:
+                            tsid = args[args.index("/remove:g") + 1].lstrip("*").upper()
+                            _fa[:] = [a for a in _fa if not (a["Source"] == "explicit" and a["Type"] == "Allow" and a["Sid"].upper() == tsid)]
+                        return subprocess.CompletedProcess(args, 0, "ok\n", "")
+                    # Get-Acl
+                    _st["mid_queries"] += 1
+                    if _st["mid_queries"] == 2:
+                        if _fp == "mid_empty":
+                            return subprocess.CompletedProcess(args, 0, json.dumps({"OwnerSid": owner_sid, "Entries": []}), "")
+                        if _fp == "mid_bad_json":
+                            return subprocess.CompletedProcess(args, 0, "{not-json", "")
+                    if _st["mid_queries"] == 3 and _fp == "verify_fail":
+                        return subprocess.CompletedProcess(args, 1, "", "verify query failed")
+                    return subprocess.CompletedProcess(
+                        args, 0,
+                        json.dumps({"OwnerSid": owner_sid, "Entries": [{"Sid": a["Sid"], "Type": a["Type"], "Rights": a["Rights"]} for a in _fa]}),
+                        "",
+                    )
+
+                r_fail = clients_mod._inspect_and_tighten_windows_acl(
+                    target,
+                    acl_runner=fail_sim,
+                    read_checker=lambda _p, _fp=fail_point, _fa=f_aces: (False if _fp == "read_check_fail" else can_owner_read(_fa)),
+                )
+                self.assertEqual(r_fail["status"], "unverified", f"{fail_point}: {r_fail}")
+                self.assertFalse(r_fail["tightened"])
+                self.assertTrue(r_fail.get("acl_restored"), f"{fail_point}: {r_fail}")
+                self.assertFalse(r_fail.get("acl_restore_failed"), f"{fail_point}: {r_fail}")
+                self.assertEqual(f_aces, inherited_only, f"{fail_point} 應還原至原始 ACL")
+                self.assertTrue(can_owner_read(f_aces))
+
+            # 3) 還原本身失敗時升級為最高嚴重度（acl_unknown + exit_code=3）
+            home = root / "home"
+            agents = home / ".agents"
+            (agents / "security").mkdir(parents=True)
+            tok = "67" * 32
+            (agents / "security" / "mcp_proxy.token").write_text(tok + "\n", encoding="utf-8")
+            (home / ".gemini").mkdir(parents=True)
+            gs = home / ".gemini" / "settings.json"
+            gs.write_text(json.dumps({
+                "mcpServers": {
+                    "memory-mcp-proxy": {
+                        "httpUrl": "http://127.0.0.1:49210/mcp",
+                        "headers": {"Authorization": f"Bearer {tok}"},
+                    }
+                }
+            }), encoding="utf-8")
+
+            def restore_broken_runner(args):
+                if args[:2] == ["whoami", "/user"]:
+                    return subprocess.CompletedProcess(args, 0, f'"HOST\\User","{owner_sid}"\n', "")
+                cmd_str = " ".join(str(a) for a in args)
+                if "Set-Acl" in cmd_str:
+                    return subprocess.CompletedProcess(args, 1, "", "Set-Acl failed")
+                if ".Sddl" in cmd_str:
+                    return subprocess.CompletedProcess(args, 0, "O:ORIG_SDDL", "")
+                if args[0] == "icacls":
+                    if "/inheritance:d" in args:
+                        return subprocess.CompletedProcess(args, 5, "", "inh failed")
+                    return subprocess.CompletedProcess(args, 0, "ok\n", "")
+                return subprocess.CompletedProcess(
+                    args, 0,
+                    json.dumps({
+                        "OwnerSid": owner_sid,
+                        "Entries": [
+                            {"Sid": "S-1-5-18", "Type": "Allow", "Rights": "FullControl"},
+                            {"Sid": owner_sid, "Type": "Allow", "Rights": "FullControl"},
+                            {"Sid": "S-1-1-0", "Type": "Allow", "Rights": "Read"},
+                        ],
+                    }),
+                    "",
+                )
+
+            esc_res = apply_clients(
+                home, agents, apply=True, selected_clients=["gemini"], port=49210,
+                acl_runner=restore_broken_runner, windows_acl_mode=True,
+            )
+            self.assertFalse(esc_res["ok"])
+            self.assertEqual(esc_res["exit_code"], 3)
+            self.assertTrue(esc_res["acl_unknown"])
+            self.assertIn("存取控制處於未知狀態，需人工處理", esc_res["error"])
 
 
 if __name__ == "__main__":

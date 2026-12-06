@@ -480,6 +480,21 @@ def execute_apply(
                 claude_cli_finder=claude_cli_finder,
                 claude_runner=claude_runner,
             )
+            if client_res.get("acl_unknown") or client_res.get("exit_code") == 3:
+                _write_tx_state(agents_home, backup_dir, state="acl_unknown", mode=mode)
+                return redact_mapping({
+                    "ok": False,
+                    "mode": mode,
+                    "status": "acl_unknown",
+                    "acl_unknown": True,
+                    "applied": False,
+                    "rolled_back": False,
+                    "rollback_incomplete": True,
+                    "exit_code": 3,
+                    "error": client_res.get("error") or "存取控制處於未知狀態，需人工處理",
+                    "clients": client_res,
+                    "restore": restore_info,
+                }, agents_home=agents_home)
             if fault_hook:
                 fault_hook("after_clients")
             _write_tx_state(agents_home, backup_dir, state="committed", mode="repair")

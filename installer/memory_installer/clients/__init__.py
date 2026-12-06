@@ -799,14 +799,92 @@ def _extract_excess_allow_sids(
     return excess_sids
 
 
+def _default_read_1_byte(target: Path) -> bool:
+    """D66：實際嘗試讀取目標檔案 1 位元組，確認目前使用者仍具讀取權。"""
+    try:
+        with open(target, "rb") as fh:
+            fh.read(1)
+        return True
+    except OSError:
+        return False
+
+
+def _failsafe_restore_windows_acl(
+    target: Path,
+    orig_sddl: Optional[str],
+    *,
+    acl_runner: Callable[[Sequence[str]], subprocess.CompletedProcess[str]],
+    current_user_sid: Optional[str],
+    diagnostics: List[Dict[str, Any]],
+    fail_reason: str,
+    categories: List[str],
+    excess_category_counts: Optional[Dict[str, int]] = None,
+) -> Dict[str, Any]:
+    """D66 步驟 7：任何修改存取控制後之失敗或驗證未過，立即以原始 SDDL 還原並複驗；還原失敗則升級為最高嚴重度。"""
+    restored = False
+    if orig_sddl:
+        restored = restore_windows_acl_sddl(target, orig_sddl, acl_runner=acl_runner)
+        diagnostics.append({
+            "tool": "restore_acl_sddl",
+            "found": True,
+            "returncode": 0 if restored else 1,
+            "status": "ok" if restored else "failed",
+        })
+        if restored:
+            chk_proc, chk_diag = _run_acl_with_diag(acl_runner, "get_acl_restore_verify", _build_acl_sid_query_cmd(target))
+            diagnostics.append(chk_diag)
+            if chk_proc is None or chk_proc.returncode != 0:
+                restored = False
+            else:
+                chk_det = _classify_windows_acl_sids_detailed(chk_proc.stdout or "", current_user_sid=current_user_sid)
+                if not chk_det["sid_ok"]:
+                    restored = False
+    else:
+        diagnostics.append({
+            "tool": "restore_acl_sddl",
+            "found": False,
+            "returncode": None,
+            "status": "no_original_sddl",
+        })
+
+    if not restored:
+        res_fail: Dict[str, Any] = {
+            "status": "acl_unknown",
+            "tightened": False,
+            "acl_restored": False,
+            "acl_restore_failed": True,
+            "categories": categories,
+            "diagnostics": diagnostics,
+            "warning": f"存取控制處於未知狀態，需人工處理（原始 ACL 還原失敗，目標：{target}）",
+        }
+        if excess_category_counts:
+            res_fail["excess_category_counts"] = excess_category_counts
+        return res_fail
+
+    res_unverified: Dict[str, Any] = {
+        "status": "unverified",
+        "tightened": False,
+        "acl_restored": True,
+        "acl_restore_failed": False,
+        "categories": categories,
+        "diagnostics": diagnostics,
+        "warning": f"Windows 保護未能確認（{fail_reason}，已還原原始 ACL）: {target}",
+    }
+    if excess_category_counts:
+        res_unverified["excess_category_counts"] = excess_category_counts
+    return res_unverified
+
+
 def _inspect_and_tighten_windows_acl(
     target: Path,
     *,
     acl_runner: Callable[[Sequence[str]], subprocess.CompletedProcess[str]],
     owner_name: Optional[str] = None,
+    read_checker: Optional[Callable[[Path], bool]] = None,
 ) -> Dict[str, Any]:
-    """D46/D55/D59/D63/D65：分步驟收緊 Windows ACL（移除繼承→重新查詢→依識別碼逐一移除授權→補齊允許授權→最終驗證）。"""
+    """D46/D55/D59/D63/D66：先保存原始 SDDL 與補齊允許主體授權，再將繼承轉為明確規則、重查後逐一移除非允許主體並驗證可讀性。"""
     del owner_name
+    check_read = read_checker or _default_read_1_byte
     diagnostics: List[Dict[str, Any]] = []
     current_user_sid, who_diag = _resolve_windows_owner_sid_with_diag(acl_runner)
     diagnostics.append(who_diag)
@@ -847,53 +925,56 @@ def _inspect_and_tighten_windows_acl(
             "warning": None,
         }
 
-    # D65 步驟 2：單獨一條指令移除繼承，並立即重新查詢現況
-    inh_proc, inh_diag = _run_acl_with_diag(acl_runner, "icacls_inheritance", ["icacls", str(target), "/inheritance:r"])
+    # D66 步驟 1：任何改動前先保存原始 SDDL 供失敗保險還原
+    orig_sddl = save_windows_acl_sddl(target, acl_runner=acl_runner)
+
+    # D66 步驟 2：先補齊允許主體授權（不移除任何東西，只增不減）
+    grant_args = ["icacls", str(target), "/grant:r", "*S-1-5-18:F", "*S-1-5-32-544:F"]
+    if current_user_sid:
+        grant_args.append(f"*{current_user_sid}:F")
+    grant_proc, grant_diag = _run_acl_with_diag(acl_runner, "icacls_grant", grant_args)
+    diagnostics.append(grant_diag)
+    if grant_proc is None or grant_proc.returncode != 0:
+        return _failsafe_restore_windows_acl(
+            target, orig_sddl, acl_runner=acl_runner, current_user_sid=current_user_sid,
+            diagnostics=diagnostics, fail_reason="事前補授權失敗", categories=allowed_cats + broad_cats,
+        )
+
+    # D66 步驟 3：將繼承轉為明確規則並停止繼承（/inheritance:d，不可使用會刪除繼承規則的 /inheritance:r）
+    inh_proc, inh_diag = _run_acl_with_diag(acl_runner, "icacls_inheritance_copy", ["icacls", str(target), "/inheritance:d"])
     diagnostics.append(inh_diag)
     if inh_proc is None or inh_proc.returncode != 0:
-        return {
-            "status": "unverified",
-            "tightened": False,
-            "categories": allowed_cats + broad_cats,
-            "diagnostics": diagnostics,
-            "warning": f"Windows 保護未能確認（移除繼承失敗，請以管理員或手動確認檔案 ACL）: {target}",
-        }
+        return _failsafe_restore_windows_acl(
+            target, orig_sddl, acl_runner=acl_runner, current_user_sid=current_user_sid,
+            diagnostics=diagnostics, fail_reason="轉換繼承規則為明確規則失敗", categories=allowed_cats + broad_cats,
+        )
 
+    # D66 步驟 4：重新查詢現況；空清單視為危險狀態，直接觸發復原
     mid_proc, mid_diag = _run_acl_with_diag(acl_runner, "get_acl_after_inheritance", _build_acl_sid_query_cmd(target))
     diagnostics.append(mid_diag)
     if mid_proc is None or mid_proc.returncode != 0:
-        return {
-            "status": "unverified",
-            "tightened": False,
-            "categories": allowed_cats + broad_cats,
-            "diagnostics": diagnostics,
-            "warning": f"Windows 保護未能確認（移除繼承後查詢失敗，請手動確認檔案 ACL）: {target}",
-        }
+        return _failsafe_restore_windows_acl(
+            target, orig_sddl, acl_runner=acl_runner, current_user_sid=current_user_sid,
+            diagnostics=diagnostics, fail_reason="轉換繼承後查詢失敗", categories=allowed_cats + broad_cats,
+        )
     mid_allowed, mid_broad, mid_sid_ok = _classify_windows_acl_sids(mid_proc.stdout or "", current_user_sid=current_user_sid)
     if not mid_sid_ok:
-        return {
-            "status": "unverified",
-            "tightened": False,
-            "categories": allowed_cats + broad_cats,
-            "diagnostics": diagnostics,
-            "warning": f"Windows 保護未能確認（移除繼承後無法取得安全識別碼）: {target}",
-        }
+        return _failsafe_restore_windows_acl(
+            target, orig_sddl, acl_runner=acl_runner, current_user_sid=current_user_sid,
+            diagnostics=diagnostics, fail_reason="轉換繼承後偵測到空存取控制清單或無法解析識別碼", categories=allowed_cats + broad_cats,
+        )
 
-    # D65 步驟 3：依最新查詢結果對每個非允許主體逐一移除授權規則；若主體已不存在則不視為錯誤
+    # D66 步驟 5：依最新查詢結果對每個非允許主體逐一移除授權規則；若主體已不存在則不視為錯誤
     excess_sids = _extract_excess_allow_sids(mid_proc.stdout or "", current_user_sid=current_user_sid)
     for esid in excess_sids:
         rm_proc, rm_diag = _run_acl_with_diag(acl_runner, "icacls_remove", ["icacls", str(target), "/remove:g", f"*{esid}"])
         if rm_proc is None:
             diagnostics.append(rm_diag)
-            return {
-                "status": "unverified",
-                "tightened": False,
-                "categories": mid_allowed + mid_broad,
-                "diagnostics": diagnostics,
-                "warning": f"Windows 保護未能確認（移除非允許主體規則失敗，請手動確認檔案 ACL）: {target}",
-            }
+            return _failsafe_restore_windows_acl(
+                target, orig_sddl, acl_runner=acl_runner, current_user_sid=current_user_sid,
+                diagnostics=diagnostics, fail_reason="無法執行移除非允許主體工具", categories=mid_allowed + mid_broad,
+            )
         if rm_proc.returncode != 0:
-            # 重新查詢確認該 SID 是否其實已不存在（不依賴語系錯誤文字）
             chk_proc, chk_diag = _run_acl_with_diag(acl_runner, "get_acl_remove_check", _build_acl_sid_query_cmd(target))
             if chk_proc is not None and chk_proc.returncode == 0:
                 rem_sids = _extract_excess_allow_sids(chk_proc.stdout or "", current_user_sid=current_user_sid)
@@ -904,53 +985,31 @@ def _inspect_and_tighten_windows_acl(
                     continue
             diagnostics.append(rm_diag)
             diagnostics.append(chk_diag)
-            return {
-                "status": "unverified",
-                "tightened": False,
-                "categories": mid_allowed + mid_broad,
-                "diagnostics": diagnostics,
-                "warning": f"Windows 保護未能確認（移除非允許主體規則失敗，請以管理員或手動確認檔案 ACL）: {target}",
-            }
+            return _failsafe_restore_windows_acl(
+                target, orig_sddl, acl_runner=acl_runner, current_user_sid=current_user_sid,
+                diagnostics=diagnostics, fail_reason="移除非允許主體規則失敗", categories=mid_allowed + mid_broad,
+            )
         diagnostics.append(rm_diag)
 
-    # D65 步驟 4：確保允許主體（系統、管理員、目前擁有者）具完整權限
-    grant_args = ["icacls", str(target), "/grant:r", "*S-1-5-18:F", "*S-1-5-32-544:F"]
-    if current_user_sid:
-        grant_args.append(f"*{current_user_sid}:F")
-    grant_proc, grant_diag = _run_acl_with_diag(acl_runner, "icacls_grant", grant_args)
-    diagnostics.append(grant_diag)
-    if grant_proc is None or grant_proc.returncode != 0:
-        return {
-            "status": "unverified",
-            "tightened": False,
-            "categories": mid_allowed + mid_broad,
-            "diagnostics": diagnostics,
-            "warning": f"Windows 保護未能確認（授權允許主體失敗，請手動確認檔案 ACL）: {target}",
-        }
-
-    # D65 步驟 5：最終重新量測驗證
+    # D66 步驟 6：最終同時驗證 (a) 只剩允許主體 且 (b) 目前使用者仍可讀取 1 位元組
     verify_proc, v_diag = _run_acl_with_diag(acl_runner, "get_acl_verify", _build_acl_sid_query_cmd(target))
     diagnostics.append(v_diag)
     if verify_proc is None or verify_proc.returncode != 0:
-        return {
-            "status": "unverified",
-            "tightened": False,
-            "categories": allowed_cats + broad_cats,
-            "diagnostics": diagnostics,
-            "warning": f"Windows 保護未能確認（收緊後驗證失敗，請手動確認檔案 ACL）: {target}",
-        }
+        return _failsafe_restore_windows_acl(
+            target, orig_sddl, acl_runner=acl_runner, current_user_sid=current_user_sid,
+            diagnostics=diagnostics, fail_reason="收緊後驗證查詢失敗", categories=mid_allowed + mid_broad,
+        )
     v_det = _classify_windows_acl_sids_detailed(verify_proc.stdout or "", current_user_sid=current_user_sid)
     v_allowed = v_det["allowed_categories"]
     v_broad = v_det["excess_categories"]
-    if not v_det["sid_ok"] or v_broad:
-        return {
-            "status": "unverified",
-            "tightened": False,
-            "categories": v_allowed + v_broad,
-            "excess_category_counts": v_det["excess_category_counts"],
-            "diagnostics": diagnostics,
-            "warning": f"Windows 保護未能確認（仍有非預期主體具讀取權或無法取得安全識別碼，請手動收緊檔案 ACL）: {target}",
-        }
+    can_read = check_read(target)
+    if not v_det["sid_ok"] or not v_allowed or v_broad or not can_read:
+        reason = "仍有非預期主體具讀取權或無法取得安全識別碼" if (not v_det["sid_ok"] or not v_allowed or v_broad) else "收緊後目前使用者無法讀取檔案"
+        return _failsafe_restore_windows_acl(
+            target, orig_sddl, acl_runner=acl_runner, current_user_sid=current_user_sid,
+            diagnostics=diagnostics, fail_reason=reason, categories=v_allowed + v_broad,
+            excess_category_counts=v_det["excess_category_counts"],
+        )
     return {
         "status": "tightened",
         "tightened": True,
@@ -1667,6 +1726,7 @@ def apply_clients(
     skipped_indeterminate: Dict[str, str] = {}
     tightened_permissions: List[str] = []
     tighten_failed_paths: List[str] = []
+    acl_unknown_paths: List[str] = []
     failed_acl_records: Dict[str, Dict[str, Any]] = {}
     cleared_acl_paths: List[str] = []
     warnings: List[str] = []
@@ -1710,6 +1770,8 @@ def apply_clients(
                 "categories": acl_res["categories"],
                 "diagnostics": acl_res.get("diagnostics", []),
             }
+            if acl_res.get("acl_restore_failed"):
+                acl_unknown_paths.append(str(real))
             if acl_res["tightened"]:
                 tightened_permissions.append(str(real))
             if acl_res["status"] in ("tightened", "already_private"):
@@ -1759,6 +1821,22 @@ def apply_clients(
             "categories": acl_res["categories"],
             "diagnostics": acl_res.get("diagnostics", []),
         }
+        if acl_res.get("acl_restore_failed"):
+            acl_unknown_paths.append(str(real))
+            if acl_res["warning"]:
+                warnings.append(acl_res["warning"])
+                attention_needed.append({
+                    "path": str(real),
+                    "reason": acl_res["warning"],
+                    "diagnostics": acl_res.get("diagnostics", []),
+                })
+            tighten_failed_paths.append(str(real))
+            failed_acl_records[str(real)] = {
+                "status": acl_res["status"],
+                "categories": acl_res["categories"],
+                "diagnostics": acl_res.get("diagnostics", []),
+            }
+            return "acl_unknown"
         if acl_res["tightened"] or acl_res["status"] == "already_private":
             if acl_res["tightened"]:
                 tightened_permissions.append(str(real))
@@ -1962,6 +2040,25 @@ def apply_clients(
                     results["antigravity_mcp"] = "wired"
 
     _update_unfixable_acl_paths(agents_home, failed_acl_records, cleared_acl_paths)
+
+    if acl_unknown_paths:
+        return {
+            "ok": False,
+            "applied": True,
+            "status": "acl_unknown",
+            "acl_unknown": True,
+            "acl_unknown_paths": acl_unknown_paths,
+            "exit_code": 3,
+            "error": f"存取控制處於未知狀態，需人工處理（目標：{', '.join(acl_unknown_paths)}）",
+            "results": results,
+            "touched_files": touched_files,
+            "skipped_indeterminate": skipped_indeterminate,
+            "tightened_permissions": tightened_permissions,
+            "tighten_failed_paths": tighten_failed_paths,
+            "warnings": warnings,
+            "attention_needed": attention_needed,
+            "windows_acl_summary": windows_acl_summary,
+        }
 
     return {
         "ok": True,
