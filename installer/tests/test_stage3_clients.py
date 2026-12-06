@@ -810,6 +810,98 @@ class TestStage3Clients(unittest.TestCase):
                 self.assertEqual(preview["custom_config_locations"].get("CLAUDE_CONFIG_DIR"), str(custom_cfg))
                 self.assertIn("CLAUDE_CONFIG_DIR", preview["clients_note"])
 
+    def test_d53_claude_cli_and_config_mismatch_marks_indeterminate_without_blocking_others(self) -> None:
+        """D53：CLI 查得舊項目但 .claude.json 無對應紀錄或缺少網址時，判為無法判定且不改 Claude、不阻擋其他客戶端。"""
+        tok = "e5" * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            agents = home / ".agents"
+            (agents / "security").mkdir(parents=True)
+            (agents / "security" / "mcp_proxy.token").write_text(tok + "\n", encoding="utf-8")
+            (home / ".claude").mkdir()
+            (home / ".claude.json").write_text('{"mcpServers": {}}\n', encoding="utf-8")
+            (home / ".codex").mkdir()
+            (home / ".codex" / "config.toml").write_text('model = "gpt-5"\n', encoding="utf-8")
+
+            cli_calls: List[List[str]] = []
+
+            def _cli_inconsistent(cmd):
+                cli_calls.append(list(cmd))
+                if cmd[2] == "get":
+                    return subprocess.CompletedProcess(
+                        cmd, 0,
+                        "memory-mcp-proxy:\n  Type: http\n  URL: http://127.0.0.1:49210/mcp\n",
+                        "",
+                    )
+                raise AssertionError(f"不應呼叫修改性 Claude 指令: {cmd}")
+
+            res = apply_clients(
+                home, agents, apply=True, port=49210, selected_clients=["claude", "codex"],
+                claude_cli_finder=lambda: "/bin/claude", claude_runner=_cli_inconsistent,
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["results"]["claude_mcp"], "indeterminate")
+            self.assertIn("claude_mcp", res["skipped_indeterminate"])
+            self.assertEqual(res["results"]["codex_mcp"], "wired")
+            self.assertEqual(len(cli_calls), 1)
+            self.assertEqual((home / ".claude.json").read_text(encoding="utf-8"), '{"mcpServers": {}}\n')
+
+    def test_d54_readonly_agents_dir_structured_failure_across_subcommands(self) -> None:
+        """D54：.agents 目錄不可寫時，trigger、shim、pair、new、repair 皆須結構化失敗且無例外追蹤。"""
+        if os.name == "nt":
+            self.skipTest("POSIX chmod 0o555 readonly dir test")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            agents = home / ".agents"
+            agents.mkdir(parents=True)
+            (home / ".claude").mkdir()
+            (home / ".claude" / "CLAUDE.md").write_text("# user\n", encoding="utf-8")
+            bdir = root / "bin"
+            bdir.mkdir()
+            uv_w = bdir / "uv"
+            uv_w.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            uv_w.chmod(0o755)
+            (bdir / "python3").symlink_to(sys.executable)
+            env = {
+                "HOME": str(home),
+                "PATH": f"{bdir}:/usr/bin:/bin",
+                "INST01_DISABLE_CLAUDE_CLI": "1",
+            }
+            before_claude = (home / ".claude" / "CLAUDE.md").read_bytes()
+
+            # 將 .agents 設為唯讀（0o555），使建立 backups/ 失敗
+            agents.chmod(0o555)
+            try:
+                subcmds = (
+                    ["trigger", "--apply", "--home-dir", str(home)],
+                    ["shim", "--apply", "--home-dir", str(home), "--platform", "posix"],
+                    ["pair", "--apply", "--generate-key", "--group", "g1", "--home-dir", str(home)],
+                    ["new", "--apply", "--home-dir", str(home)],
+                    ["repair", "--apply", "--home-dir", str(home)],
+                )
+                for args in subcmds:
+                    proc = subprocess.run(
+                        [sys.executable, str(INSTALLER_DIR / "install.py"), *args],
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        check=False,
+                    )
+                    self.assertIn(proc.returncode, (1, 2), f"{args}: rc={proc.returncode} out={proc.stdout} err={proc.stderr}")
+                    combined = proc.stdout + "\n" + proc.stderr
+                    self.assertNotIn("Traceback (most recent call last)", combined, f"{args}: {combined}")
+                    parsed = json.loads(proc.stderr.strip() or proc.stdout.strip())
+                    self.assertFalse(parsed["ok"], f"{args}: {parsed}")
+            finally:
+                agents.chmod(0o755)
+            self.assertEqual((home / ".claude" / "CLAUDE.md").read_bytes(), before_claude)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -137,21 +137,24 @@ def run_cli(
         emit_json({"ok": False, "exit_code": 2, "error": str(exc)}, stream=sys.stderr)
         return 2
     if mode == "pair":
-        pair_res = execute_pair(
-            home_dir=home_dir,
-            agents_home=agents_home,
-            key_file=args.key_file,
-            generate_key=bool(args.generate_key),
-            group=args.group,
-            replace_key=bool(args.replace_key),
-            peer=args.peer,
-            sas=args.sas,
-            peer_name=args.peer_name,
-            interactive=bool(args.interactive),
-            apply=bool(args.apply),
-            python_exe=args.python_exe,
-            service_runner=service_runner,
-        )
+        try:
+            pair_res = execute_pair(
+                home_dir=home_dir,
+                agents_home=agents_home,
+                key_file=args.key_file,
+                generate_key=bool(args.generate_key),
+                group=args.group,
+                replace_key=bool(args.replace_key),
+                peer=args.peer,
+                sas=args.sas,
+                peer_name=args.peer_name,
+                interactive=bool(args.interactive),
+                apply=bool(args.apply),
+                python_exe=args.python_exe,
+                service_runner=service_runner,
+            )
+        except (OSError, PolicyViolationError) as exc:
+            pair_res = {"ok": False, "mode": "pair", "applied": False, "rolled_back": False, "exit_code": 1, "error": str(exc)}
         emit_json(
             pair_res,
             agents_home=agents_home if args.apply else None,
@@ -161,14 +164,17 @@ def run_cli(
         return int(pair_res.get("exit_code", 0 if pair_res.get("ok") else 1))
 
     if mode == "shim":
-        shim_res = execute_shim(
-            home_dir=home_dir,
-            agents_home=agents_home,
-            remove=bool(args.remove),
-            replace=bool(args.replace_shim),
-            apply=bool(args.apply),
-            platform_override=None if args.platform_override == "auto" else args.platform_override,
-        )
+        try:
+            shim_res = execute_shim(
+                home_dir=home_dir,
+                agents_home=agents_home,
+                remove=bool(args.remove),
+                replace=bool(args.replace_shim),
+                apply=bool(args.apply),
+                platform_override=None if args.platform_override == "auto" else args.platform_override,
+            )
+        except (OSError, PolicyViolationError) as exc:
+            shim_res = {"ok": False, "mode": "shim", "applied": False, "rolled_back": False, "exit_code": 1, "error": str(exc)}
         emit_json(
             shim_res,
             agents_home=agents_home if args.apply else None,
@@ -177,12 +183,15 @@ def run_cli(
         return int(shim_res.get("exit_code", 0 if shim_res.get("ok") else 1))
 
     if mode == "trigger":
-        trig_res = execute_trigger(
-            home_dir=home_dir,
-            agents_home=agents_home,
-            remove=bool(args.remove),
-            apply=bool(args.apply),
-        )
+        try:
+            trig_res = execute_trigger(
+                home_dir=home_dir,
+                agents_home=agents_home,
+                remove=bool(args.remove),
+                apply=bool(args.apply),
+            )
+        except (OSError, PolicyViolationError) as exc:
+            trig_res = {"ok": False, "mode": "trigger", "applied": False, "rolled_back": False, "exit_code": 1, "error": str(exc)}
         emit_json(
             trig_res,
             agents_home=agents_home if args.apply else None,
