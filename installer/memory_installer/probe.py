@@ -1,7 +1,7 @@
 """唯讀環境偵測模組（OS、uv、Python、cryptography、Agent、既有狀態分類、health）。"""
 
 from __future__ import annotations
-from .policy import is_link_or_reparse
+from .policy import detect_custom_config_env_vars, is_isolated_home, is_link_or_reparse
 
 import importlib.util
 import hashlib
@@ -298,6 +298,12 @@ def probe_environment(
     else:
         recommended_mode = "ok"
 
+    custom_config_locations = {} if is_isolated_home(home) else detect_custom_config_env_vars()
+    clients_note = "已檢查四個客戶端（Claude Code、Codex、Gemini CLI、Antigravity）MCP 接線與全域政策匯入（預覽不讀取 token）"
+    if custom_config_locations:
+        locs_desc = "、".join(f"{k}={v}" for k, v in sorted(custom_config_locations.items()))
+        clients_note += f"；偵測到自訂設定位置（將依此位置操作）：{locs_desc}"
+
     result = {
         "os": "Windows" if is_windows else ("macOS" if plat == "darwin" else "Linux"),
         "platform": plat,
@@ -309,9 +315,10 @@ def probe_environment(
         "cryptography_ok": crypto_ok,
         "home_dir": str(home),
         "agents_home": str(ahome),
+        "custom_config_locations": custom_config_locations,
         "detected_agents": clients_status.get("detected", []),
         "clients_status": clients_status,
-        "clients_note": "已檢查四個客戶端（Claude Code、Codex、Gemini CLI、Antigravity）MCP 接線與全域政策匯入（預覽不讀取 token）",
+        "clients_note": clients_note,
         "version_drift": {
             "status": drift_status,
             "disk_version": installed_proxy_version,

@@ -6,7 +6,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import sys
-from typing import Optional
+from typing import Dict, Mapping, Optional
 
 _DARWIN_SYSTEM_SYMLINKS = frozenset({"/var", "/tmp", "/etc"})
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
@@ -269,3 +269,84 @@ def validate_safe_target(base_dir: Path, rel_path: str, *, anchor: Optional[Path
     target = base_dir / Path(*norm.split("/"))
     assert_no_symlink_components(target, anchor=anchor or base_dir)
     return target
+
+
+EXTERNAL_CLI_ENV_ALLOWLIST = frozenset({
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "SYSTEMDRIVE",
+    "OS",
+    "PROCESSOR_ARCHITECTURE",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "COMMONPROGRAMFILES",
+    "NUMBER_OF_PROCESSORS",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "PYTHONUTF8",
+    "PYTHONIOENCODING",
+})
+
+CUSTOM_CONFIG_ENV_KEYS = (
+    "CLAUDE_CONFIG_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "CODEX_HOME",
+    "GEMINI_CONFIG_DIR",
+)
+
+
+def is_isolated_home(home_dir: Optional[Path]) -> bool:
+    """D51：判斷指定的 home_dir 是否與系統預設家目錄不同（隔離模式）。"""
+    if home_dir is None:
+        return False
+    given = os.path.normcase(os.path.abspath(str(home_dir.expanduser())))
+    default_home = os.path.normcase(os.path.abspath(str(Path.home())))
+    return given != default_home
+
+
+def detect_custom_config_env_vars(base_env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    """D51：偵測非隔離模式下使用者自訂之外部設定目錄環境變數（不讀取任何機敏變數）。"""
+    src = os.environ if base_env is None else base_env
+    found: Dict[str, str] = {}
+    for k, v in src.items():
+        ku = k.upper()
+        if not v:
+            continue
+        if ku in CUSTOM_CONFIG_ENV_KEYS or (
+            ku.startswith("CLAUDE_") and ku.endswith(("_DIR", "_HOME", "_PATH"))
+        ):
+            found[k] = v
+    return found
+
+
+def build_external_cli_env(
+    home_dir: Optional[Path] = None,
+    *,
+    base_env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, str]:
+    """D51：建立外部命令列執行環境；指定非預設家目錄時僅保留白名單與四個隔離家目錄變數。"""
+    src = os.environ if base_env is None else base_env
+    if not is_isolated_home(home_dir):
+        return dict(src)
+
+    assert home_dir is not None
+    env: Dict[str, str] = {}
+    for k, v in src.items():
+        if k.upper() in EXTERNAL_CLI_ENV_ALLOWLIST:
+            env[k] = v
+    home_str = str(home_dir)
+    env["HOME"] = home_str
+    env["USERPROFILE"] = home_str
+    env["APPDATA"] = str(home_dir / "AppData" / "Roaming")
+    env["LOCALAPPDATA"] = str(home_dir / "AppData" / "Local")
+    return env

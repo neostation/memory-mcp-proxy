@@ -761,6 +761,55 @@ class TestStage3Clients(unittest.TestCase):
             self.assertEqual(codex_cfg.read_bytes(), b'model = "gpt-5"\r\n')
             self.assertEqual(gem_cfg.read_bytes(), b'{"theme": "dark"}\n')
 
+    def test_d51_external_cli_env_allowlist_and_default_home_preview(self) -> None:
+        """D51：隔離家目錄時外部命令列採環境變數白名單並剔除 CLAUDE_CONFIG_DIR／XDG_*；預設家目錄則保留並於預覽顯示。"""
+        from unittest import mock
+        from memory_installer.clients import _default_claude_runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            default_home = root / "real_home"
+            iso_home = root / "iso_home"
+            default_home.mkdir()
+            iso_home.mkdir()
+            custom_cfg = root / "custom_claude_dir"
+            custom_xdg = root / "custom_xdg_cfg"
+
+            patched_env = {
+                **os.environ,
+                "HOME": str(default_home),
+                "USERPROFILE": str(default_home),
+                "CLAUDE_CONFIG_DIR": str(custom_cfg),
+                "XDG_CONFIG_HOME": str(custom_xdg),
+                "XDG_DATA_HOME": str(root / "xdg_data"),
+                "XDG_STATE_HOME": str(root / "xdg_state"),
+                "CLAUDE_CUSTOM_PATH": "/should/be/stripped",
+            }
+            with mock.patch.dict(os.environ, patched_env, clear=True):
+                # 1) 隔離家目錄：假 CLI 收到的環境看不到上述設定目錄變數，且四個家目錄變數指向 iso_home
+                with mock.patch("memory_installer.clients.subprocess.run") as mrun:
+                    mrun.return_value = subprocess.CompletedProcess(["claude"], 0, "", "")
+                    _default_claude_runner(["claude", "mcp", "get", "x"], home_dir=iso_home)
+                    iso_env = mrun.call_args.kwargs["env"]
+                for stripped in ("CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "CLAUDE_CUSTOM_PATH"):
+                    self.assertNotIn(stripped, iso_env)
+                self.assertEqual(iso_env["HOME"], str(iso_home))
+                self.assertEqual(iso_env["USERPROFILE"], str(iso_home))
+                self.assertEqual(iso_env["APPDATA"], str(iso_home / "AppData" / "Roaming"))
+                self.assertEqual(iso_env["LOCALAPPDATA"], str(iso_home / "AppData" / "Local"))
+
+                # 2) 預設家目錄（正式使用）：保留自訂設定位置並於預覽明確顯示
+                with mock.patch("memory_installer.clients.subprocess.run") as mrun:
+                    mrun.return_value = subprocess.CompletedProcess(["claude"], 0, "", "")
+                    _default_claude_runner(["claude", "mcp", "get", "x"], home_dir=default_home)
+                    def_env = mrun.call_args.kwargs["env"]
+                self.assertEqual(def_env.get("CLAUDE_CONFIG_DIR"), str(custom_cfg))
+                self.assertEqual(def_env.get("XDG_CONFIG_HOME"), str(custom_xdg))
+
+                preview = probe_environment(home_dir=default_home, agents_home=default_home / ".agents", payload_version="1.3.0")
+                self.assertEqual(preview["custom_config_locations"].get("CLAUDE_CONFIG_DIR"), str(custom_cfg))
+                self.assertIn("CLAUDE_CONFIG_DIR", preview["clients_note"])
+
 
 if __name__ == "__main__":
     unittest.main()

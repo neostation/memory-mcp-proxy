@@ -13,7 +13,7 @@ import tomllib
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..fs_ops import atomic_write_bytes, atomic_write_text, mkdir_safe, read_file_once, resolve_checked_path
-from ..policy import PolicyViolationError, assert_no_symlink_components, is_link_or_reparse
+from ..policy import PolicyViolationError, assert_no_symlink_components, build_external_cli_env, is_link_or_reparse
 
 KNOWN_CLIENTS = ("claude", "codex", "gemini", "antigravity")
 CLIENT_INSTRUCTION_MAP = (
@@ -495,9 +495,10 @@ def _edit_codex_toml_text(raw_text: str, *, port: int, token: str) -> Tuple[str,
     return raw_text, "indeterminate"
 
 
-def _default_acl_runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+def _default_acl_runner(args: Sequence[str], *, home_dir: Optional[Path] = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         list(args),
+        env=build_external_cli_env(home_dir=home_dir),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -674,14 +675,7 @@ def _inspect_and_tighten_windows_acl(
 
 
 def _default_claude_runner(args: Sequence[str], *, home_dir: Optional[Path] = None) -> subprocess.CompletedProcess[str]:
-    env = dict(os.environ)
-    if home_dir is not None:
-        home_str = str(home_dir)
-        env["HOME"] = home_str
-        # Windows 上 Node/Claude CLI 優先讀取 USERPROFILE 與 AppData，必須一併隔離
-        env["USERPROFILE"] = home_str
-        env["APPDATA"] = str(home_dir / "AppData" / "Roaming")
-        env["LOCALAPPDATA"] = str(home_dir / "AppData" / "Local")
+    env = build_external_cli_env(home_dir=home_dir)
     return subprocess.run(
         list(args),
         env=env,
