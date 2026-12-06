@@ -547,7 +547,7 @@ ACL_UNFIXABLE_FILENAME = "installer_acl_unfixable.json"
 
 
 def _categorize_excess_sid(sid_u: str) -> str:
-    """D62：將非擁有者／系統／管理員之授權 SID 細分為匿名安全類別，不輸出帳號名稱或個人 SID。"""
+    """D62/D64：將非擁有者／系統／管理員之授權 SID 細分為匿名安全類別，S-1-5-21-* 依最後一段相對識別碼分類，不輸出帳號名稱或完整 SID。"""
     if sid_u in _WIN_BROAD_SIDS:
         return "broad_group"
     if sid_u.startswith("S-1-15-2-"):
@@ -557,8 +557,42 @@ def _categorize_excess_sid(sid_u: str) -> str:
     if sid_u in _WIN_SERVICE_SIDS or sid_u.startswith("S-1-5-80-"):
         return "service_account"
     if sid_u.startswith("S-1-5-21-"):
-        return "other_user"
+        tail = sid_u.rsplit("-", 1)[-1]
+        if tail.isdigit():
+            rid = int(tail)
+            if rid == 500:
+                return "builtin_admin_account"
+            if rid == 501:
+                return "guest_account"
+            if rid in (512, 518, 519):
+                return "domain_admin_group"
+            if rid == 513:
+                return "default_user_group"
+            if rid >= 1000:
+                return "regular_user_account"
+        return "unclassified_domain_sid"
     return "unclassified"
+
+
+def _resolve_windows_user_group_sids(
+    acl_runner: Callable[[Sequence[str]], subprocess.CompletedProcess[str]],
+) -> set[str]:
+    """D64：唯讀取得目前使用者所屬群組之 SID 集合（僅供比對是否為本人所屬群組，絕不輸出群組名稱或 SID）。"""
+    import csv as _csv
+    import io as _io
+    try:
+        proc = acl_runner(["whoami", "/groups", "/fo", "csv", "/nh"])
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    if proc.returncode != 0 or not (proc.stdout or "").strip():
+        return set()
+    sids: set[str] = set()
+    for row in _csv.reader(_io.StringIO(proc.stdout)):
+        for cell in row:
+            val = cell.strip().upper()
+            if val.startswith("S-1-"):
+                sids.add(val)
+    return sids
 
 
 def _run_acl_with_diag(
@@ -627,16 +661,25 @@ def _build_acl_sid_query_cmd(target: Path) -> List[str]:
     return [ps_bin, "-NoProfile", "-Command", script]
 
 
-def _classify_windows_acl_sids(
+def _classify_windows_acl_sids_detailed(
     output: str,
     *,
     current_user_sid: Optional[str] = None,
-) -> Tuple[List[str], List[str], bool]:
-    """D55：嚴格依 SID 分類 Windows ACL（不依賴英文名稱），回傳 (allowed_categories, broad_categories, sid_valid)。"""
+    current_user_group_sids: Optional[set[str]] = None,
+) -> Dict[str, Any]:
+    """D55/D62/D64：嚴格依 SID 分類 Windows ACL，回傳類別、計數與本人所屬群組命中類別（不含帳號名稱或個人 SID）。"""
+    invalid = {
+        "sid_ok": False,
+        "allowed_categories": [],
+        "excess_categories": [],
+        "allowed_category_counts": {},
+        "excess_category_counts": {},
+        "current_user_group_categories": [],
+    }
     try:
         parsed = json.loads((output or "").strip())
     except json.JSONDecodeError:
-        return [], [], False
+        return invalid
 
     if isinstance(parsed, list):
         entries = parsed
@@ -652,22 +695,25 @@ def _classify_windows_acl_sids(
         raw_owner = parsed.get("OwnerSid")
         file_owner_sid = raw_owner.upper() if isinstance(raw_owner, str) and raw_owner.upper().startswith("S-1-") else None
     else:
-        return [], [], False
+        return invalid
 
     if not entries:
-        return [], [], False
+        return invalid
 
     allowed_owner_sids = {s for s in (current_user_sid, file_owner_sid) if s}
+    group_sids = current_user_group_sids or set()
     allowed_cats: List[str] = []
     broad_cats: List[str] = []
+    allowed_counts: Dict[str, int] = {}
+    excess_counts: Dict[str, int] = {}
+    self_group_cats: List[str] = []
 
     for item in entries:
         if not isinstance(item, dict):
-            return [], [], False
+            return invalid
         sid = item.get("Sid")
         if not isinstance(sid, str) or not sid.upper().startswith("S-1-"):
-            # D55：無法取得識別碼時標示「未能確認」
-            return [], [], False
+            return invalid
         sid_u = sid.upper()
         ace_type = str(item.get("Type") or "Allow").strip().lower()
         if ace_type == "deny":
@@ -675,14 +721,37 @@ def _classify_windows_acl_sids(
         if sid_u in _WIN_ALLOWED_SIDS:
             if "system_or_admin" not in allowed_cats:
                 allowed_cats.append("system_or_admin")
+            allowed_counts["system_or_admin"] = allowed_counts.get("system_or_admin", 0) + 1
         elif sid_u in allowed_owner_sids:
             if "owner" not in allowed_cats:
                 allowed_cats.append("owner")
+            allowed_counts["owner"] = allowed_counts.get("owner", 0) + 1
         else:
             cat = _categorize_excess_sid(sid_u)
             if cat not in broad_cats:
                 broad_cats.append(cat)
-    return allowed_cats, broad_cats, True
+            excess_counts[cat] = excess_counts.get(cat, 0) + 1
+            if sid_u in group_sids and cat not in self_group_cats:
+                self_group_cats.append(cat)
+
+    return {
+        "sid_ok": True,
+        "allowed_categories": allowed_cats,
+        "excess_categories": broad_cats,
+        "allowed_category_counts": allowed_counts,
+        "excess_category_counts": excess_counts,
+        "current_user_group_categories": self_group_cats,
+    }
+
+
+def _classify_windows_acl_sids(
+    output: str,
+    *,
+    current_user_sid: Optional[str] = None,
+) -> Tuple[List[str], List[str], bool]:
+    """D55：嚴格依 SID 分類 Windows ACL（不依賴英文名稱），回傳 (allowed_categories, broad_categories, sid_valid)。"""
+    res = _classify_windows_acl_sids_detailed(output, current_user_sid=current_user_sid)
+    return res["allowed_categories"], res["excess_categories"], res["sid_ok"]
 
 
 def _extract_excess_allow_sids(
@@ -914,6 +983,57 @@ def restore_windows_acl_sddl(
         return False
 
 
+def _probe_token_file_permission_detailed(
+    target: Path,
+    *,
+    home_dir: Path,
+    acl_runner: Optional[Callable[[Sequence[str]], subprocess.CompletedProcess[str]]] = None,
+    windows_acl_mode: Optional[bool] = None,
+) -> Tuple[bool, List[str], Optional[str], Dict[str, Any]]:
+    """D56/D64：唯讀量測含 token 設定檔權限是否過寬，回傳 (is_too_open, excess_categories, warning, detail_dict)。"""
+    empty_detail: Dict[str, Any] = {"excess_category_counts": {}, "current_user_group_categories": []}
+    try:
+        real = _resolve_in_home_target(target, home_dir=home_dir)
+    except (OSError, PolicyViolationError):
+        return False, [], None, empty_detail
+    if not real.is_file():
+        return False, [], None, empty_detail
+
+    is_win_acl = (os.name == "nt") if windows_acl_mode is None else bool(windows_acl_mode)
+    if not is_win_acl:
+        try:
+            mode = real.lstat().st_mode & 0o777
+        except OSError:
+            return False, [], None, empty_detail
+        if mode & 0o077:
+            return True, ["group_or_other"], None, {"excess_category_counts": {"group_or_other": 1}, "current_user_group_categories": []}
+        return False, [], None, empty_detail
+
+    run_acl = acl_runner or _default_acl_runner
+    current_user_sid = _resolve_windows_owner_sid(run_acl)
+    current_user_groups = _resolve_windows_user_group_sids(run_acl)
+    try:
+        proc = run_acl(_build_acl_sid_query_cmd(real))
+    except OSError:
+        return False, [], f"Windows 保護未能確認（無法執行存取控制工具）: {real}", empty_detail
+    if proc.returncode != 0:
+        return False, [], f"Windows 保護未能確認（存取控制工具查詢失敗）: {real}", empty_detail
+    det = _classify_windows_acl_sids_detailed(
+        proc.stdout or "",
+        current_user_sid=current_user_sid,
+        current_user_group_sids=current_user_groups,
+    )
+    if not det["sid_ok"]:
+        return False, [], f"Windows 保護未能確認（無法取得安全識別碼）: {real}", empty_detail
+    broad_cats = det["excess_categories"]
+    if broad_cats:
+        return True, broad_cats, None, {
+            "excess_category_counts": det["excess_category_counts"],
+            "current_user_group_categories": det["current_user_group_categories"],
+        }
+    return False, [], None, empty_detail
+
+
 def _probe_token_file_permission(
     target: Path,
     *,
@@ -922,37 +1042,10 @@ def _probe_token_file_permission(
     windows_acl_mode: Optional[bool] = None,
 ) -> Tuple[bool, List[str], Optional[str]]:
     """D56：唯讀量測含 token 設定檔權限是否比 D40/D46 寬鬆，回傳 (is_too_open, excess_categories, warning)。"""
-    try:
-        real = _resolve_in_home_target(target, home_dir=home_dir)
-    except (OSError, PolicyViolationError):
-        return False, [], None
-    if not real.is_file():
-        return False, [], None
-
-    is_win_acl = (os.name == "nt") if windows_acl_mode is None else bool(windows_acl_mode)
-    if not is_win_acl:
-        try:
-            mode = real.lstat().st_mode & 0o777
-        except OSError:
-            return False, [], None
-        if mode & 0o077:
-            return True, ["group_or_other"], None
-        return False, [], None
-
-    run_acl = acl_runner or _default_acl_runner
-    current_user_sid = _resolve_windows_owner_sid(run_acl)
-    try:
-        proc = run_acl(_build_acl_sid_query_cmd(real))
-    except OSError:
-        return False, [], f"Windows 保護未能確認（無法執行存取控制工具）: {real}"
-    if proc.returncode != 0:
-        return False, [], f"Windows 保護未能確認（存取控制工具查詢失敗）: {real}"
-    _allowed, broad_cats, sid_ok = _classify_windows_acl_sids(proc.stdout or "", current_user_sid=current_user_sid)
-    if not sid_ok:
-        return False, [], f"Windows 保護未能確認（無法取得安全識別碼）: {real}"
-    if broad_cats:
-        return True, broad_cats, None
-    return False, [], None
+    too_open, broad_cats, pwarn, _ = _probe_token_file_permission_detailed(
+        target, home_dir=home_dir, acl_runner=acl_runner, windows_acl_mode=windows_acl_mode
+    )
+    return too_open, broad_cats, pwarn
 
 
 def collect_permission_restore_snapshots(
@@ -1100,14 +1193,20 @@ def probe_clients(
                         # D39：沒有 claude CLI 時不直接改寫 .claude.json，標示需手動接線
                         mcp_status = "indeterminate"
             if mcp_status == "wired" and cjson.is_file():
-                too_open, excess_cats, pwarn = _probe_token_file_permission(
+                too_open, excess_cats, pwarn, pdetail = _probe_token_file_permission_detailed(
                     cjson, home_dir=home_dir, acl_runner=acl_runner, windows_acl_mode=windows_acl_mode
                 )
                 if pwarn:
                     permission_warnings.append(pwarn)
                 if too_open:
                     mcp_status = "permission_too_open"
-                    permission_issues.append({"client": "claude", "path": str(cjson), "excess_categories": excess_cats})
+                    permission_issues.append({
+                        "client": "claude",
+                        "path": str(cjson),
+                        "excess_categories": excess_cats,
+                        "excess_category_counts": pdetail["excess_category_counts"],
+                        "current_user_group_categories": pdetail["current_user_group_categories"],
+                    })
             overall = _combine_client_status(mcp_status, inst_status)
             details["claude"] = {
                 "installed": True,
@@ -1131,14 +1230,20 @@ def probe_clients(
             data, _, pstate = _read_codex_toml(cdir / "config.toml", home_dir=home_dir)
             mcp_status = _probe_codex_mcp(data, pstate, port=port, token=None)
             if mcp_status == "wired":
-                too_open, excess_cats, pwarn = _probe_token_file_permission(
+                too_open, excess_cats, pwarn, pdetail = _probe_token_file_permission_detailed(
                     cdir / "config.toml", home_dir=home_dir, acl_runner=acl_runner, windows_acl_mode=windows_acl_mode
                 )
                 if pwarn:
                     permission_warnings.append(pwarn)
                 if too_open:
                     mcp_status = "permission_too_open"
-                    permission_issues.append({"client": "codex", "path": str(cdir / "config.toml"), "excess_categories": excess_cats})
+                    permission_issues.append({
+                        "client": "codex",
+                        "path": str(cdir / "config.toml"),
+                        "excess_categories": excess_cats,
+                        "excess_category_counts": pdetail["excess_category_counts"],
+                        "current_user_group_categories": pdetail["current_user_group_categories"],
+                    })
             overall = _combine_client_status(mcp_status, inst_status)
             details["codex"] = {
                 "installed": True,
@@ -1161,14 +1266,20 @@ def probe_clients(
             data, _, pstate = _read_json_config(gs, home_dir=home_dir)
             mcp_status = _probe_json_mcp_entry(data, pstate, url_key="httpUrl", port=port, token=None)
             if mcp_status == "wired":
-                too_open, excess_cats, pwarn = _probe_token_file_permission(
+                too_open, excess_cats, pwarn, pdetail = _probe_token_file_permission_detailed(
                     gs, home_dir=home_dir, acl_runner=acl_runner, windows_acl_mode=windows_acl_mode
                 )
                 if pwarn:
                     permission_warnings.append(pwarn)
                 if too_open:
                     mcp_status = "permission_too_open"
-                    permission_issues.append({"client": "gemini", "path": str(gs), "excess_categories": excess_cats})
+                    permission_issues.append({
+                        "client": "gemini",
+                        "path": str(gs),
+                        "excess_categories": excess_cats,
+                        "excess_category_counts": pdetail["excess_category_counts"],
+                        "current_user_group_categories": pdetail["current_user_group_categories"],
+                    })
             overall = _combine_client_status(mcp_status, inst_status)
             details["gemini"] = {
                 "installed": True,
@@ -1204,14 +1315,20 @@ def probe_clients(
                 data, _, pstate = _read_json_config(target_cfg, home_dir=home_dir)
                 mcp_status = _probe_json_mcp_entry(data, pstate, url_key="url", port=port, token=None)
                 if mcp_status == "wired":
-                    too_open, excess_cats, pwarn = _probe_token_file_permission(
+                    too_open, excess_cats, pwarn, pdetail = _probe_token_file_permission_detailed(
                         target_cfg, home_dir=home_dir, acl_runner=acl_runner, windows_acl_mode=windows_acl_mode
                     )
                     if pwarn:
                         permission_warnings.append(pwarn)
                     if too_open:
                         mcp_status = "permission_too_open"
-                        permission_issues.append({"client": "antigravity", "path": str(target_cfg), "excess_categories": excess_cats})
+                        permission_issues.append({
+                            "client": "antigravity",
+                            "path": str(target_cfg),
+                            "excess_categories": excess_cats,
+                            "excess_category_counts": pdetail["excess_category_counts"],
+                            "current_user_group_categories": pdetail["current_user_group_categories"],
+                        })
             except PolicyViolationError:
                 mcp_status = "indeterminate"
                 notes.append("Antigravity 設定檔連結指向家目錄外，判為無法判定")
@@ -1233,6 +1350,8 @@ def probe_clients(
                 if pi["client"] == name:
                     entry["path"] = pi["path"]
                     entry["excess_categories"] = pi["excess_categories"]
+                    entry["excess_category_counts"] = pi.get("excess_category_counts", {})
+                    entry["current_user_group_categories"] = pi.get("current_user_group_categories", [])
             missing_wiring.append(entry)
         elif st == "indeterminate":
             indeterminate_clients.append({"client": name, "reason": "indeterminate"})
@@ -1271,6 +1390,10 @@ def plan_clients(
             act["path"] = item["path"]
         if "excess_categories" in item:
             act["excess_categories"] = item["excess_categories"]
+        if "excess_category_counts" in item:
+            act["excess_category_counts"] = item["excess_category_counts"]
+        if "current_user_group_categories" in item:
+            act["current_user_group_categories"] = item["current_user_group_categories"]
         actions.append(act)
     return actions
 

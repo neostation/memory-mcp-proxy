@@ -1203,7 +1203,7 @@ class TestStage3Clients(unittest.TestCase):
             )
             self.assertTrue(p_win["needs_repair"])
             self.assertEqual(p_win["details"]["gemini"]["status"], "permission_too_open")
-            self.assertEqual(p_win["permission_issues"][0]["excess_categories"], ["other_user"])
+            self.assertEqual(p_win["permission_issues"][0]["excess_categories"], ["regular_user_account"])
 
             a_win = apply_clients(
                 home, agents, apply=True, selected_clients=["gemini"], port=49210,
@@ -1238,7 +1238,7 @@ class TestStage3Clients(unittest.TestCase):
         self.assertEqual(allowed, ["system_or_admin", "owner"])
         self.assertEqual(
             broad,
-            ["broad_group", "app_package", "creator_owner", "service_account", "other_user", "unclassified"],
+            ["broad_group", "app_package", "creator_owner", "service_account", "regular_user_account", "unclassified"],
         )
         serialized = json.dumps({"allowed": allowed, "broad": broad})
         self.assertNotIn("S-1-5-21-", serialized)
@@ -1580,6 +1580,88 @@ class TestStage3Clients(unittest.TestCase):
             self.assertEqual(priv_res["status"], "already_private")
             self.assertFalse(priv_res["tightened"])
             self.assertFalse(icacls_called["flag"])
+
+    def test_d64_domain_sid_rid_subcategories_counts_and_self_group_check(self) -> None:
+        """D64：S-1-5-21-* 依最後一段相對識別碼細分為六類、輸出各類數量並標記本人所屬群組，且不輸出帳號或完整 SID。"""
+        import memory_installer.clients as clients_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            agents = home / ".agents"
+            (agents / "security").mkdir(parents=True)
+            tok = "64" * 32
+            (agents / "security" / "mcp_proxy.token").write_text(tok + "\n", encoding="utf-8")
+            (home / ".gemini").mkdir(parents=True)
+            gs = home / ".gemini" / "settings.json"
+            gs.write_text(json.dumps({
+                "mcpServers": {
+                    "memory-mcp-proxy": {
+                        "httpUrl": "http://127.0.0.1:49210/mcp",
+                        "headers": {"Authorization": f"Bearer {tok}"},
+                    }
+                }
+            }), encoding="utf-8")
+
+            def runner(args):
+                if args[:2] == ["whoami", "/user"]:
+                    return subprocess.CompletedProcess(args, 0, '"HOST\\SecretOwner","S-1-5-21-100-200-300-1001"\n', "")
+                if args[:2] == ["whoami", "/groups"]:
+                    return subprocess.CompletedProcess(
+                        args, 0,
+                        '"HOST\\None","Well-known group","S-1-5-21-100-200-300-513","Mandatory"\n'
+                        '"BUILTIN\\Users","Alias","S-1-5-32-545","Mandatory"\n',
+                        "",
+                    )
+                return subprocess.CompletedProcess(
+                    args, 0,
+                    json.dumps({
+                        "OwnerSid": "S-1-5-21-100-200-300-1001",
+                        "Entries": [
+                            {"Sid": "S-1-5-18", "Type": "Allow", "Rights": "FullControl"},
+                            {"Sid": "S-1-5-21-100-200-300-1001", "Type": "Allow", "Rights": "FullControl"},
+                            {"Sid": "S-1-5-21-100-200-300-500", "Type": "Allow", "Rights": "Read"},
+                            {"Sid": "S-1-5-21-100-200-300-501", "Type": "Allow", "Rights": "Read"},
+                            {"Sid": "S-1-5-21-100-200-300-512", "Type": "Allow", "Rights": "Read"},
+                            {"Sid": "S-1-5-21-100-200-300-513", "Type": "Allow", "Rights": "Read"},
+                            {"Sid": "S-1-5-21-100-200-300-1005", "Type": "Allow", "Rights": "Read"},
+                            {"Sid": "S-1-5-21-100-200-300-1006", "Type": "Allow", "Rights": "Read"},
+                            {"Sid": "S-1-5-21-100-200-300-555", "Type": "Allow", "Rights": "Read"},
+                        ],
+                    }),
+                    "",
+                )
+
+            p = clients_mod.probe_clients(
+                home, agents, selected_clients=["gemini"], port=49210,
+                acl_runner=runner, windows_acl_mode=True,
+            )
+            self.assertTrue(p["needs_repair"])
+            issue = p["permission_issues"][0]
+            self.assertEqual(
+                issue["excess_categories"],
+                [
+                    "builtin_admin_account",
+                    "guest_account",
+                    "domain_admin_group",
+                    "default_user_group",
+                    "regular_user_account",
+                    "unclassified_domain_sid",
+                ],
+            )
+            self.assertEqual(
+                issue["excess_category_counts"],
+                {
+                    "builtin_admin_account": 1,
+                    "guest_account": 1,
+                    "domain_admin_group": 1,
+                    "default_user_group": 1,
+                    "regular_user_account": 2,
+                    "unclassified_domain_sid": 1,
+                },
+            )
+            self.assertEqual(issue["current_user_group_categories"], ["default_user_group"])
+            dumped = json.dumps(p, ensure_ascii=False)
+            self.assertNotIn("SecretOwner", dumped)
+            self.assertNotIn("S-1-5-21-", dumped)
 
 
 if __name__ == "__main__":
