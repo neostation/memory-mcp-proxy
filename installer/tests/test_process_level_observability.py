@@ -43,12 +43,15 @@ def _is_orphan_tmp_rel(rel: str) -> bool:
 
 
 def _is_allowed_pre_tx_diff_rel(rel: str, home: Path) -> bool:
-    if _is_orphan_tmp_rel(rel):
+    rel_norm = rel.replace("\\", "/")
+    if _is_orphan_tmp_rel(rel_norm):
         return True
-    if rel == ".agents/backups":
+    if os.name == "nt" and (rel_norm == "AppData" or rel_norm.startswith("AppData/")):
         return True
-    if rel.startswith(".agents/backups/"):
-        parts = Path(rel).parts
+    if rel_norm == ".agents/backups":
+        return True
+    if rel_norm.startswith(".agents/backups/"):
+        parts = Path(rel_norm).parts
         if len(parts) >= 3 and parts[2].startswith("installer-"):
             bdir = home / ".agents" / "backups" / parts[2]
             has_complete = (bdir / "SNAPSHOT_COMPLETE").is_file()

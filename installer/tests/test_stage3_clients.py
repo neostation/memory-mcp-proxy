@@ -160,6 +160,14 @@ class TestStage3Clients(unittest.TestCase):
                 (home / ".codex" / "config.toml").chmod(0o600)
                 (home / ".gemini" / "settings.json").chmod(0o600)
                 (home / ".gemini" / "config" / "mcp_config.json").chmod(0o600)
+            else:
+                import memory_installer.clients as _clients_mod
+                for _tok_p in (
+                    home / ".codex" / "config.toml",
+                    home / ".gemini" / "settings.json",
+                    home / ".gemini" / "config" / "mcp_config.json",
+                ):
+                    _clients_mod._inspect_and_tighten_windows_acl(_tok_p, acl_runner=_clients_mod._default_acl_runner)
 
             # 模擬三個 skills 目錄為 Windows Junction (FILE_ATTRIBUTE_REPARSE_POINT=0x0400)
             juncs = [home / ".claude" / "skills", home / ".codex" / "skills", home / ".gemini" / "skills"]
@@ -597,6 +605,9 @@ class TestStage3Clients(unittest.TestCase):
                     cjson.write_text(json.dumps(data), encoding="utf-8")
                     if os.name != "nt":
                         cjson.chmod(0o600)
+                    else:
+                        import memory_installer.clients as _clients_mod
+                        _clients_mod._inspect_and_tighten_windows_acl(cjson, acl_runner=_clients_mod._default_acl_runner)
                     return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
                 if sub == "remove":
                     servers.pop(cmd[-1], None)
