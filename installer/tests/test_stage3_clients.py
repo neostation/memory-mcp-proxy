@@ -452,8 +452,11 @@ class TestStage3Clients(unittest.TestCase):
                 apply_clients(home, agents, apply=True, port=49210, selected_clients=["claude"], claude_cli_finder=lambda: "/bin/claude", claude_runner=_cli_probe_fail)
             self.assertIn("memory-mcp-proxy", state_entries)
 
-        # 2) 其他客戶端／後續失敗時，Claude 新增項目被補償移除；若補償失敗則結束碼 3
-        for comp_should_fail in (False, True):
+        # 2) 模擬真實 CLI 結束碼：查詢／移除不存在回 1、重複新增回 1、成功輸出遮蔽標頭
+        #    a) 新增失敗且無舊項目 -> 已回滾、結束碼 1（不是 3）
+        #    b) 新增失敗且有舊項目 -> 舊項目還原、結束碼 1
+        #    c) 補償真的無法達成 -> 結束碼 3
+        for case in ("add_fail_no_old", "add_fail_with_old", "comp_broken"):
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 home = root / "home"
@@ -461,24 +464,46 @@ class TestStage3Clients(unittest.TestCase):
                 (agents / "security").mkdir(parents=True)
                 (agents / "security" / "mcp_proxy.token").write_text(tok + "\n", encoding="utf-8")
                 (home / ".claude").mkdir()
-                (home / ".claude.json").write_text('{"mcpServers": {}}\n', encoding="utf-8")
-                entries = {}
+                if case == "add_fail_with_old":
+                    (home / ".claude.json").write_text(
+                        json.dumps({"mcpServers": {"memory-mcp-proxy": {"url": "http://127.0.0.1:49210/mcp", "headers": {"Authorization": "Bearer OLD_TOK"}}}}),
+                        encoding="utf-8",
+                    )
+                    entries = {"memory-mcp-proxy": {"url": "http://127.0.0.1:49210/mcp", "auth": "Bearer OLD_TOK"}}
+                else:
+                    (home / ".claude.json").write_text('{"mcpServers": {}}\n', encoding="utf-8")
+                    entries = {}
 
-                def _cli_mem(cmd):
+                def _realistic_cli(cmd):
                     sub = cmd[2]
                     if sub == "get":
                         name = cmd[3]
                         if name in entries:
-                            return subprocess.CompletedProcess(cmd, 0, entries[name], "")
-                        return subprocess.CompletedProcess(cmd, 1, "", "not found")
+                            return subprocess.CompletedProcess(
+                                cmd, 0,
+                                f"{name}:\n  Type: http\n  URL: {entries[name]['url']}\n  Headers: Authorization: ***\n",
+                                "",
+                            )
+                        return subprocess.CompletedProcess(cmd, 1, "", f"No MCP server found with name: {name}")
                     if sub == "add":
-                        entries[cmd[7]] = cmd[8]
-                        return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+                        name = cmd[7]
+                        url = cmd[8]
+                        if case == "add_fail_no_old":
+                            return subprocess.CompletedProcess(cmd, 1, "", "simulated add fail before write")
+                        if case == "add_fail_with_old" and name == "memory-mcp-proxy" and "Bearer OLD_TOK" not in cmd[-1]:
+                            return subprocess.CompletedProcess(cmd, 1, "", "simulated replace add fail")
+                        if name in entries:
+                            return subprocess.CompletedProcess(cmd, 1, "", f"MCP server {name} already exists")
+                        entries[name] = {"url": url, "auth": cmd[-1] if "--header" in cmd else ""}
+                        return subprocess.CompletedProcess(cmd, 0, f"Added HTTP MCP server {name}\n", "")
                     if sub == "remove":
-                        if comp_should_fail:
+                        name = cmd[-1]
+                        if name not in entries:
+                            return subprocess.CompletedProcess(cmd, 1, "", f"No MCP server found with name: {name}")
+                        if case == "comp_broken":
                             return subprocess.CompletedProcess(cmd, 1, "", "comp remove failed")
-                        entries.pop(cmd[-1], None)
-                        return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+                        entries.pop(name, None)
+                        return subprocess.CompletedProcess(cmd, 0, f"Removed MCP server {name}\n", "")
                     return subprocess.CompletedProcess(cmd, 0, "", "")
 
                 env = probe_environment(home_dir=home, agents_home=agents, payload_version="1.3.0")
@@ -491,17 +516,22 @@ class TestStage3Clients(unittest.TestCase):
                     apply=True,
                     selected_clients=["claude"],
                     claude_cli_finder=lambda: "/bin/claude",
-                    claude_runner=_cli_mem,
-                    fault_hook=lambda _s: (_ for _ in ()).throw(RuntimeError("fail after claude")),
+                    claude_runner=_realistic_cli,
+                    fault_hook=(lambda _s: (_ for _ in ()).throw(RuntimeError("fail after claude"))) if case == "comp_broken" else None,
                 )
-                self.assertFalse(rb["ok"])
-                if comp_should_fail:
+                self.assertFalse(rb["ok"], f"{case}: {rb}")
+                if case == "comp_broken":
                     self.assertTrue(rb["rollback_incomplete"])
                     self.assertEqual(rb["exit_code"], 3)
-                else:
+                elif case == "add_fail_no_old":
                     self.assertTrue(rb["rolled_back"])
                     self.assertEqual(rb["exit_code"], 1)
                     self.assertNotIn("memory-mcp-proxy", entries)
+                else:
+                    self.assertTrue(rb["rolled_back"])
+                    self.assertEqual(rb["exit_code"], 1)
+                    self.assertIn("memory-mcp-proxy", entries)
+                    self.assertIn("Bearer OLD_TOK", entries["memory-mcp-proxy"]["auth"])
 
     def test_d44_d45_newline_preservation_and_missing_claude_dotdir(self) -> None:
         """D44/D45：CRLF/LF/混合/無結尾換行更新區塊外位元組不變；僅有 .claude.json 時建立 .claude 目錄，二次偵測為 wired，失敗可回滾。"""

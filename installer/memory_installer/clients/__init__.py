@@ -762,23 +762,33 @@ def compensate_claude_mcp(
 
     had_entry = bool(snap.get("had_entry"))
     if not had_entry:
-        rm_proc = run_claude([claude_bin, "mcp", "remove", "--scope", "user", MCP_SERVER_NAME])
-        if rm_proc.returncode != 0:
-            return f"Claude MCP 補償移除失敗（exit={rm_proc.returncode}）"
-        return None
+        get_before = run_claude([claude_bin, "mcp", "get", MCP_SERVER_NAME])
+        if get_before.returncode != 0:
+            # 目標狀態（原本就不存在）已成立，視為補償成功
+            return None
+        run_claude([claude_bin, "mcp", "remove", "--scope", "user", MCP_SERVER_NAME])
+        get_after = run_claude([claude_bin, "mcp", "get", MCP_SERVER_NAME])
+        if get_after.returncode != 0:
+            return None
+        return "Claude MCP 補償移除後項目仍存在"
 
     old_url = snap.get("url")
     old_auth = snap.get("auth")
-    run_claude([claude_bin, "mcp", "remove", "--scope", "user", MCP_SERVER_NAME])
     if not isinstance(old_url, str) or not old_url:
         return "Claude 快照缺少舊項目網址，無法補償還原"
+    get_before = run_claude([claude_bin, "mcp", "get", MCP_SERVER_NAME])
+    if get_before.returncode == 0:
+        run_claude([claude_bin, "mcp", "remove", "--scope", "user", MCP_SERVER_NAME])
     restore_cmd = [claude_bin, "mcp", "add", "--scope", "user", "--transport", "http", MCP_SERVER_NAME, old_url]
     if isinstance(old_auth, str) and old_auth:
         restore_cmd.extend(["--header", f"Authorization: {old_auth}"])
     add_proc = run_claude(restore_cmd)
-    if add_proc.returncode != 0:
-        return f"Claude MCP 補償還原舊項目失敗（exit={add_proc.returncode}）"
-    return None
+    get_after = run_claude([claude_bin, "mcp", "get", MCP_SERVER_NAME])
+    if add_proc.returncode == 0 and get_after.returncode == 0:
+        return None
+    if get_after.returncode == 0 and old_url in (get_after.stdout or "") and add_proc.returncode == 0:
+        return None
+    return f"Claude MCP 補償還原舊項目失敗（exit={add_proc.returncode}）"
 
 
 def collect_client_write_targets(
