@@ -1490,6 +1490,97 @@ class TestStage3Clients(unittest.TestCase):
             self.assertFalse(fail_res.get("rollback_incomplete"))
             self.assertIn("未做任何變更", fail_res["error"])
 
+    def test_d63_tighten_removes_explicit_and_inherited_excess_sids_handles_deny_and_noop_private(self) -> None:
+        """D63：收緊須以 /remove:g 清除顯式與繼承非允許主體；拒絕規則不誤判為已私有；已私有時不動。"""
+        import memory_installer.clients as clients_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "secret.json"
+            target.write_text("{}\n", encoding="utf-8")
+
+            cases = [
+                # (name, entries, expected_removed_sids)
+                ("inherited_broad", [
+                    {"Sid": "S-1-5-18", "Type": "Allow", "Rights": "FullControl"},
+                    {"Sid": "S-1-5-21-1000", "Type": "Allow", "Rights": "FullControl"},
+                    {"Sid": "S-1-1-0", "Type": "Allow", "Rights": "Read"},
+                ], ["*S-1-1-0"]),
+                ("explicit_other_user", [
+                    {"Sid": "S-1-5-18", "Type": "Allow", "Rights": "FullControl"},
+                    {"Sid": "S-1-5-21-1000", "Type": "Allow", "Rights": "FullControl"},
+                    {"Sid": "S-1-5-21-9999", "Type": "Allow", "Rights": "Read"},
+                ], ["*S-1-5-21-9999"]),
+                ("both_inherited_and_explicit", [
+                    {"Sid": "S-1-5-18", "Type": "Allow", "Rights": "FullControl"},
+                    {"Sid": "S-1-5-21-1000", "Type": "Allow", "Rights": "FullControl"},
+                    {"Sid": "S-1-5-32-545", "Type": "Allow", "Rights": "Read"},
+                    {"Sid": "S-1-5-19", "Type": "Allow", "Rights": "Read"},
+                ], ["*S-1-5-32-545", "*S-1-5-19"]),
+                ("deny_plus_excess_allow", [
+                    {"Sid": "S-1-5-18", "Type": "Allow", "Rights": "FullControl"},
+                    {"Sid": "S-1-5-21-1000", "Type": "Allow", "Rights": "FullControl"},
+                    {"Sid": "S-1-1-0", "Type": "Deny", "Rights": "Write"},
+                    {"Sid": "S-1-5-21-8888", "Type": "Allow", "Rights": "Read"},
+                ], ["*S-1-5-21-8888"]),
+            ]
+
+            for cname, initial_entries, expected_removes in cases:
+                state = {"tightened": False, "icacls_args": None}
+
+                def runner(args, _entries=initial_entries, _st=state):
+                    if args[0] == "whoami":
+                        return subprocess.CompletedProcess(args, 0, '"主機\\使用者","S-1-5-21-1000"\n', "")
+                    if args[0] == "icacls":
+                        _st["icacls_args"] = list(args)
+                        _st["tightened"] = True
+                        return subprocess.CompletedProcess(args, 0, "ok\n", "")
+                    if _st["tightened"]:
+                        return subprocess.CompletedProcess(args, 0, json.dumps({
+                            "OwnerSid": "S-1-5-21-1000",
+                            "Entries": [
+                                {"Sid": "S-1-5-18", "Type": "Allow", "Rights": "FullControl"},
+                                {"Sid": "S-1-5-32-544", "Type": "Allow", "Rights": "FullControl"},
+                                {"Sid": "S-1-5-21-1000", "Type": "Allow", "Rights": "FullControl"},
+                            ],
+                        }), "")
+                    return subprocess.CompletedProcess(args, 0, json.dumps({
+                        "OwnerSid": "S-1-5-21-1000",
+                        "Entries": _entries,
+                    }), "")
+
+                res = clients_mod._inspect_and_tighten_windows_acl(target, acl_runner=runner)
+                self.assertEqual(res["status"], "tightened", f"{cname}: {res}")
+                self.assertTrue(res["tightened"])
+                icacls_args = state["icacls_args"]
+                self.assertIsNotNone(icacls_args)
+                self.assertIn("/inheritance:r", icacls_args)
+                self.assertIn("/remove:g", icacls_args)
+                for rem in expected_removes:
+                    self.assertIn(rem, icacls_args, cname)
+                self.assertNotIn("*S-1-1-0" if cname == "deny_plus_excess_allow" else "NONE", icacls_args)
+
+            # (e) 已私有：不得呼叫 icacls
+            icacls_called = {"flag": False}
+
+            def private_runner(args):
+                if args[0] == "whoami":
+                    return subprocess.CompletedProcess(args, 0, '"HOST\\u","S-1-5-21-1000"\n', "")
+                if args[0] == "icacls":
+                    icacls_called["flag"] = True
+                    return subprocess.CompletedProcess(args, 0, "ok\n", "")
+                return subprocess.CompletedProcess(args, 0, json.dumps({
+                    "OwnerSid": "S-1-5-21-1000",
+                    "Entries": [
+                        {"Sid": "S-1-5-18", "Type": "Allow", "Rights": "FullControl"},
+                        {"Sid": "S-1-5-32-544", "Type": "Allow", "Rights": "FullControl"},
+                        {"Sid": "S-1-5-21-1000", "Type": "Allow", "Rights": "FullControl"},
+                    ],
+                }), "")
+
+            priv_res = clients_mod._inspect_and_tighten_windows_acl(target, acl_runner=private_runner)
+            self.assertEqual(priv_res["status"], "already_private")
+            self.assertFalse(priv_res["tightened"])
+            self.assertFalse(icacls_called["flag"])
+
 
 if __name__ == "__main__":
     unittest.main()

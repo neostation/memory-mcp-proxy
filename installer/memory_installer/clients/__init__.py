@@ -685,6 +685,51 @@ def _classify_windows_acl_sids(
     return allowed_cats, broad_cats, True
 
 
+def _extract_excess_allow_sids(
+    output: str,
+    *,
+    current_user_sid: Optional[str] = None,
+) -> List[str]:
+    """D63：從 Get-Acl JSON 解析所有不在允許清單內之授權（Allow）SID，供 icacls /remove:g 清除顯式規則。"""
+    try:
+        parsed = json.loads((output or "").strip())
+    except json.JSONDecodeError:
+        return []
+    if isinstance(parsed, list):
+        entries = parsed
+        file_owner_sid = None
+    elif isinstance(parsed, dict):
+        raw_entries = parsed.get("Entries")
+        if isinstance(raw_entries, dict):
+            entries = [raw_entries]
+        elif isinstance(raw_entries, list):
+            entries = raw_entries
+        else:
+            entries = []
+        raw_owner = parsed.get("OwnerSid")
+        file_owner_sid = raw_owner.upper() if isinstance(raw_owner, str) and raw_owner.upper().startswith("S-1-") else None
+    else:
+        return []
+
+    allowed_owner_sids = {s for s in (current_user_sid, file_owner_sid) if s}
+    excess_sids: List[str] = []
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        sid = item.get("Sid")
+        if not isinstance(sid, str) or not sid.upper().startswith("S-1-"):
+            continue
+        sid_u = sid.upper()
+        ace_type = str(item.get("Type") or "Allow").strip().lower()
+        if ace_type == "deny":
+            continue
+        if sid_u in _WIN_ALLOWED_SIDS or sid_u in allowed_owner_sids:
+            continue
+        if sid_u not in excess_sids:
+            excess_sids.append(sid_u)
+    return excess_sids
+
+
 def _inspect_and_tighten_windows_acl(
     target: Path,
     *,
@@ -733,7 +778,11 @@ def _inspect_and_tighten_windows_acl(
             "warning": None,
         }
 
-    grant_args = ["icacls", str(target), "/inheritance:r", "/grant:r", "*S-1-5-18:F", "*S-1-5-32-544:F"]
+    excess_sids = _extract_excess_allow_sids(proc.stdout or "", current_user_sid=current_user_sid)
+    grant_args = ["icacls", str(target), "/inheritance:r"]
+    for esid in excess_sids:
+        grant_args.extend(["/remove:g", f"*{esid}"])
+    grant_args.extend(["/grant:r", "*S-1-5-18:F", "*S-1-5-32-544:F"])
     if current_user_sid:
         grant_args.append(f"*{current_user_sid}:F")
     fix_proc, fix_diag = _run_acl_with_diag(acl_runner, "icacls", grant_args)
