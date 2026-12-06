@@ -274,20 +274,36 @@ def run_cli(
             )
             return 2
 
-    result = execute_apply(
-        plan,
-        home_dir=home_dir,
-        agents_home=agents_home,
-        payload_root=payload_root,
-        apply=bool(args.apply),
-        backup_override=args.backup_dir,
-        port=args.port,
-        wait_health_seconds=args.wait_health,
-        python_exe=args.python_exe,
-        selected_clients=selected_clients,
-        service_runner=service_runner,
-        health_checker=health_checker,
-    )
+    try:
+        result = execute_apply(
+            plan,
+            home_dir=home_dir,
+            agents_home=agents_home,
+            payload_root=payload_root,
+            apply=bool(args.apply),
+            backup_override=args.backup_dir,
+            port=args.port,
+            wait_health_seconds=args.wait_health,
+            python_exe=args.python_exe,
+            selected_clients=selected_clients,
+            service_runner=service_runner,
+            health_checker=health_checker,
+        )
+    except (OSError, PolicyViolationError) as exc:
+        emit_json(
+            {
+                "ok": False,
+                "mode": plan.get("effective_mode", mode),
+                "applied": False,
+                "rolled_back": False,
+                "exit_code": 1,
+                "error": str(exc),
+            },
+            agents_home=agents_home,
+            load_local_token=False,
+            stream=sys.stderr,
+        )
+        return 1
     emit_json(
         {"warnings": warnings, "service_runtime": service_runtime, "environment": env, **result},
         agents_home=agents_home,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -10,6 +11,24 @@ import tempfile
 from typing import Optional, Tuple
 
 from .policy import PolicyViolationError, assert_no_symlink_components, is_link_or_reparse, is_stat_link_or_reparse
+
+
+def _translate_windows_os_error(exc: OSError, target: Path) -> OSError:
+    """D47/D48：將 Windows 佔用、唯讀與長路徑系統錯誤轉為明確的結構化訊息。"""
+    winerr = getattr(exc, "winerror", None)
+    if winerr == 32:
+        return PermissionError(exc.errno, f"檔案正被其他程序佔用（共用違規）: {target}")
+    if winerr == 5 or isinstance(exc, PermissionError):
+        return PermissionError(
+            exc.errno,
+            f"拒絕存取目標檔案（可能為唯讀屬性或被其他程序佔用，安裝器不靜默移除唯讀）: {target}",
+        )
+    if winerr in (3, 206) or exc.errno == errno.ENAMETOOLONG or (os.name == "nt" and len(str(target)) >= 260):
+        return OSError(
+            exc.errno,
+            f"路徑超過系統預設長度上限（請縮短路徑或啟用系統長路徑支援）: {target}",
+        )
+    return exc
 
 
 def resolve_checked_path(raw_path: Path, *, anchor: Optional[Path] = None) -> Path:
@@ -146,7 +165,10 @@ def atomic_write_bytes(
     fd = -1
     tmp_path: Optional[Path] = None
     try:
-        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+        try:
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+        except OSError as exc:
+            raise _translate_windows_os_error(exc, target) from exc
         tmp_path = Path(tmp_name)
         with os.fdopen(fd, "wb") as fh:
             fd = -1
@@ -154,14 +176,20 @@ def atomic_write_bytes(
             fh.flush()
             os.fsync(fh.fileno())
         assert_no_symlink_components(target, anchor=anchor)
-        os.replace(str(tmp_path), str(target))
+        try:
+            os.replace(str(tmp_path), str(target))
+        except OSError as exc:
+            raise _translate_windows_os_error(exc, target) from exc
         tmp_path = None
         assert_no_symlink_components(target, anchor=anchor)
     finally:
         if fd >= 0:
             os.close(fd)
         if tmp_path is not None and tmp_path.exists():
-            tmp_path.unlink()
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 def atomic_write_text(
@@ -223,7 +251,10 @@ def mkdir_safe(target: Path, *, anchor: Optional[Path] = None, mode: Optional[in
         finally:
             os.close(cur_fd)
 
-    target.mkdir(parents=True, exist_ok=True)
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise _translate_windows_os_error(exc, target) from exc
     if mode is not None and os.name != "nt":
         os.chmod(target, mode)
     fsync_directory(target.parent)

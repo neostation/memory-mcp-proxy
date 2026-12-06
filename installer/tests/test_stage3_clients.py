@@ -606,6 +606,157 @@ class TestStage3Clients(unittest.TestCase):
             p2 = probe_clients(home, agents, port=49210, selected_clients=["claude"], claude_cli_finder=lambda: "/bin/claude", claude_runner=_fake_claude)
             self.assertEqual(p2["details"]["claude"]["status"], "wired")
 
+    def test_d46_windows_acl_measure_tighten_and_fallback(self) -> None:
+        """D46：Windows 含 token 檔先量測 ACL，已私有不改、遇廣泛群組才收緊並複驗、工具缺／敗標示未確認且不中止。"""
+        tok = "d4" * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            agents = home / ".agents"
+            (agents / "security").mkdir(parents=True)
+            (agents / "security" / "mcp_proxy.token").write_text(tok + "\n", encoding="utf-8")
+            (home / ".gemini").mkdir()
+            (home / ".codex").mkdir()
+            gem_cfg = home / ".gemini" / "settings.json"
+            codex_cfg = home / ".codex" / "config.toml"
+
+            # 1) 已私有 -> 不呼叫 /inheritance:r
+            calls_1: List[List[str]] = []
+
+            def acl_already_private(args):
+                calls_1.append(list(args))
+                return subprocess.CompletedProcess(
+                    args, 0,
+                    f"{args[1]} NT AUTHORITY\\SYSTEM:(I)(F)\n"
+                    f"         BUILTIN\\Administrators:(I)(F)\n",
+                    "",
+                )
+
+            r1 = apply_clients(
+                home, agents, apply=True, port=49210, selected_clients=["gemini"],
+                acl_runner=acl_already_private, windows_acl_mode=True,
+            )
+            self.assertTrue(r1["ok"])
+            self.assertEqual(len(calls_1), 1)
+            self.assertEqual(r1["tightened_permissions"], [])
+            self.assertEqual(r1["windows_acl_summary"][str(gem_cfg)]["status"], "already_private")
+
+            # 2) 含 BUILTIN\Users 與 Everyone -> 收緊並複驗，不輸出使用者名稱
+            calls_2: List[List[str]] = []
+            tightened_set = False
+
+            def acl_needs_tighten(args):
+                nonlocal tightened_set
+                calls_2.append(list(args))
+                if args[0] == "whoami":
+                    return subprocess.CompletedProcess(args, 0, '"HOST\\fake_secret_user","S-1-5-21-1000"\n', "")
+                if "/inheritance:r" in args:
+                    tightened_set = True
+                    return subprocess.CompletedProcess(args, 0, "Successfully processed 1 files\n", "")
+                if tightened_set:
+                    return subprocess.CompletedProcess(
+                        args, 0,
+                        f"{args[1]} NT AUTHORITY\\SYSTEM:(F)\n         BUILTIN\\Administrators:(F)\n",
+                        "",
+                    )
+                return subprocess.CompletedProcess(
+                    args, 0,
+                    f"{args[1]} NT AUTHORITY\\SYSTEM:(I)(F)\n         BUILTIN\\Users:(I)(RX)\n         Everyone:(I)(R)\n",
+                    "",
+                )
+
+            r2 = apply_clients(
+                home, agents, apply=True, port=49210, selected_clients=["codex"],
+                acl_runner=acl_needs_tighten, windows_acl_mode=True,
+            )
+            self.assertTrue(r2["ok"])
+            self.assertIn(str(codex_cfg), r2["tightened_permissions"])
+            self.assertEqual(r2["windows_acl_summary"][str(codex_cfg)]["status"], "tightened")
+            self.assertNotIn("fake_secret_user", json.dumps(r2, ensure_ascii=False))
+
+            # 3) icacls 遺失 -> 不中止整批，但標記 Windows 保護未能確認
+            (home / ".gemini" / "config").mkdir(parents=True)
+
+            def acl_missing(_args):
+                raise FileNotFoundError("icacls not found")
+
+            r3 = apply_clients(
+                home, agents, apply=True, port=49210, selected_clients=["antigravity"],
+                acl_runner=acl_missing, windows_acl_mode=True,
+            )
+            self.assertTrue(r3["ok"])
+            self.assertTrue(any("Windows 保護未能確認" in w for w in r3["warnings"]))
+            self.assertTrue(any("Windows 保護未能確認" in a["reason"] for a in r3["attention_needed"]))
+
+    def test_d47_d48_d49_sharing_readonly_longpath_and_win_claude_redaction(self) -> None:
+        """D47/D48/D49：檔案佔用／唯讀／長路徑走結構化失敗與整批回滾；Windows 版 claude get 縮排明文標頭完全遮蔽。"""
+        from unittest import mock
+        from memory_installer.fs_ops import _translate_windows_os_error
+        from memory_installer.redact import redact_text
+
+        # D49：縮排 Authorization: Bearer 標頭必須完全遮蔽
+        sample_win_get = (
+            "memory-mcp-proxy:\n"
+            "  Type: http\n"
+            "  URL: http://127.0.0.1:49210/mcp\n"
+            "  Headers:\n"
+            "    Authorization: Bearer WIN_PLAIN_TOK_XYZ\n"
+        )
+        redacted = redact_text(sample_win_get)
+        self.assertNotIn("WIN_PLAIN_TOK_XYZ", redacted)
+        self.assertIn("[REDACTED]", redacted)
+
+        # D47/D48：錯誤轉譯訊息驗證
+        p = Path("C:/tmp/test.toml")
+        err32 = OSError(13, "sharing")
+        err32.winerror = 32  # type: ignore[attr-defined]
+        self.assertIn("共用違規", str(_translate_windows_os_error(err32, p)))
+        err5 = PermissionError(13, "denied")
+        err5.winerror = 5  # type: ignore[attr-defined]
+        self.assertIn("唯讀", str(_translate_windows_os_error(err5, p)))
+        err206 = OSError(36, "long")
+        err206.winerror = 206  # type: ignore[attr-defined]
+        self.assertIn("長度上限", str(_translate_windows_os_error(err206, p)))
+
+        # D47：套用期間遭遇共用違規 -> 結構化失敗（exit_code=1）並整批回滾
+        tok = "d4" * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            agents = home / ".agents"
+            (agents / "security").mkdir(parents=True)
+            (agents / "security" / "mcp_proxy.token").write_text(tok + "\n", encoding="utf-8")
+            (home / ".codex").mkdir()
+            (home / ".gemini").mkdir()
+            codex_cfg = home / ".codex" / "config.toml"
+            codex_cfg.write_bytes(b'model = "gpt-5"\r\n')
+            gem_cfg = home / ".gemini" / "settings.json"
+            gem_cfg.write_bytes(b'{"theme": "dark"}\n')
+
+            env = probe_environment(home_dir=home, agents_home=agents, payload_version="1.3.0")
+            plan = build_plan(env, mode="repair", home_dir=home, agents_home=agents, selected_clients=["codex", "gemini"])
+
+            from memory_installer import clients as clients_mod
+            orig_awt = clients_mod.atomic_write_text
+            failed_once = {"done": False}
+
+            def fail_on_codex(target, content, **kwargs):
+                if str(target).endswith("config.toml") and not failed_once["done"]:
+                    failed_once["done"] = True
+                    raise PermissionError(13, "檔案正被其他程序佔用（共用違規）")
+                return orig_awt(target, content, **kwargs)
+
+            with mock.patch("memory_installer.clients.atomic_write_text", side_effect=fail_on_codex):
+                rb = execute_apply(
+                    plan, home_dir=home, agents_home=agents, payload_root=None, apply=True,
+                    selected_clients=["codex", "gemini"],
+                )
+            self.assertFalse(rb["ok"])
+            self.assertTrue(rb["rolled_back"])
+            self.assertEqual(rb["exit_code"], 1)
+            self.assertEqual(codex_cfg.read_bytes(), b'model = "gpt-5"\r\n')
+            self.assertEqual(gem_cfg.read_bytes(), b'{"theme": "dark"}\n')
+
 
 if __name__ == "__main__":
     unittest.main()

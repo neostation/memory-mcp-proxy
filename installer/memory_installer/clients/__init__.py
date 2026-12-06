@@ -495,6 +495,184 @@ def _edit_codex_toml_text(raw_text: str, *, port: int, token: str) -> Tuple[str,
     return raw_text, "indeterminate"
 
 
+def _default_acl_runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        list(args),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=5.0,
+        check=False,
+    )
+
+
+_ACL_LINE_RE = re.compile(r"^\s*(.+?):(\([^)]+\).*)$")
+_WIN_ALLOWED_PRINCIPALS = frozenset({
+    "nt authority\\system",
+    "system",
+    "builtin\\administrators",
+    "administrators",
+    "*s-1-5-18",
+    "*s-1-5-32-544",
+    "s-1-5-18",
+    "s-1-5-32-544",
+})
+_WIN_BROAD_PRINCIPALS = frozenset({
+    "everyone",
+    "users",
+    "builtin\\users",
+    "authenticated users",
+    "nt authority\\authenticated users",
+    "nt authority\\everyone",
+    "*s-1-1-0",
+    "*s-1-5-11",
+    "*s-1-5-32-545",
+    "s-1-1-0",
+    "s-1-5-11",
+    "s-1-5-32-545",
+})
+
+
+def _classify_windows_icacls(
+    output: str,
+    target: Path,
+    *,
+    owner_name: Optional[str] = None,
+) -> Tuple[List[str], List[str]]:
+    """D46：解析 icacls 輸出並僅以主體類別分類（不記錄使用者名稱），回傳 (allowed_categories, broad_categories)。"""
+    target_str = str(target)
+    allowed_cats: List[str] = []
+    broad_cats: List[str] = []
+    owner_low = (owner_name or os.environ.get("USERNAME") or "").strip().lower()
+
+    for raw_ln in output.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if ln.lower().startswith(target_str.lower()):
+            ln = ln[len(target_str):].strip()
+        m = _ACL_LINE_RE.match(ln)
+        if not m:
+            continue
+        principal = m.group(1).strip()
+        rights = m.group(2).strip().upper()
+        if "(N)" in rights or "(DENY)" in rights:
+            continue
+        p_low = principal.lower()
+        short_p = p_low.split("\\")[-1]
+        if p_low in _WIN_ALLOWED_PRINCIPALS or short_p in ("system", "administrators"):
+            cat = "system_or_admin"
+            if cat not in allowed_cats:
+                allowed_cats.append(cat)
+        elif owner_low and (p_low == owner_low or short_p == owner_low):
+            cat = "owner"
+            if cat not in allowed_cats:
+                allowed_cats.append(cat)
+        elif p_low in _WIN_BROAD_PRINCIPALS or short_p in ("everyone", "users", "authenticated users"):
+            cat = "broad_group"
+            if cat not in broad_cats:
+                broad_cats.append(cat)
+        else:
+            cat = "other_principal"
+            if cat not in broad_cats:
+                broad_cats.append(cat)
+    return allowed_cats, broad_cats
+
+
+def _resolve_windows_owner_grant(acl_runner: Callable[[Sequence[str]], subprocess.CompletedProcess[str]]) -> Optional[str]:
+    """取得目前使用者 SID（優先）或使用者名稱供 icacls /grant:r 使用，失敗回 None。"""
+    try:
+        who = acl_runner(["whoami", "/user", "/fo", "csv", "/nh"])
+        if who.returncode == 0 and who.stdout:
+            # CSV 格式："DOMAIN\\user","S-1-5-21-..."
+            parts = [p.strip().strip('"') for p in who.stdout.strip().splitlines()[0].split(",")]
+            if len(parts) >= 2 and parts[1].startswith("S-1-"):
+                return f"*{parts[1]}"
+    except OSError:
+        pass
+    uname = (os.environ.get("USERNAME") or "").strip()
+    return uname or None
+
+
+def _inspect_and_tighten_windows_acl(
+    target: Path,
+    *,
+    acl_runner: Callable[[Sequence[str]], subprocess.CompletedProcess[str]],
+    owner_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """D46：先量測 Windows ACL，僅在非目標主體具讀取權時移除繼承並收緊後再驗證。"""
+    try:
+        proc = acl_runner(["icacls", str(target)])
+    except OSError:
+        return {
+            "status": "unverified",
+            "tightened": False,
+            "categories": [],
+            "warning": f"Windows 保護未能確認（無法執行存取控制工具）: {target}",
+        }
+    if proc.returncode != 0:
+        return {
+            "status": "unverified",
+            "tightened": False,
+            "categories": [],
+            "warning": f"Windows 保護未能確認（存取控制工具查詢失敗）: {target}",
+        }
+    allowed_cats, broad_cats = _classify_windows_icacls(proc.stdout or "", target, owner_name=owner_name)
+    if not allowed_cats and not broad_cats:
+        return {
+            "status": "unverified",
+            "tightened": False,
+            "categories": [],
+            "warning": f"Windows 保護未能確認（無法解析存取控制清單）: {target}",
+        }
+    if not broad_cats:
+        return {
+            "status": "already_private",
+            "tightened": False,
+            "categories": allowed_cats,
+            "warning": None,
+        }
+
+    grant_args = ["icacls", str(target), "/inheritance:r", "/grant:r", "*S-1-5-18:F", "*S-1-5-32-544:F"]
+    owner_grant = _resolve_windows_owner_grant(acl_runner)
+    if owner_grant:
+        grant_args.append(f"{owner_grant}:F")
+    try:
+        fix_proc = acl_runner(grant_args)
+        verify_proc = acl_runner(["icacls", str(target)])
+    except OSError:
+        return {
+            "status": "unverified",
+            "tightened": False,
+            "categories": allowed_cats + broad_cats,
+            "warning": f"Windows 保護未能確認（收緊存取控制清單失敗）: {target}",
+        }
+    if fix_proc.returncode != 0 or verify_proc.returncode != 0:
+        return {
+            "status": "unverified",
+            "tightened": False,
+            "categories": allowed_cats + broad_cats,
+            "warning": f"Windows 保護未能確認（收緊後驗證失敗）: {target}",
+        }
+    v_allowed, v_broad = _classify_windows_icacls(verify_proc.stdout or "", target, owner_name=owner_name)
+    if v_broad:
+        return {
+            "status": "unverified",
+            "tightened": False,
+            "categories": v_allowed + v_broad,
+            "warning": f"Windows 保護未能確認（仍有非預期主體具讀取權）: {target}",
+        }
+    return {
+        "status": "tightened",
+        "tightened": True,
+        "categories": v_allowed,
+        "warning": None,
+    }
+
+
 def _default_claude_runner(args: Sequence[str], *, home_dir: Optional[Path] = None) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     if home_dir is not None:
@@ -856,6 +1034,8 @@ def apply_clients(
     selected_clients: Optional[Sequence[str]] = None,
     claude_cli_finder: Optional[Callable[[], Optional[str]]] = None,
     claude_runner: Optional[Callable[[Sequence[str]], subprocess.CompletedProcess[str]]] = None,
+    acl_runner: Optional[Callable[[Sequence[str]], subprocess.CompletedProcess[str]]] = None,
+    windows_acl_mode: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """D37/D39：套用四個客戶端 MCP 接線與全域政策匯入（空檔與壞檔略過並回報，任一失敗可整批回滾）。"""
     home_dir = resolve_checked_path(home_dir)
@@ -902,8 +1082,13 @@ def apply_clients(
     touched_files: List[str] = []
     skipped_indeterminate: Dict[str, str] = {}
     tightened_permissions: List[str] = []
+    warnings: List[str] = []
+    attention_needed: List[Dict[str, str]] = []
+    windows_acl_summary: Dict[str, Dict[str, Any]] = {}
     written_real_paths: set[Path] = set()
     backed_up_paths: set[Path] = set()
+    is_win_acl = (os.name == "nt") if windows_acl_mode is None else bool(windows_acl_mode)
+    run_acl = acl_runner or _default_acl_runner
 
     def _write_text_with_tracking(target: Path, text: str, bak_rel: str, *, contains_token: bool) -> None:
         real = _resolve_in_home_target(target, home_dir=home_dir)
@@ -912,7 +1097,7 @@ def apply_clients(
         existed = real.is_file()
         write_mode = 0o600 if contains_token else 0o644
         if existed:
-            if os.name != "nt":
+            if not is_win_acl:
                 orig_mode = real.lstat().st_mode & 0o777
                 if contains_token:
                     if orig_mode & 0o077:
@@ -930,6 +1115,17 @@ def apply_clients(
                 created_fn(real)
             mkdir_safe(real.parent, anchor=home_dir, mode=0o755)
         atomic_write_text(real, text, anchor=home_dir, mode=write_mode)
+        if is_win_acl and contains_token:
+            acl_res = _inspect_and_tighten_windows_acl(real, acl_runner=run_acl)
+            windows_acl_summary[str(real)] = {
+                "status": acl_res["status"],
+                "categories": acl_res["categories"],
+            }
+            if acl_res["tightened"]:
+                tightened_permissions.append(str(real))
+            if acl_res["warning"]:
+                warnings.append(acl_res["warning"])
+                attention_needed.append({"path": str(real), "reason": acl_res["warning"]})
         written_real_paths.add(real)
         if not existed and on_created_written is not None:
             on_created_written(real)
@@ -1112,4 +1308,7 @@ def apply_clients(
         "touched_files": touched_files,
         "skipped_indeterminate": skipped_indeterminate,
         "tightened_permissions": tightened_permissions,
+        "warnings": warnings,
+        "attention_needed": attention_needed,
+        "windows_acl_summary": windows_acl_summary,
     }

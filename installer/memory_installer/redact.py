@@ -13,7 +13,7 @@ REDACTED = "[REDACTED]"
 DEFAULT_EXTERNAL_OUTPUT_LIMIT = 1024
 
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{4,}")
-_AUTH_HEADER_RE = re.compile(r"(?im)^(Authorization\s*:\s*)(.+)$")
+_AUTH_HEADER_RE = re.compile(r"(?im)^(\s*Authorization\s*:\s*)(.+)$")
 _AUTH_INLINE_RE = re.compile(
     r"(?i)(authorization\s*[:=]\s*)(?:(?:Bearer|Basic|Token)\s+)?(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
 )
