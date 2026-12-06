@@ -624,15 +624,23 @@ class TestStage3Clients(unittest.TestCase):
             gem_cfg = home / ".gemini" / "settings.json"
             codex_cfg = home / ".codex" / "config.toml"
 
-            # 1) 已私有 -> 不呼叫 /inheritance:r
+            # 1) 已私有（SID）-> 不呼叫 /inheritance:r
             calls_1: List[List[str]] = []
 
             def acl_already_private(args):
                 calls_1.append(list(args))
+                if args[0] == "whoami":
+                    return subprocess.CompletedProcess(args, 0, '"HOST\\fake_user","S-1-5-21-1000"\n', "")
                 return subprocess.CompletedProcess(
                     args, 0,
-                    f"{args[1]} NT AUTHORITY\\SYSTEM:(I)(F)\n"
-                    f"         BUILTIN\\Administrators:(I)(F)\n",
+                    json.dumps({
+                        "OwnerSid": "S-1-5-21-1000",
+                        "Entries": [
+                            {"Sid": "S-1-5-18", "Type": "Allow", "Rights": "FullControl"},
+                            {"Sid": "S-1-5-32-544", "Type": "Allow", "Rights": "FullControl"},
+                            {"Sid": "S-1-5-21-1000", "Type": "Allow", "Rights": "FullControl"},
+                        ],
+                    }),
                     "",
                 )
 
@@ -641,11 +649,11 @@ class TestStage3Clients(unittest.TestCase):
                 acl_runner=acl_already_private, windows_acl_mode=True,
             )
             self.assertTrue(r1["ok"])
-            self.assertEqual(len(calls_1), 1)
+            self.assertFalse(any("/inheritance:r" in c for c in calls_1))
             self.assertEqual(r1["tightened_permissions"], [])
             self.assertEqual(r1["windows_acl_summary"][str(gem_cfg)]["status"], "already_private")
 
-            # 2) 含 BUILTIN\Users 與 Everyone -> 收緊並複驗，不輸出使用者名稱
+            # 2) D55：非英文語系名稱但帶知名廣泛群組 SID（S-1-5-32-545、S-1-1-0、S-1-5-11）-> 收緊並複驗，不輸出使用者名稱
             calls_2: List[List[str]] = []
             tightened_set = False
 
@@ -660,12 +668,27 @@ class TestStage3Clients(unittest.TestCase):
                 if tightened_set:
                     return subprocess.CompletedProcess(
                         args, 0,
-                        f"{args[1]} NT AUTHORITY\\SYSTEM:(F)\n         BUILTIN\\Administrators:(F)\n",
+                        json.dumps({
+                            "OwnerSid": "S-1-5-21-1000",
+                            "Entries": [
+                                {"Sid": "S-1-5-18", "Type": "Allow", "Rights": "FullControl"},
+                                {"Sid": "S-1-5-32-544", "Type": "Allow", "Rights": "FullControl"},
+                                {"Sid": "S-1-5-21-1000", "Type": "Allow", "Rights": "FullControl"},
+                            ],
+                        }),
                         "",
                     )
                 return subprocess.CompletedProcess(
                     args, 0,
-                    f"{args[1]} NT AUTHORITY\\SYSTEM:(I)(F)\n         BUILTIN\\Users:(I)(RX)\n         Everyone:(I)(R)\n",
+                    json.dumps({
+                        "OwnerSid": "S-1-5-21-1000",
+                        "Entries": [
+                            {"Name": "NT AUTHORITY\\系統", "Sid": "S-1-5-18", "Type": "Allow", "Rights": "FullControl"},
+                            {"Name": "BUILTIN\\使用者", "Sid": "S-1-5-32-545", "Type": "Allow", "Rights": "ReadAndExecute"},
+                            {"Name": "每個人", "Sid": "S-1-1-0", "Type": "Allow", "Rights": "Read"},
+                            {"Name": "經過驗證的使用者", "Sid": "S-1-5-11", "Type": "Allow", "Rights": "Read"},
+                        ],
+                    }),
                     "",
                 )
 
@@ -678,17 +701,24 @@ class TestStage3Clients(unittest.TestCase):
             self.assertEqual(r2["windows_acl_summary"][str(codex_cfg)]["status"], "tightened")
             self.assertNotIn("fake_secret_user", json.dumps(r2, ensure_ascii=False))
 
-            # 3) icacls 遺失 -> 不中止整批，但標記 Windows 保護未能確認
+            # 3) 無法取得 SID（例如 Sid 為空）或工具遺失 -> 不中止整批，標記 Windows 保護未能確認
             (home / ".gemini" / "config").mkdir(parents=True)
 
-            def acl_missing(_args):
-                raise FileNotFoundError("icacls not found")
+            def acl_missing_sid(args):
+                if args[0] == "whoami":
+                    return subprocess.CompletedProcess(args, 1, "", "err")
+                return subprocess.CompletedProcess(
+                    args, 0,
+                    json.dumps({"OwnerSid": None, "Entries": [{"Name": "未知主體", "Sid": None, "Type": "Allow", "Rights": "Read"}]}),
+                    "",
+                )
 
             r3 = apply_clients(
                 home, agents, apply=True, port=49210, selected_clients=["antigravity"],
-                acl_runner=acl_missing, windows_acl_mode=True,
+                acl_runner=acl_missing_sid, windows_acl_mode=True,
             )
             self.assertTrue(r3["ok"])
+            self.assertEqual(r3["windows_acl_summary"][str(home / ".gemini" / "config" / "mcp_config.json")]["status"], "unverified")
             self.assertTrue(any("Windows 保護未能確認" in w for w in r3["warnings"]))
             self.assertTrue(any("Windows 保護未能確認" in a["reason"] for a in r3["attention_needed"]))
 

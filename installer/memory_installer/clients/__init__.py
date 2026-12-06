@@ -510,92 +510,107 @@ def _default_acl_runner(args: Sequence[str], *, home_dir: Optional[Path] = None)
     )
 
 
-_ACL_LINE_RE = re.compile(r"^\s*(.+?):(\([^)]+\).*)$")
-_WIN_ALLOWED_PRINCIPALS = frozenset({
-    "nt authority\\system",
-    "system",
-    "builtin\\administrators",
-    "administrators",
-    "*s-1-5-18",
-    "*s-1-5-32-544",
-    "s-1-5-18",
-    "s-1-5-32-544",
+_WIN_ALLOWED_SIDS = frozenset({
+    "S-1-5-18",      # Local System
+    "S-1-5-32-544",  # BUILTIN\Administrators
 })
-_WIN_BROAD_PRINCIPALS = frozenset({
-    "everyone",
-    "users",
-    "builtin\\users",
-    "authenticated users",
-    "nt authority\\authenticated users",
-    "nt authority\\everyone",
-    "*s-1-1-0",
-    "*s-1-5-11",
-    "*s-1-5-32-545",
-    "s-1-1-0",
-    "s-1-5-11",
-    "s-1-5-32-545",
+_WIN_BROAD_SIDS = frozenset({
+    "S-1-1-0",       # Everyone
+    "S-1-5-11",      # Authenticated Users
+    "S-1-5-32-545",  # BUILTIN\Users
+    "S-1-5-32-546",  # BUILTIN\Guests
+    "S-1-5-7",       # Anonymous Logon
 })
 
 
-def _classify_windows_icacls(
-    output: str,
-    target: Path,
-    *,
-    owner_name: Optional[str] = None,
-) -> Tuple[List[str], List[str]]:
-    """D46：解析 icacls 輸出並僅以主體類別分類（不記錄使用者名稱），回傳 (allowed_categories, broad_categories)。"""
-    target_str = str(target)
-    allowed_cats: List[str] = []
-    broad_cats: List[str] = []
-    owner_low = (owner_name or os.environ.get("USERNAME") or "").strip().lower()
-
-    for raw_ln in output.splitlines():
-        ln = raw_ln.strip()
-        if not ln:
-            continue
-        if ln.lower().startswith(target_str.lower()):
-            ln = ln[len(target_str):].strip()
-        m = _ACL_LINE_RE.match(ln)
-        if not m:
-            continue
-        principal = m.group(1).strip()
-        rights = m.group(2).strip().upper()
-        if "(N)" in rights or "(DENY)" in rights:
-            continue
-        p_low = principal.lower()
-        short_p = p_low.split("\\")[-1]
-        if p_low in _WIN_ALLOWED_PRINCIPALS or short_p in ("system", "administrators"):
-            cat = "system_or_admin"
-            if cat not in allowed_cats:
-                allowed_cats.append(cat)
-        elif owner_low and (p_low == owner_low or short_p == owner_low):
-            cat = "owner"
-            if cat not in allowed_cats:
-                allowed_cats.append(cat)
-        elif p_low in _WIN_BROAD_PRINCIPALS or short_p in ("everyone", "users", "authenticated users"):
-            cat = "broad_group"
-            if cat not in broad_cats:
-                broad_cats.append(cat)
-        else:
-            cat = "other_principal"
-            if cat not in broad_cats:
-                broad_cats.append(cat)
-    return allowed_cats, broad_cats
-
-
-def _resolve_windows_owner_grant(acl_runner: Callable[[Sequence[str]], subprocess.CompletedProcess[str]]) -> Optional[str]:
-    """取得目前使用者 SID（優先）或使用者名稱供 icacls /grant:r 使用，失敗回 None。"""
+def _resolve_windows_owner_sid(acl_runner: Callable[[Sequence[str]], subprocess.CompletedProcess[str]]) -> Optional[str]:
+    """D55：取得目前使用者 SID（與語系無關），無法取得回 None。"""
     try:
         who = acl_runner(["whoami", "/user", "/fo", "csv", "/nh"])
         if who.returncode == 0 and who.stdout:
-            # CSV 格式："DOMAIN\\user","S-1-5-21-..."
             parts = [p.strip().strip('"') for p in who.stdout.strip().splitlines()[0].split(",")]
             if len(parts) >= 2 and parts[1].startswith("S-1-"):
-                return f"*{parts[1]}"
+                return parts[1].upper()
     except OSError:
         pass
-    uname = (os.environ.get("USERNAME") or "").strip()
-    return uname or None
+    return None
+
+
+def _build_acl_sid_query_cmd(target: Path) -> List[str]:
+    """以 PowerShell Get-Acl 取得包含 SecurityIdentifier（SID）與擁有者 SID 之 JSON，與系統顯示語系無關。"""
+    ps_bin = "pwsh" if shutil.which("pwsh") else "powershell"
+    escaped = str(target).replace("'", "''")
+    script = (
+        f"$a = Get-Acl -LiteralPath '{escaped}'; "
+        "$owner = $a.Owner; "
+        "try { $ownerSid = ([System.Security.Principal.NTAccount]$owner).Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { $ownerSid = $null }; "
+        "$entries = @($a.Access | ForEach-Object { "
+        "try { $sid = $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { $sid = $null }; "
+        "[PSCustomObject]@{ Sid = $sid; Type = $_.AccessControlType.ToString(); Rights = $_.FileSystemRights.ToString() } "
+        "}); "
+        "[PSCustomObject]@{ OwnerSid = $ownerSid; Entries = $entries } | ConvertTo-Json -Depth 4 -Compress"
+    )
+    return [ps_bin, "-NoProfile", "-Command", script]
+
+
+def _classify_windows_acl_sids(
+    output: str,
+    *,
+    current_user_sid: Optional[str] = None,
+) -> Tuple[List[str], List[str], bool]:
+    """D55：嚴格依 SID 分類 Windows ACL（不依賴英文名稱），回傳 (allowed_categories, broad_categories, sid_valid)。"""
+    try:
+        parsed = json.loads((output or "").strip())
+    except json.JSONDecodeError:
+        return [], [], False
+
+    if isinstance(parsed, list):
+        entries = parsed
+        file_owner_sid = None
+    elif isinstance(parsed, dict):
+        raw_entries = parsed.get("Entries")
+        if isinstance(raw_entries, dict):
+            entries = [raw_entries]
+        elif isinstance(raw_entries, list):
+            entries = raw_entries
+        else:
+            entries = []
+        raw_owner = parsed.get("OwnerSid")
+        file_owner_sid = raw_owner.upper() if isinstance(raw_owner, str) and raw_owner.upper().startswith("S-1-") else None
+    else:
+        return [], [], False
+
+    if not entries:
+        return [], [], False
+
+    allowed_owner_sids = {s for s in (current_user_sid, file_owner_sid) if s}
+    allowed_cats: List[str] = []
+    broad_cats: List[str] = []
+
+    for item in entries:
+        if not isinstance(item, dict):
+            return [], [], False
+        sid = item.get("Sid")
+        if not isinstance(sid, str) or not sid.upper().startswith("S-1-"):
+            # D55：無法取得識別碼時標示「未能確認」
+            return [], [], False
+        sid_u = sid.upper()
+        ace_type = str(item.get("Type") or "Allow").strip().lower()
+        if ace_type == "deny":
+            continue
+        if sid_u in _WIN_ALLOWED_SIDS:
+            if "system_or_admin" not in allowed_cats:
+                allowed_cats.append("system_or_admin")
+        elif sid_u in allowed_owner_sids:
+            if "owner" not in allowed_cats:
+                allowed_cats.append("owner")
+        elif sid_u in _WIN_BROAD_SIDS:
+            if "broad_group" not in broad_cats:
+                broad_cats.append("broad_group")
+        else:
+            if "other_principal" not in broad_cats:
+                broad_cats.append("other_principal")
+    return allowed_cats, broad_cats, True
 
 
 def _inspect_and_tighten_windows_acl(
@@ -604,9 +619,11 @@ def _inspect_and_tighten_windows_acl(
     acl_runner: Callable[[Sequence[str]], subprocess.CompletedProcess[str]],
     owner_name: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """D46：先量測 Windows ACL，僅在非目標主體具讀取權時移除繼承並收緊後再驗證。"""
+    """D46/D55：先以 SID 量測 Windows ACL，僅在非目標 SID 具讀取權時移除繼承並收緊後再驗證。"""
+    del owner_name
+    current_user_sid = _resolve_windows_owner_sid(acl_runner)
     try:
-        proc = acl_runner(["icacls", str(target)])
+        proc = acl_runner(_build_acl_sid_query_cmd(target))
     except OSError:
         return {
             "status": "unverified",
@@ -621,13 +638,13 @@ def _inspect_and_tighten_windows_acl(
             "categories": [],
             "warning": f"Windows 保護未能確認（存取控制工具查詢失敗）: {target}",
         }
-    allowed_cats, broad_cats = _classify_windows_icacls(proc.stdout or "", target, owner_name=owner_name)
-    if not allowed_cats and not broad_cats:
+    allowed_cats, broad_cats, sid_ok = _classify_windows_acl_sids(proc.stdout or "", current_user_sid=current_user_sid)
+    if not sid_ok:
         return {
             "status": "unverified",
             "tightened": False,
             "categories": [],
-            "warning": f"Windows 保護未能確認（無法解析存取控制清單）: {target}",
+            "warning": f"Windows 保護未能確認（無法取得安全識別碼）: {target}",
         }
     if not broad_cats:
         return {
@@ -638,12 +655,11 @@ def _inspect_and_tighten_windows_acl(
         }
 
     grant_args = ["icacls", str(target), "/inheritance:r", "/grant:r", "*S-1-5-18:F", "*S-1-5-32-544:F"]
-    owner_grant = _resolve_windows_owner_grant(acl_runner)
-    if owner_grant:
-        grant_args.append(f"{owner_grant}:F")
+    if current_user_sid:
+        grant_args.append(f"*{current_user_sid}:F")
     try:
         fix_proc = acl_runner(grant_args)
-        verify_proc = acl_runner(["icacls", str(target)])
+        verify_proc = acl_runner(_build_acl_sid_query_cmd(target))
     except OSError:
         return {
             "status": "unverified",
@@ -658,13 +674,13 @@ def _inspect_and_tighten_windows_acl(
             "categories": allowed_cats + broad_cats,
             "warning": f"Windows 保護未能確認（收緊後驗證失敗）: {target}",
         }
-    v_allowed, v_broad = _classify_windows_icacls(verify_proc.stdout or "", target, owner_name=owner_name)
-    if v_broad:
+    v_allowed, v_broad, v_sid_ok = _classify_windows_acl_sids(verify_proc.stdout or "", current_user_sid=current_user_sid)
+    if not v_sid_ok or v_broad:
         return {
             "status": "unverified",
             "tightened": False,
             "categories": v_allowed + v_broad,
-            "warning": f"Windows 保護未能確認（仍有非預期主體具讀取權）: {target}",
+            "warning": f"Windows 保護未能確認（仍有非預期主體具讀取權或無法取得安全識別碼）: {target}",
         }
     return {
         "status": "tightened",
