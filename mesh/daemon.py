@@ -2420,6 +2420,7 @@ class MeshDaemon:
         _perf_total = _perf_start()
         _perf_call(self.agents_root, "client", "export_observations", self.ensure_observations_exported)
         self.last_sync_stats = self._empty_stats()
+        self._refresh_sync_exclude_and_tombstones()
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.settimeout(15.0)
