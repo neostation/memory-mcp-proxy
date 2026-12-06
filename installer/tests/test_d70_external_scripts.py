@@ -253,24 +253,30 @@ class TestD70ExternalScripts(unittest.TestCase):
         self.assertTrue(POSIX_SHIM_CONTENT.startswith("#!/usr/bin/env sh\nset -eu\n"))
         self.assertTrue(install_sh.startswith("#!/usr/bin/env bash\nset -euo pipefail\n"))
 
+        # 以二進位位元組與明確 LF 換行傳遞標準輸入，避免 Windows 文字管線將 \n 轉為 \r\n
+        posix_shim_bytes = POSIX_SHIM_CONTENT.replace("\r\n", "\n").encode("utf-8")
+        install_sh_bytes = install_sh.replace("\r\n", "\n").encode("utf-8")
+        bad_sh_bytes = b"#!/usr/bin/env sh\nif [ -f /tmp/demo ]; then\n  echo missing_fi\n"
+        self.assertNotIn(b"\r", posix_shim_bytes)
+        self.assertNotIn(b"\r", install_sh_bytes)
+        self.assertNotIn(b"\r", bad_sh_bytes)
+
         sh_bin = shutil.which("sh")
         if not sh_bin:
             self.skipTest("此平台無 sh，略過 POSIX shell 語法檢查")
-        proc_shim = subprocess.run([sh_bin, "-n"], input=POSIX_SHIM_CONTENT, text=True, capture_output=True, check=False)
-        self.assertEqual(proc_shim.returncode, 0, proc_shim.stderr)
+        proc_shim = subprocess.run([sh_bin, "-n"], input=posix_shim_bytes, capture_output=True, check=False)
+        self.assertEqual(proc_shim.returncode, 0, proc_shim.stderr.decode("utf-8", errors="replace"))
 
         bash_bin = shutil.which("bash")
         if not bash_bin:
             self.skipTest("此平台無 bash，略過 install.sh 語法檢查")
-        # 以標準輸入傳遞腳本內容，避免 Windows 反斜線路徑被 Git Bash / WSL 當作跳脫字元
-        proc_bash = subprocess.run([bash_bin, "-n"], input=install_sh, text=True, capture_output=True, check=False)
-        self.assertEqual(proc_bash.returncode, 0, proc_bash.stderr)
+        proc_bash = subprocess.run([bash_bin, "-n"], input=install_sh_bytes, capture_output=True, check=False)
+        self.assertEqual(proc_bash.returncode, 0, proc_bash.stderr.decode("utf-8", errors="replace"))
 
         # 鑑別力證明：故意傳入語法錯誤的假 shell 腳本，sh -n 與 bash -n 皆須攔截
-        bad_sh = "#!/usr/bin/env sh\nif [ -f /tmp/demo ]; then\n  echo missing_fi\n"
-        bad_sh_proc = subprocess.run([sh_bin, "-n"], input=bad_sh, text=True, capture_output=True, check=False)
+        bad_sh_proc = subprocess.run([sh_bin, "-n"], input=bad_sh_bytes, capture_output=True, check=False)
         self.assertNotEqual(bad_sh_proc.returncode, 0)
-        bad_bash_proc = subprocess.run([bash_bin, "-n"], input=bad_sh, text=True, capture_output=True, check=False)
+        bad_bash_proc = subprocess.run([bash_bin, "-n"], input=bad_sh_bytes, capture_output=True, check=False)
         self.assertNotEqual(bad_bash_proc.returncode, 0)
 
     def test_d70_windows_batch_shim_static_and_crlf_check(self) -> None:
