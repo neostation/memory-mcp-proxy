@@ -802,6 +802,8 @@ class MeshDaemon:
         self.sync_base_dir = self.memory_root / "sync_base" / base_scope
         self.vector_clock_file = self.memory_root / f"sync_vectors_{base_scope}.json"
         self.sync_exclude = SyncExcludeManager(self.agents_root, clock=exclude_clock)
+        self._applying_skills_lock = threading.Lock()
+        self._applying_skills_counts: Dict[str, int] = {}
         self._applying_skills: set[str] = set()
 
         self.cluster_token = cluster_token or get_cluster_token(self.security_root)
@@ -880,6 +882,7 @@ class MeshDaemon:
             "excluded_skills": 0,
             "tombstoned_skills": 0,
             "exclude_config_error": "",
+            "exclude_warning": "",
         }
 
     def _retry_file(self) -> Path:
@@ -1244,16 +1247,41 @@ class MeshDaemon:
                 pass
             shutil.rmtree(skill_base_dir, ignore_errors=True)
 
+    @contextlib.contextmanager
+    def _mark_skill_applying(self, skill_name: Optional[str]):
+        """D78：有鎖記錄正在被套用／解包的技能，確保結束（含例外）必移除。"""
+        if not skill_name:
+            yield
+            return
+        with self._applying_skills_lock:
+            self._applying_skills_counts[skill_name] = self._applying_skills_counts.get(skill_name, 0) + 1
+            self._applying_skills = set(self._applying_skills_counts.keys())
+        try:
+            yield
+        finally:
+            with self._applying_skills_lock:
+                cur = self._applying_skills_counts.get(skill_name, 0) - 1
+                if cur <= 0:
+                    self._applying_skills_counts.pop(skill_name, None)
+                else:
+                    self._applying_skills_counts[skill_name] = cur
+                self._applying_skills = set(self._applying_skills_counts.keys())
+
+    def _snapshot_applying_skills(self) -> set[str]:
+        with self._applying_skills_lock:
+            return set(self._applying_skills_counts.keys())
+
     def _refresh_sync_exclude_and_tombstones(self) -> None:
         self.sync_exclude.advance_tombstones(
             self.skills_root,
             builtin_excluded=self.EXCLUDED_SKILLS,
-            applying_skills=self._applying_skills,
+            applying_skills=self._snapshot_applying_skills(),
             on_tombstone=self._clear_skill_sync_state,
         )
         self.last_sync_stats["excluded_skills"] = len(self.sync_exclude.excluded_skills)
         self.last_sync_stats["tombstoned_skills"] = len(self.sync_exclude.tombstoned_skills)
         self.last_sync_stats["exclude_config_error"] = self.sync_exclude.last_config_error
+        self.last_sync_stats["exclude_warning"] = self.sync_exclude.last_warning
 
     def _get_local_skills_manifest(self) -> dict[str, str]:
         if not self.skills_root.exists():
@@ -2018,6 +2046,10 @@ class MeshDaemon:
     def _unpack_skill(self, skill_name: str, b64_pkg: str) -> bool:
         if not skill_name or skill_name in self.EXCLUDED_SKILLS or self.sync_exclude.is_skill_excluded(skill_name) or "/" in skill_name or "\\" in skill_name or ".." in skill_name:
             return False
+        with self._mark_skill_applying(skill_name):
+            return self._unpack_skill_inner(skill_name, b64_pkg)
+
+    def _unpack_skill_inner(self, skill_name: str, b64_pkg: str) -> bool:
         target_dir = self.skills_root / skill_name
         try:
             raw_zip = base64.b64decode(b64_pkg)
