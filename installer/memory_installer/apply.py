@@ -24,7 +24,7 @@ from .fs_ops import (
     unlink_safe,
 )
 from .payload import load_and_verify_payload_buffers
-from .policy import assert_no_symlink_components, build_external_cli_env, normalize_rel_path, validate_managed_rel_path, is_link_or_reparse
+from .policy import assert_no_symlink_components, normalize_rel_path, validate_managed_rel_path, is_link_or_reparse
 from .probe import default_health_checker, evaluate_health_payload, find_uv_binary
 from .redact import redact_external_output, redact_mapping, redact_text
 from .restore import (
@@ -158,7 +158,6 @@ def default_service_runner(action: str, opts: Dict[str, Any]) -> Dict[str, Any]:
 
     proc = subprocess.run(
         cmd,
-        env=build_external_cli_env(home_dir=home_dir),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,

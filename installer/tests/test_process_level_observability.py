@@ -78,6 +78,25 @@ def _make_payload(base: Path, *, version: str = "1.3.0", mgr_script: str) -> Pat
     return pdir
 
 
+def _start_health_server():
+    class _H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = json.dumps({"status": "ok", "version": "1.3.0"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _H)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, port
+
+
 class TestProcessLevelObservability(unittest.TestCase):
     def test_n1_process_level_open_hook_confirms_zero_token_reads_in_preview_and_status(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -461,35 +480,100 @@ class TestProcessLevelObservability(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
-    def test_stage2_commands_exhaustive_sigkill_sweep(self) -> None:
-        """D 組：窮盡硬中斷掃描擴充至配對（新建／取代）、捷徑（新建／取代）、觸發（插入／移除）。"""
-        if os.name == "nt":
-            self.skipTest("POSIX SIGKILL test")
-
+    def _run_hard_interrupt_sweep_scenario(
+        self,
+        name: str,
+        setup_fn,
+        *,
+        terminate_import: str,
+        terminate_stmt: str,
+        expected_rc: int,
+        hook_fn_names: Tuple[str, ...],
+        exhaustive: bool,
+    ) -> None:
+        """D52：跨平台共用硬中斷掃描引擎與完整斷言（已提交／未提交／事前白名單／無備份目錄）。"""
         write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
-        exhaustive = os.environ.get("INST01_EXHAUSTIVE_SWEEP") == "1"
+        with tempfile.TemporaryDirectory() as tmp0:
+            r0 = Path(tmp0)
+            h0 = r0 / "home"
+            cli_args0, env0 = setup_fn(r0, h0)
+            cnt_file0 = r0 / "total.txt"
+            counter_code = (
+                "import os, subprocess, sys\n"
+                f"cf = {str(cnt_file0)!r}\n"
+                f"wf = {write_flags}\n"
+                "n = [0]\n"
+                "def _bump():\n"
+                "    n[0] += 1\n"
+                "orig_open = os.open\n"
+                "def w_open(path, flags, *a, **kw):\n"
+                "    if flags & wf:\n"
+                "        _bump()\n"
+                "    return orig_open(path, flags, *a, **kw)\n"
+                "os.open = w_open\n"
+                f"for fn_name in {hook_fn_names!r}:\n"
+                "    orig = getattr(os, fn_name)\n"
+                "    def _mk(o):\n"
+                "        def w(*a, **kw):\n"
+                "            _bump()\n"
+                "            return o(*a, **kw)\n"
+                "        return w\n"
+                "    setattr(os, fn_name, _mk(orig))\n"
+                "orig_sub = subprocess.run\n"
+                "def w_sub(*a, **kw):\n"
+                "    _bump()\n"
+                "    return orig_sub(*a, **kw)\n"
+                "subprocess.run = w_sub\n"
+                f"sys.path.insert(0, {str(INSTALLER_DIR)!r})\n"
+                "import install\n"
+                "rc = install.run_cli(sys.argv[1:])\n"
+                "orig_open_builtin = open\n"
+                "with orig_open_builtin(cf, 'w', encoding='utf-8') as fh: fh.write(str(n[0]))\n"
+                "raise SystemExit(rc)\n"
+            )
+            probe_proc = subprocess.run(
+                [sys.executable, "-c", counter_code, *cli_args0],
+                env=env0,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            self.assertEqual(probe_proc.returncode, 0, f"{name}: {probe_proc.stderr}")
+            total_calls = int(cnt_file0.read_text(encoding="utf-8"))
+            self.assertGreater(total_calls, 0, name)
 
-        def _sweep_scenario(name: str, setup_fn) -> None:
-            # 1) 量測該情境完整執行之狀態變更系統呼叫總數
-            with tempfile.TemporaryDirectory() as tmp0:
-                r0 = Path(tmp0)
-                h0 = r0 / "home"
-                cli_args0, env0 = setup_fn(r0, h0)
-                cnt_file0 = r0 / "total.txt"
-                counter_code = (
-                    "import os, subprocess, sys\n"
-                    f"cf = {str(cnt_file0)!r}\n"
+        targets = list(range(1, total_calls + 1)) if exhaustive else sorted(
+            set(list(range(1, min(8, total_calls + 1))) + list(range(8, total_calls + 1, 5)) + [total_calls])
+        )
+
+        def _run_kill(kill_at: int) -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                home = root / "home"
+                agents = home / ".agents"
+                cli_args, env_map = setup_fn(root, home)
+                before_no_bak = _full_home_tree(home, include_backups=False)
+                before_full = _full_home_tree(home, include_backups=True)
+
+                killer_code = (
+                    f"{terminate_import}\n"
+                    f"target_k = {kill_at}\n"
                     f"wf = {write_flags}\n"
                     "n = [0]\n"
                     "def _bump():\n"
                     "    n[0] += 1\n"
+                    "    if n[0] == target_k:\n"
+                    f"        {terminate_stmt}\n"
                     "orig_open = os.open\n"
                     "def w_open(path, flags, *a, **kw):\n"
                     "    if flags & wf:\n"
                     "        _bump()\n"
                     "    return orig_open(path, flags, *a, **kw)\n"
                     "os.open = w_open\n"
-                    "for fn_name in ('mkdir', 'chmod', 'replace', 'unlink', 'rmdir', 'fsync'):\n"
+                    f"for fn_name in {hook_fn_names!r}:\n"
                     "    orig = getattr(os, fn_name)\n"
                     "    def _mk(o):\n"
                     "        def w(*a, **kw):\n"
@@ -504,114 +588,76 @@ class TestProcessLevelObservability(unittest.TestCase):
                     "subprocess.run = w_sub\n"
                     f"sys.path.insert(0, {str(INSTALLER_DIR)!r})\n"
                     "import install\n"
-                    "rc = install.run_cli(sys.argv[1:])\n"
-                    "orig_open_builtin = open\n"
-                    "with orig_open_builtin(cf, 'w') as fh: fh.write(str(n[0]))\n"
-                    "raise SystemExit(rc)\n"
+                    "raise SystemExit(install.run_cli(sys.argv[1:]))\n"
                 )
-                probe_proc = subprocess.run(
-                    [sys.executable, "-c", counter_code, *cli_args0],
-                    env=env0,
+                proc = subprocess.run(
+                    [sys.executable, "-c", killer_code, *cli_args],
+                    env=env_map,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     check=False,
                 )
-                self.assertEqual(probe_proc.returncode, 0, f"{name}: {probe_proc.stderr.decode('utf-8', 'ignore')}")
-                total_calls = int(cnt_file0.read_text())
+                self.assertEqual(proc.returncode, expected_rc, f"{name} kill_at={kill_at} rc={proc.returncode}")
 
-            targets = list(range(1, total_calls + 1)) if exhaustive else sorted(
-                set(list(range(1, min(8, total_calls + 1))) + list(range(8, total_calls + 1, 5)) + [total_calls])
-            )
+                tx_file = agents / "backups" / "active_transaction.json"
+                tx_logs = list((agents / "backups").glob("installer-*/tx.log")) if (agents / "backups").is_dir() else []
+                tx_state = None
+                if tx_file.is_file():
+                    try:
+                        tx_state = json.loads(tx_file.read_text(encoding="utf-8")).get("state")
+                    except Exception:
+                        tx_state = None
+                is_committed = (tx_state == "committed") or any(
+                    "committed" in p.read_text(encoding="utf-8", errors="ignore") for p in tx_logs
+                )
+                is_uncommitted = tx_file.is_file() and tx_state not in ("committed", "rolled_back")
 
-            def _run_kill(kill_at: int) -> None:
-                with tempfile.TemporaryDirectory() as tmp:
-                    root = Path(tmp)
-                    home = root / "home"
-                    agents = home / ".agents"
-                    cli_args, env_map = setup_fn(root, home)
-                    before_no_bak = _full_home_tree(home, include_backups=False)
-                    before_full = _full_home_tree(home, include_backups=True)
-
-                    killer_code = (
-                        "import os, signal, subprocess, sys\n"
-                        f"target_k = {kill_at}\n"
-                        f"wf = {write_flags}\n"
-                        "n = [0]\n"
-                        "def _bump():\n"
-                        "    n[0] += 1\n"
-                        "    if n[0] == target_k:\n"
-                        "        os.kill(os.getpid(), signal.SIGKILL)\n"
-                        "orig_open = os.open\n"
-                        "def w_open(path, flags, *a, **kw):\n"
-                        "    if flags & wf:\n"
-                        "        _bump()\n"
-                        "    return orig_open(path, flags, *a, **kw)\n"
-                        "os.open = w_open\n"
-                        "for fn_name in ('mkdir', 'chmod', 'replace', 'unlink', 'rmdir', 'fsync'):\n"
-                        "    orig = getattr(os, fn_name)\n"
-                        "    def _mk(o):\n"
-                        "        def w(*a, **kw):\n"
-                        "            _bump()\n"
-                        "            return o(*a, **kw)\n"
-                        "        return w\n"
-                        "    setattr(os, fn_name, _mk(orig))\n"
-                        "orig_sub = subprocess.run\n"
-                        "def w_sub(*a, **kw):\n"
-                        "    _bump()\n"
-                        "    return orig_sub(*a, **kw)\n"
-                        "subprocess.run = w_sub\n"
-                        f"sys.path.insert(0, {str(INSTALLER_DIR)!r})\n"
-                        "import install\n"
-                        "raise SystemExit(install.run_cli(sys.argv[1:]))\n"
-                    )
-                    proc = subprocess.run(
-                        [sys.executable, "-c", killer_code, *cli_args],
+                if is_uncommitted or is_committed:
+                    restored = subprocess.run(
+                        [sys.executable, str(INSTALLER_DIR / "install.py"), "restore", "--apply", "--home-dir", str(home)],
                         env=env_map,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         check=False,
                     )
-                    self.assertEqual(proc.returncode, -signal.SIGKILL, f"{name} kill_at={kill_at}")
+                    self.assertEqual(restored.returncode, 0, f"{name} kill_at={kill_at}: {restored.stdout}{restored.stderr}")
+                    self.assertEqual(_full_home_tree(home, include_backups=False), before_no_bak, f"{name} kill_at={kill_at}")
+                else:
+                    after_full = _full_home_tree(home, include_backups=True)
+                    for rel, val in before_full.items():
+                        self.assertEqual(after_full.get(rel), val, f"{name} kill_at={kill_at} 改動既有路徑 {rel}")
+                    for rel in set(after_full) - set(before_full):
+                        self.assertTrue(_is_allowed_pre_tx_diff_rel(rel, home), f"{name} kill_at={kill_at} 允許清單外差異: {rel}")
 
-                    tx_file = agents / "backups" / "active_transaction.json"
-                    tx_logs = list((agents / "backups").glob("installer-*/tx.log"))
-                    tx_state = None
-                    if tx_file.is_file():
-                        try:
-                            tx_state = json.loads(tx_file.read_text(encoding="utf-8")).get("state")
-                        except Exception:
-                            tx_state = None
-                    is_committed = (tx_state == "committed") or any(
-                        "committed" in p.read_text(encoding="utf-8", errors="ignore") for p in tx_logs
-                    )
-                    is_uncommitted = tx_file.is_file() and tx_state not in ("committed", "rolled_back")
+        t0 = time.monotonic()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            futs = [pool.submit(_run_kill, k) for k in targets]
+            for fut in futs:
+                fut.result()
+        elapsed = time.monotonic() - t0
+        if exhaustive:
+            print(f"[EXHAUSTIVE_SWEEP:{name}] total_calls={total_calls} swept={len(targets)} elapsed={elapsed:.2f}s", flush=True)
 
-                    if is_uncommitted or is_committed:
-                        restored = subprocess.run(
-                            [sys.executable, str(INSTALLER_DIR / "install.py"), "restore", "--apply", "--home-dir", str(home)],
-                            env=env_map,
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE,
-                            text=True,
-                            check=False,
-                        )
-                        self.assertEqual(restored.returncode, 0, f"{name} kill_at={kill_at}: {restored.stdout}{restored.stderr}")
-                        self.assertEqual(_full_home_tree(home, include_backups=False), before_no_bak, f"{name} kill_at={kill_at}")
-                    else:
-                        after_full = _full_home_tree(home, include_backups=True)
-                        for rel, val in before_full.items():
-                            self.assertEqual(after_full.get(rel), val, f"{name} kill_at={kill_at} 改動既有路徑 {rel}")
-                        for rel in set(after_full) - set(before_full):
-                            self.assertTrue(_is_allowed_pre_tx_diff_rel(rel, home), f"{name} kill_at={kill_at} 允許清單外差異: {rel}")
+    def test_stage2_commands_exhaustive_sigkill_sweep(self) -> None:
+        """D 組：窮盡硬中斷掃描擴充至配對（新建／取代）、捷徑（新建／取代）、觸發（插入／移除）。"""
+        if os.name == "nt":
+            self.skipTest("POSIX SIGKILL test")
 
-            t0 = time.monotonic()
-            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-                futs = [pool.submit(_run_kill, k) for k in targets]
-                for fut in futs:
-                    fut.result()
-            elapsed = time.monotonic() - t0
-            if exhaustive:
-                print(f"[EXHAUSTIVE_SWEEP:{name}] total_calls={total_calls} swept={len(targets)} elapsed={elapsed:.2f}s", flush=True)
+        exhaustive = os.environ.get("INST01_EXHAUSTIVE_SWEEP") == "1"
+
+        def _sweep_scenario(name: str, setup_fn) -> None:
+            self._run_hard_interrupt_sweep_scenario(
+                name,
+                setup_fn,
+                terminate_import="import os, signal, subprocess, sys",
+                terminate_stmt="os.kill(os.getpid(), signal.SIGKILL)",
+                expected_rc=-signal.SIGKILL,
+                hook_fn_names=("mkdir", "chmod", "replace", "unlink", "rmdir", "fsync"),
+                exhaustive=exhaustive,
+            )
 
         def _setup_pair(replace: bool):
             def _fn(root: Path, home: Path):
@@ -850,11 +896,10 @@ class TestProcessLevelObservability(unittest.TestCase):
                     self.assertNotIn(forbidden, scan_blob, f"scenario={scenario} 洩漏 {forbidden}")
 
     def test_d50_windows_hard_interrupt_terminate_process_sweep(self) -> None:
-        """D50：Windows 版硬中斷掃描（TerminateProcess 立即終止，涵蓋更新、配對新建、捷徑新建、觸發插入、修復 Windows 型夾具）。"""
+        """D50/D52：Windows 版硬中斷掃描（TerminateProcess 立即終止，共用平台無關掃描引擎）。"""
         if os.name != "nt":
             self.skipTest("Windows TerminateProcess test")
 
-        write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
         exhaustive = os.environ.get("INST01_EXHAUSTIVE_SWEEP") == "1"
 
         def _base_win_env(home: Path, bdir: Optional[Path] = None) -> Dict[str, str]:
@@ -871,132 +916,6 @@ class TestProcessLevelObservability(unittest.TestCase):
             env["INST01_DISABLE_CLAUDE_CLI"] = "1"
             return env
 
-        def _sweep_win(sc_name: str, setup_fn) -> None:
-            with tempfile.TemporaryDirectory() as tmp0:
-                r0 = Path(tmp0)
-                h0 = r0 / "home"
-                cli_args0, env0 = setup_fn(r0, h0)
-                cnt_file0 = r0 / "total.txt"
-                counter_code = (
-                    "import os, subprocess, sys\n"
-                    f"cf = {str(cnt_file0)!r}\n"
-                    f"wf = {write_flags}\n"
-                    "n = [0]\n"
-                    "def _bump():\n"
-                    "    n[0] += 1\n"
-                    "orig_open = os.open\n"
-                    "def w_open(path, flags, *a, **kw):\n"
-                    "    if flags & wf:\n"
-                    "        _bump()\n"
-                    "    return orig_open(path, flags, *a, **kw)\n"
-                    "os.open = w_open\n"
-                    "for fn_name in ('mkdir', 'chmod', 'replace', 'unlink', 'rmdir'):\n"
-                    "    orig = getattr(os, fn_name)\n"
-                    "    def _mk(o):\n"
-                    "        def w(*a, **kw):\n"
-                    "            _bump()\n"
-                    "            return o(*a, **kw)\n"
-                    "        return w\n"
-                    "    setattr(os, fn_name, _mk(orig))\n"
-                    "orig_sub = subprocess.run\n"
-                    "def w_sub(*a, **kw):\n"
-                    "    _bump()\n"
-                    "    return orig_sub(*a, **kw)\n"
-                    "subprocess.run = w_sub\n"
-                    f"sys.path.insert(0, {str(INSTALLER_DIR)!r})\n"
-                    "import install\n"
-                    "rc = install.run_cli(sys.argv[1:])\n"
-                    "orig_open_builtin = open\n"
-                    "with orig_open_builtin(cf, 'w', encoding='utf-8') as fh: fh.write(str(n[0]))\n"
-                    "raise SystemExit(rc)\n"
-                )
-                probe_proc = subprocess.run(
-                    [sys.executable, "-c", counter_code, *cli_args0],
-                    env=env0,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    check=False,
-                )
-                self.assertEqual(probe_proc.returncode, 0, f"{sc_name}: {probe_proc.stderr}")
-                total_calls = int(cnt_file0.read_text(encoding="utf-8"))
-                self.assertGreater(total_calls, 2)
-
-            if exhaustive:
-                targets = list(range(1, total_calls + 1))
-            else:
-                pts = {1, 2, max(1, total_calls // 4), max(1, total_calls // 2), max(1, (3 * total_calls) // 4), max(1, total_calls - 1), total_calls}
-                targets = sorted(pts)
-
-            def _run_kill(kill_at: int) -> None:
-                with tempfile.TemporaryDirectory() as tmp:
-                    r = Path(tmp)
-                    home = r / "home"
-                    cli_args, env = setup_fn(r, home)
-                    before_tree_no_bak = _full_home_tree(home, include_backups=False)
-                    agents = home / ".agents"
-
-                    kill_code = (
-                        "import ctypes, os, subprocess, sys\n"
-                        f"kill_at = {kill_at}\n"
-                        f"wf = {write_flags}\n"
-                        "n = [0]\n"
-                        "def _bump():\n"
-                        "    n[0] += 1\n"
-                        "    if n[0] == kill_at:\n"
-                        "        k32 = ctypes.windll.kernel32\n"
-                        "        k32.TerminateProcess(k32.GetCurrentProcess(), 137)\n"
-                        "orig_open = os.open\n"
-                        "def w_open(path, flags, *a, **kw):\n"
-                        "    if flags & wf:\n"
-                        "        _bump()\n"
-                        "    return orig_open(path, flags, *a, **kw)\n"
-                        "os.open = w_open\n"
-                        "for fn_name in ('mkdir', 'chmod', 'replace', 'unlink', 'rmdir'):\n"
-                        "    orig = getattr(os, fn_name)\n"
-                        "    def _mk(o):\n"
-                        "        def w(*a, **kw):\n"
-                        "            _bump()\n"
-                        "            return o(*a, **kw)\n"
-                        "        return w\n"
-                        "    setattr(os, fn_name, _mk(orig))\n"
-                        "orig_sub = subprocess.run\n"
-                        "def w_sub(*a, **kw):\n"
-                        "    _bump()\n"
-                        "    return orig_sub(*a, **kw)\n"
-                        "subprocess.run = w_sub\n"
-                        f"sys.path.insert(0, {str(INSTALLER_DIR)!r})\n"
-                        "import install\n"
-                        "raise SystemExit(install.run_cli(sys.argv[1:]))\n"
-                    )
-                    proc = subprocess.run(
-                        [sys.executable, "-c", kill_code, *cli_args],
-                        env=env,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        check=False,
-                    )
-                    self.assertEqual(proc.returncode, 137, f"{sc_name} kill_at={kill_at} rc={proc.returncode}")
-                    bdirs = sorted((agents / "backups").glob("installer-*")) if (agents / "backups").is_dir() else []
-                    if bdirs:
-                        restored = subprocess.run(
-                            [sys.executable, str(INSTALLER_DIR / "install.py"), "restore", "--apply", "--home-dir", str(home), "--backup-dir", str(bdirs[0])],
-                            env=env,
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE,
-                            text=True,
-                            encoding="utf-8",
-                            errors="replace",
-                            check=False,
-                        )
-                        self.assertEqual(restored.returncode, 0, f"{sc_name} kill_at={kill_at}: {restored.stdout} {restored.stderr}")
-                    self.assertEqual(_full_home_tree(home, include_backups=False), before_tree_no_bak, f"{sc_name} kill_at={kill_at} 還原應一致")
-
-            for k in targets:
-                _run_kill(k)
-
         srv, port = _start_health_server()
         try:
             def _setup_update(r: Path, home: Path):
@@ -1009,8 +928,7 @@ class TestProcessLevelObservability(unittest.TestCase):
                 (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text(mgr_code, encoding="utf-8")
                 bdir = r / "bin"
                 bdir.mkdir()
-                uv_cmd = bdir / "uv.cmd"
-                uv_cmd.write_text(f'@echo off\r\n"{sys.executable}" %3 %4 %5 %6 %7 %8 %9\r\n', encoding="utf-8")
+                (bdir / "uv.cmd").write_text(f'@echo off\r\n"{sys.executable}" %3 %4 %5 %6 %7 %8 %9\r\n', encoding="utf-8")
                 payload = _make_payload(r, version="1.3.0", mgr_script=mgr_code)
                 return ["update", "--apply", "--home-dir", str(home), "--payload", str(payload), "--port", str(port)], _base_win_env(home, bdir)
 
@@ -1024,10 +942,11 @@ class TestProcessLevelObservability(unittest.TestCase):
                 return ["pair", "--apply", "--generate-key", "--group", "win_grp", "--home-dir", str(home)], _base_win_env(home, bdir)
 
             def _setup_shim(r: Path, home: Path):
-                home.mkdir(parents=True, exist_ok=True)
+                (home / ".agents").mkdir(parents=True, exist_ok=True)
                 return ["shim", "--apply", "--home-dir", str(home), "--platform", "win32"], _base_win_env(home)
 
             def _setup_trigger(r: Path, home: Path):
+                (home / ".agents").mkdir(parents=True, exist_ok=True)
                 (home / ".claude").mkdir(parents=True, exist_ok=True)
                 (home / ".claude" / "CLAUDE.md").write_text("# user\r\n", encoding="utf-8")
                 return ["trigger", "--apply", "--home-dir", str(home)], _base_win_env(home)
@@ -1052,7 +971,97 @@ class TestProcessLevelObservability(unittest.TestCase):
                 ("win_trigger_insert", _setup_trigger),
                 ("win_repair_clients", _setup_repair_win),
             ):
-                _sweep_win(sc_name, fn)
+                self._run_hard_interrupt_sweep_scenario(
+                    sc_name,
+                    fn,
+                    terminate_import="import ctypes, os, subprocess, sys",
+                    terminate_stmt="k32 = ctypes.windll.kernel32; k32.TerminateProcess(k32.GetCurrentProcess(), 137)",
+                    expected_rc=137,
+                    hook_fn_names=("mkdir", "chmod", "replace", "unlink", "rmdir"),
+                    exhaustive=exhaustive,
+                )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_d52_shared_sweep_logic_simulated_windows_termination_on_macos(self) -> None:
+        """D52：於 macOS 以立即終止 os._exit(137) 模擬 Windows 終止機制，驗證共用掃描流程與五情境斷言。"""
+        if os.name == "nt":
+            self.skipTest("macOS/POSIX simulation of Windows termination flow")
+
+        srv, port = _start_health_server()
+        try:
+            def _env_for(home: Path, bdir: Optional[Path] = None) -> Dict[str, str]:
+                p = f"{bdir}:/usr/bin:/bin" if bdir else "/usr/bin:/bin"
+                return {"HOME": str(home), "PATH": p, "INST01_DISABLE_CLAUDE_CLI": "1"}
+
+            def _setup_update(r: Path, home: Path):
+                agents = home / ".agents"
+                (agents / "scripts").mkdir(parents=True)
+                (agents / "security").mkdir(parents=True)
+                (agents / "security" / "mcp_proxy.token").write_text(("12" * 32) + "\n", encoding="utf-8")
+                mgr_code = "#!/usr/bin/env python3\nimport json\nprint(json.dumps({'ok': True, 'installed': True, 'pid_running': True}))\n"
+                (agents / "scripts" / "memory_mcp_proxy.py").write_text('PROXY_VERSION = "1.2.0"\n', encoding="utf-8")
+                (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text(mgr_code, encoding="utf-8")
+                bdir = r / "bin"
+                bdir.mkdir()
+                uv_w = bdir / "uv"
+                uv_w.write_text("#!/bin/sh\nshift 2\nexec python3 \"$@\"\n", encoding="utf-8")
+                uv_w.chmod(0o755)
+                (bdir / "python3").symlink_to(sys.executable)
+                payload = _make_payload(r, version="1.3.0", mgr_script=mgr_code)
+                return ["update", "--apply", "--home-dir", str(home), "--payload", str(payload), "--port", str(port)], _env_for(home, bdir)
+
+            def _setup_pair(r: Path, home: Path):
+                agents = home / ".agents"
+                (agents / "scripts").mkdir(parents=True)
+                (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text("print('{}')\n", encoding="utf-8")
+                bdir = r / "bin"
+                bdir.mkdir()
+                uv_w = bdir / "uv"
+                uv_w.write_text("#!/bin/sh\nprintf '{\"ok\": true}\\n'\n", encoding="utf-8")
+                uv_w.chmod(0o755)
+                return ["pair", "--apply", "--generate-key", "--group", "sim_grp", "--home-dir", str(home)], _env_for(home, bdir)
+
+            def _setup_shim(r: Path, home: Path):
+                (home / ".agents").mkdir(parents=True, exist_ok=True)
+                return ["shim", "--apply", "--home-dir", str(home), "--platform", "win32"], _env_for(home)
+
+            def _setup_trigger(r: Path, home: Path):
+                (home / ".agents").mkdir(parents=True, exist_ok=True)
+                (home / ".claude").mkdir(parents=True, exist_ok=True)
+                (home / ".claude" / "CLAUDE.md").write_text("# user\r\n", encoding="utf-8")
+                return ["trigger", "--apply", "--home-dir", str(home)], _env_for(home)
+
+            def _setup_repair_win(r: Path, home: Path):
+                agents = home / ".agents"
+                (agents / "security").mkdir(parents=True, exist_ok=True)
+                (agents / "security" / "mcp_proxy.token").write_text(("34" * 32) + "\n", encoding="utf-8")
+                (home / ".claude.json").write_text('{"numStartups": 1}\r\n', encoding="utf-8")
+                (home / ".codex").mkdir(parents=True)
+                (home / ".codex" / "config.toml").write_text('model = "gpt-5"\r\n', encoding="utf-8")
+                (home / ".gemini").mkdir(parents=True)
+                (home / ".gemini" / "settings.json").write_text('{"theme": "dark"}\r\n', encoding="utf-8")
+                (home / ".gemini" / "config").mkdir(parents=True)
+                (home / ".gemini" / "config" / "mcp_config.json").write_text('{"mcpServers": {}}\r\n', encoding="utf-8")
+                return ["repair", "--apply", "--home-dir", str(home)], _env_for(home)
+
+            for sc_name, fn in (
+                ("sim_win_update", _setup_update),
+                ("sim_win_pair_new_key", _setup_pair),
+                ("sim_win_shim_new", _setup_shim),
+                ("sim_win_trigger_insert", _setup_trigger),
+                ("sim_win_repair_clients", _setup_repair_win),
+            ):
+                self._run_hard_interrupt_sweep_scenario(
+                    sc_name,
+                    fn,
+                    terminate_import="import os, subprocess, sys",
+                    terminate_stmt="os._exit(137)",
+                    expected_rc=137,
+                    hook_fn_names=("mkdir", "chmod", "replace", "unlink", "rmdir"),
+                    exhaustive=False,
+                )
         finally:
             srv.shutdown()
             srv.server_close()
