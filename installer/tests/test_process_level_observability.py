@@ -26,6 +26,10 @@ def _full_home_tree(home: Path, *, include_backups: bool = True) -> Dict[str, Tu
         rel = p.relative_to(home).as_posix()
         if not include_backups and (rel == ".agents/backups" or rel.startswith(".agents/backups/")):
             continue
+        # Windows 隔離家目錄下外部 CLI（如 claude / pwsh）執行期間會自動建立 AppData 執行期目錄，
+        # 非本工具寫入目標；其餘家目錄所有檔案與目錄仍須逐項完全一致。
+        if not include_backups and os.name == "nt" and (rel == "AppData" or rel.startswith("AppData/")):
+            continue
         st = p.lstat()
         perm = st.st_mode & 0o777
         if p.is_symlink():

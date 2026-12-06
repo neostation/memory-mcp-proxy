@@ -1390,8 +1390,11 @@ class TestStage3Clients(unittest.TestCase):
             unfixable = clients_mod.load_unfixable_acl_paths(agents)
             self.assertIn(str(gem_cfg), unfixable)
 
-            # 在 POSIX 環境下模擬未手動修復但 unfixable 記錄存在之狀態（chmod 0o644 觸發 permission_too_open）
-            gem_cfg.chmod(0o644)
+            # 模擬未手動修復但 unfixable 記錄存在之狀態（觸發 permission_too_open）
+            if os.name != "nt":
+                gem_cfg.chmod(0o644)
+            else:
+                subprocess.run(["icacls", str(gem_cfg), "/grant", "*S-1-1-0:R"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             env_after = probe_environment(
                 home_dir=home,
                 agents_home=agents,
@@ -1404,8 +1407,11 @@ class TestStage3Clients(unittest.TestCase):
             plan_auto = build_plan(env_after, mode="auto", agents_home=agents, home_dir=home)
             self.assertEqual(plan_auto["effective_mode"], "ok_with_warnings")
 
-            # 若使用者手動修復權限（chmod 0o600），probe_environment 自動恢復推薦 ok
-            gem_cfg.chmod(0o600)
+            # 若使用者手動修復權限（POSIX chmod 0o600 / Windows 收緊 ACL），probe_environment 自動恢復推薦 ok
+            if os.name != "nt":
+                gem_cfg.chmod(0o600)
+            else:
+                clients_mod._inspect_and_tighten_windows_acl(gem_cfg, acl_runner=clients_mod._default_acl_runner)
             env_fixed = probe_environment(
                 home_dir=home,
                 agents_home=agents,
@@ -1450,7 +1456,22 @@ class TestStage3Clients(unittest.TestCase):
             gem_cfg = home / ".gemini" / "settings.json"
             gem_cfg.write_text('{"theme":"dark"}\n', encoding="utf-8")
 
-            codex_cfg.chmod(0o000)
+            locker_proc = None
+            if os.name != "nt":
+                codex_cfg.chmod(0o000)
+            else:
+                locker_proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import ctypes, sys, time; h = ctypes.windll.kernel32.CreateFileW(sys.argv[1], 0xC0000000, 0, None, 3, 0x80, None); print(h, flush=True); time.sleep(30)",
+                        str(codex_cfg),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                locker_proc.stdout.readline()
             try:
                 env = probe_environment(
                     home_dir=home,
@@ -1468,7 +1489,11 @@ class TestStage3Clients(unittest.TestCase):
                 self.assertEqual(res["clients"]["results"]["codex_mcp"], "indeterminate")
                 self.assertEqual(res["clients"]["results"]["gemini_mcp"], "wired")
             finally:
-                codex_cfg.chmod(0o644)
+                if locker_proc is not None:
+                    locker_proc.terminate()
+                    locker_proc.wait(timeout=5)
+                else:
+                    codex_cfg.chmod(0o644)
 
             # 事前備份階段失敗（第一筆破壞性寫入前）-> 必回 exit_code=1，絕不回 exit_code=3
             (home / ".gemini" / "settings.json").write_text('{"theme":"dark"}\n', encoding="utf-8")
