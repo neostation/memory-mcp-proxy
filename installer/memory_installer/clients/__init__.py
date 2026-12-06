@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hmac
 import json
 import os
@@ -645,20 +646,43 @@ def _resolve_windows_owner_sid(acl_runner: Callable[[Sequence[str]], subprocess.
 
 
 def _build_acl_sid_query_cmd(target: Path) -> List[str]:
-    """以 PowerShell Get-Acl 取得包含 SecurityIdentifier（SID）與擁有者 SID 之 JSON，與系統顯示語系無關。"""
+    """以 PowerShell Get-Acl 取得包含 SecurityIdentifier（SID）、是否可解析名稱（Mapped）與擁有者 SID 之 JSON，與系統顯示語系無關。"""
     ps_bin = "pwsh" if shutil.which("pwsh") else "powershell"
     escaped = str(target).replace("'", "''")
     script = (
         f"$a = Get-Acl -LiteralPath '{escaped}'; "
-        "$owner = $a.Owner; "
-        "try { $ownerSid = ([System.Security.Principal.NTAccount]$owner).Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { $ownerSid = $null }; "
+        "try { $ownerSid = $a.GetOwner([System.Security.Principal.SecurityIdentifier]).Value } "
+        "catch { try { $ownerSid = ([System.Security.Principal.NTAccount]$a.Owner).Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { $ownerSid = $null } }; "
         "$entries = @($a.Access | ForEach-Object { "
         "try { $sid = $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { $sid = $null }; "
-        "[PSCustomObject]@{ Sid = $sid; Type = $_.AccessControlType.ToString(); Rights = $_.FileSystemRights.ToString() } "
+        "$mapped = $true; "
+        "if ($sid) { try { $null = ([System.Security.Principal.SecurityIdentifier]$sid).Translate([System.Security.Principal.NTAccount]) } catch { $mapped = $false } }; "
+        "[PSCustomObject]@{ Sid = $sid; Mapped = $mapped; Type = $_.AccessControlType.ToString(); Rights = $_.FileSystemRights.ToString() } "
         "}); "
         "[PSCustomObject]@{ OwnerSid = $ownerSid; Entries = $entries } | ConvertTo-Json -Depth 4 -Compress"
     )
     return [ps_bin, "-NoProfile", "-Command", script]
+
+
+def _build_acl_remove_sid_cmd(target: Path, sid_str: str) -> List[str]:
+    """D68：透過 .NET FileSecurity 以 SecurityIdentifier 物件直接移除指定主體之明確 Allow 規則（不經名稱解析）。"""
+    ps_bin = "pwsh" if shutil.which("pwsh") else "powershell"
+    escaped = str(target).replace("'", "''")
+    sid_clean = sid_str.strip().upper()
+    if not sid_clean.startswith("S-1-"):
+        raise ValueError(f"無效的 SID: {sid_str}")
+    script = (
+        f"$p = '{escaped}'; "
+        f"$sid = New-Object System.Security.Principal.SecurityIdentifier('{sid_clean}'); "
+        "$acl = Get-Acl -LiteralPath $p; "
+        "$rules = @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]) "
+        "| Where-Object { $_.IdentityReference -eq $sid -and $_.AccessControlType -eq [System.Security.AccessControlType]::Allow }); "
+        "if ($rules.Count -eq 0) { exit 4 }; "
+        "foreach ($r in $rules) { [void]$acl.RemoveAccessRuleSpecific($r) }; "
+        "Set-Acl -LiteralPath $p -AclObject $acl"
+    )
+    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    return [ps_bin, "-NoProfile", "-EncodedCommand", encoded]
 
 
 def _classify_windows_acl_sids_detailed(
@@ -727,7 +751,7 @@ def _classify_windows_acl_sids_detailed(
                 allowed_cats.append("owner")
             allowed_counts["owner"] = allowed_counts.get("owner", 0) + 1
         else:
-            cat = _categorize_excess_sid(sid_u)
+            cat = "unmapped_sid" if item.get("Mapped") is False else _categorize_excess_sid(sid_u)
             if cat not in broad_cats:
                 broad_cats.append(cat)
             excess_counts[cat] = excess_counts.get(cat, 0) + 1
@@ -964,10 +988,10 @@ def _inspect_and_tighten_windows_acl(
             diagnostics=diagnostics, fail_reason="轉換繼承後偵測到空存取控制清單或無法解析識別碼", categories=allowed_cats + broad_cats,
         )
 
-    # D66 步驟 5：依最新查詢結果對每個非允許主體逐一移除授權規則；若主體已不存在則不視為錯誤
+    # D66/D68 步驟 5：依最新查詢結果對每個非允許主體透過 SecurityIdentifier 物件逐一移除授權規則（不經名稱解析）；若主體已不存在則不視為錯誤
     excess_sids = _extract_excess_allow_sids(mid_proc.stdout or "", current_user_sid=current_user_sid)
     for esid in excess_sids:
-        rm_proc, rm_diag = _run_acl_with_diag(acl_runner, "icacls_remove", ["icacls", str(target), "/remove:g", f"*{esid}"])
+        rm_proc, rm_diag = _run_acl_with_diag(acl_runner, "ps_remove_sid", _build_acl_remove_sid_cmd(target, esid))
         if rm_proc is None:
             diagnostics.append(rm_diag)
             return _failsafe_restore_windows_acl(

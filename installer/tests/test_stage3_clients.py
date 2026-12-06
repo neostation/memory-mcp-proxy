@@ -1335,7 +1335,7 @@ class TestStage3Clients(unittest.TestCase):
                 (runner_get_acl_fail, ["whoami", "get_acl_query"]),
                 (runner_icacls_missing, ["whoami", "get_acl_query", "icacls_grant", "restore_acl_sddl", "get_acl_restore_verify"]),
                 (runner_icacls_nonzero, ["whoami", "get_acl_query", "icacls_grant", "restore_acl_sddl", "get_acl_restore_verify"]),
-                (runner_verify_still_broad, ["whoami", "get_acl_query", "icacls_grant", "icacls_inheritance_copy", "get_acl_after_inheritance", "icacls_remove", "get_acl_verify", "restore_acl_sddl", "get_acl_restore_verify"]),
+                (runner_verify_still_broad, ["whoami", "get_acl_query", "icacls_grant", "icacls_inheritance_copy", "get_acl_after_inheritance", "ps_remove_sid", "get_acl_verify", "restore_acl_sddl", "get_acl_restore_verify"]),
             ]:
                 res = clients_mod._inspect_and_tighten_windows_acl(target_sample, acl_runner=fn)
                 self.assertEqual(res["status"], "unverified")
@@ -1548,19 +1548,31 @@ class TestStage3Clients(unittest.TestCase):
                 ], ["*S-1-5-21-8888"]),
             ]
 
+            import base64 as _b64, re as _re
+
+            def _extract_ps_remove_sid(args):
+                if "-EncodedCommand" in args:
+                    raw = _b64.b64decode(args[args.index("-EncodedCommand") + 1]).decode("utf-16le")
+                    if "RemoveAccessRuleSpecific" in raw:
+                        m = _re.search(r"SecurityIdentifier\('([^']+)'\)", raw)
+                        return m.group(1).upper() if m else None
+                return None
+
             for cname, initial_entries, expected_removes in cases:
-                state = {"inh_done": False, "removed": set(), "icacls_calls": []}
+                state = {"inh_done": False, "removed": set(), "icacls_calls": [], "ps_removes": []}
 
                 def runner(args, _entries=initial_entries, _st=state):
                     if args[0] == "whoami":
                         return subprocess.CompletedProcess(args, 0, '"主機\\使用者","S-1-5-21-1000"\n', "")
+                    ps_sid = _extract_ps_remove_sid(args)
+                    if ps_sid:
+                        _st["ps_removes"].append(f"*{ps_sid}")
+                        _st["removed"].add(ps_sid)
+                        return subprocess.CompletedProcess(args, 0, "ok\n", "")
                     if args[0] == "icacls":
                         _st["icacls_calls"].append(list(args))
                         if "/inheritance:d" in args:
                             _st["inh_done"] = True
-                        elif "/remove:g" in args:
-                            idx = args.index("/remove:g")
-                            _st["removed"].add(args[idx + 1].lstrip("*").upper())
                         return subprocess.CompletedProcess(args, 0, "ok\n", "")
                     if not _st["inh_done"]:
                         return subprocess.CompletedProcess(args, 0, json.dumps({
@@ -1581,12 +1593,12 @@ class TestStage3Clients(unittest.TestCase):
                 self.assertTrue(res["tightened"])
                 all_args = [a for call in state["icacls_calls"] for a in call]
                 self.assertIn("/inheritance:d", all_args)
-                self.assertIn("/remove:g", all_args)
                 self.assertIn("/grant:r", all_args)
+                self.assertNotIn("/remove:g", all_args)
                 for rem in expected_removes:
-                    self.assertIn(rem, all_args, cname)
+                    self.assertIn(rem, state["ps_removes"], cname)
                 if cname == "deny_plus_excess_allow":
-                    self.assertNotIn("*S-1-1-0", all_args)
+                    self.assertNotIn("*S-1-1-0", state["ps_removes"])
 
             # (e) 已私有：不得呼叫 icacls
             icacls_called = {"flag": False}
@@ -1732,8 +1744,19 @@ class TestStage3Clients(unittest.TestCase):
                     icacls_called = {"count": 0}
 
                     def sim_runner(args, _aces=aces, _mode=inh_mode, _cnt=icacls_called):
+                        import base64 as _b64, re as _re
                         if args[:2] == ["whoami", "/user"]:
                             return subprocess.CompletedProcess(args, 0, f'"HOST\\User","{owner_sid}"\n', "")
+                        if "-EncodedCommand" in args:
+                            raw = _b64.b64decode(args[args.index("-EncodedCommand") + 1]).decode("utf-16le")
+                            if "RemoveAccessRuleSpecific" in raw:
+                                m = _re.search(r"SecurityIdentifier\('([^']+)'\)", raw)
+                                target_sid = m.group(1).upper() if m else ""
+                                matched = [a for a in _aces if a["Source"] == "explicit" and a["Type"] == "Allow" and a["Sid"].upper() == target_sid]
+                                if not matched:
+                                    return subprocess.CompletedProcess(args, 4, "", "principal not found")
+                                _aces[:] = [a for a in _aces if not (a["Source"] == "explicit" and a["Type"] == "Allow" and a["Sid"].upper() == target_sid)]
+                                return subprocess.CompletedProcess(args, 0, "processed\n", "")
                         if args[0] == "icacls":
                             _cnt["count"] += 1
                             if ("/inheritance:r" in args or "/inheritance:d" in args) and len(args) == 3:
@@ -1790,16 +1813,18 @@ class TestStage3Clients(unittest.TestCase):
             race_state = {"first_remove_called": False}
 
             def race_runner(args):
+                import base64 as _b64
                 if args[:2] == ["whoami", "/user"]:
                     return subprocess.CompletedProcess(args, 0, f'"HOST\\User","{owner_sid}"\n', "")
+                if "-EncodedCommand" in args:
+                    raw = _b64.b64decode(args[args.index("-EncodedCommand") + 1]).decode("utf-16le")
+                    if "RemoveAccessRuleSpecific" in raw:
+                        race_aces[:] = [a for a in race_aces if a["Sid"] != "S-1-1-0"]
+                        race_state["first_remove_called"] = True
+                        return subprocess.CompletedProcess(args, 4, "", "not found")
                 if args[0] == "icacls":
                     if "/inheritance:d" in args:
                         return subprocess.CompletedProcess(args, 0, "ok\n", "")
-                    if "/remove:g" in args:
-                        # 模擬外部同時移除了 S-1-1-0 導致此次 /remove:g 回傳 1
-                        race_aces[:] = [a for a in race_aces if a["Sid"] != "S-1-1-0"]
-                        race_state["first_remove_called"] = True
-                        return subprocess.CompletedProcess(args, 1, "", "not found")
                     if "/grant:r" in args:
                         return subprocess.CompletedProcess(args, 0, "ok\n", "")
                 return subprocess.CompletedProcess(
@@ -1815,6 +1840,7 @@ class TestStage3Clients(unittest.TestCase):
 
     def test_d67_stateful_acl_with_access_check_failsafe_restore_and_escalation(self) -> None:
         """D67：模擬器驗證每步存取權不遺失、/inheritance:d 不會誤觸刪除語意、每步失敗皆立即還原且還原失敗升為結束碼 3。"""
+        import base64 as _b64, re as _re
         import memory_installer.clients as clients_mod
         from memory_installer.apply import execute_apply
         from memory_installer.plan import build_plan
@@ -1854,6 +1880,13 @@ class TestStage3Clients(unittest.TestCase):
                     return subprocess.CompletedProcess(args, 0, "restored\n", "")
                 if ".Sddl" in cmd_str:
                     return subprocess.CompletedProcess(args, 0, "O:OWNER_SDDL", "")
+                if "-EncodedCommand" in args:
+                    raw = _b64.b64decode(args[args.index("-EncodedCommand") + 1]).decode("utf-16le")
+                    if "RemoveAccessRuleSpecific" in raw:
+                        m = _re.search(r"SecurityIdentifier\('([^']+)'\)", raw)
+                        tsid = m.group(1).upper() if m else ""
+                        _aces[:] = [a for a in _aces if not (a["Source"] == "explicit" and a["Type"] == "Allow" and a["Sid"].upper() == tsid)]
+                        return subprocess.CompletedProcess(args, 0, "ok\n", "")
                 if args[0] == "icacls":
                     _cmds.append(list(args))
                     if "/inheritance:r" in args:
@@ -1904,6 +1937,15 @@ class TestStage3Clients(unittest.TestCase):
                         return subprocess.CompletedProcess(args, 0, "restored\n", "")
                     if ".Sddl" in cmd_str:
                         return subprocess.CompletedProcess(args, 0, "O:ORIG_SDDL", "")
+                    if "-EncodedCommand" in args:
+                        raw = _b64.b64decode(args[args.index("-EncodedCommand") + 1]).decode("utf-16le")
+                        if "RemoveAccessRuleSpecific" in raw:
+                            if _fp == "remove":
+                                return subprocess.CompletedProcess(args, 5, "", "remove failed")
+                            m = _re.search(r"SecurityIdentifier\('([^']+)'\)", raw)
+                            tsid = m.group(1).upper() if m else ""
+                            _fa[:] = [a for a in _fa if not (a["Source"] == "explicit" and a["Type"] == "Allow" and a["Sid"].upper() == tsid)]
+                            return subprocess.CompletedProcess(args, 0, "ok\n", "")
                     if args[0] == "icacls":
                         if "/grant:r" in args and _fp == "grant":
                             return subprocess.CompletedProcess(args, 5, "", "grant failed")
@@ -2001,6 +2043,126 @@ class TestStage3Clients(unittest.TestCase):
             self.assertEqual(esc_res["exit_code"], 3)
             self.assertTrue(esc_res["acl_unknown"])
             self.assertIn("存取控制處於未知狀態，需人工處理", esc_res["error"])
+
+    def test_d69_unmapped_sid_name_resolution_failure_and_discriminator(self) -> None:
+        """D69：含無法解析名稱識別碼（1332）時，以 SecurityIdentifier 物件移除皆成功，且證明確實區分舊 icacls 做法。"""
+        import base64 as _b64, re as _re
+        import memory_installer.clients as clients_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "unmapped.json"
+            target.write_text('{"secret": true}\n', encoding="utf-8")
+            owner_sid = "S-1-5-21-100-200-300-1001"
+            unmapped_sid = "S-1-5-21-999-888-777-1234"
+            unmapped_set = {unmapped_sid.upper()}
+
+            def can_read(aces_list) -> bool:
+                return any(a["Type"] == "Allow" and a["Sid"].upper() == owner_sid.upper() for a in aces_list)
+
+            base_allowed = [
+                {"Sid": "S-1-5-18", "Type": "Allow", "Rights": "FullControl", "Source": "inherited", "Mapped": True},
+                {"Sid": "S-1-5-32-544", "Type": "Allow", "Rights": "FullControl", "Source": "inherited", "Mapped": True},
+                {"Sid": owner_sid, "Type": "Allow", "Rights": "FullControl", "Source": "inherited", "Mapped": True},
+            ]
+            cases = {
+                "f_inherited_unmapped": base_allowed + [
+                    {"Sid": unmapped_sid, "Type": "Allow", "Rights": "Read", "Source": "inherited", "Mapped": False},
+                ],
+                "a_inherited_plus_broad": base_allowed + [
+                    {"Sid": unmapped_sid, "Type": "Allow", "Rights": "Read", "Source": "inherited", "Mapped": False},
+                    {"Sid": "S-1-1-0", "Type": "Allow", "Rights": "Read", "Source": "explicit", "Mapped": True},
+                ],
+                "c_both_unmapped": base_allowed + [
+                    {"Sid": unmapped_sid, "Type": "Allow", "Rights": "Read", "Source": "inherited", "Mapped": False},
+                    {"Sid": "S-1-5-19", "Type": "Allow", "Rights": "Read", "Source": "explicit", "Mapped": True},
+                ],
+                "b_explicit_unmapped": [dict(e, Source="explicit") for e in base_allowed] + [
+                    {"Sid": unmapped_sid, "Type": "Allow", "Rights": "Read", "Source": "explicit", "Mapped": False},
+                ],
+            }
+
+            def make_sim(aces, snap, *, fail_ps_remove=False, ps_missing=False):
+                def sim(args):
+                    if args[:2] == ["whoami", "/user"]:
+                        return subprocess.CompletedProcess(args, 0, f'"HOST\\User","{owner_sid}"\n', "")
+                    cmd_str = " ".join(str(a) for a in args)
+                    if "Set-Acl" in cmd_str and "-EncodedCommand" not in args:
+                        aces[:] = json.loads(snap)
+                        return subprocess.CompletedProcess(args, 0, "restored\n", "")
+                    if ".Sddl" in cmd_str:
+                        return subprocess.CompletedProcess(args, 0, "O:ORIG_SDDL", "")
+                    if "-EncodedCommand" in args:
+                        raw = _b64.b64decode(args[args.index("-EncodedCommand") + 1]).decode("utf-16le")
+                        if "RemoveAccessRuleSpecific" in raw:
+                            if ps_missing:
+                                raise FileNotFoundError("powershell")
+                            if fail_ps_remove:
+                                return subprocess.CompletedProcess(args, 5, "", "set-acl error")
+                            m = _re.search(r"SecurityIdentifier\('([^']+)'\)", raw)
+                            tsid = m.group(1).upper() if m else ""
+                            aces[:] = [a for a in aces if not (a["Source"] == "explicit" and a["Type"] == "Allow" and a["Sid"].upper() == tsid)]
+                            if not can_read(aces):
+                                raise AssertionError("擁有者失去讀取權")
+                            return subprocess.CompletedProcess(args, 0, "ok\n", "")
+                    if args[0] == "icacls":
+                        if "/remove:g" in args:
+                            tsid = args[args.index("/remove:g") + 1].lstrip("*").upper()
+                            if tsid in unmapped_set:
+                                return subprocess.CompletedProcess(args, 1332, "", "No mapping between account names and security IDs")
+                            aces[:] = [a for a in aces if not (a["Source"] == "explicit" and a["Type"] == "Allow" and a["Sid"].upper() == tsid)]
+                            return subprocess.CompletedProcess(args, 0, "ok\n", "")
+                        if "/inheritance:d" in args:
+                            for a in aces:
+                                a["Source"] = "explicit"
+                            return subprocess.CompletedProcess(args, 0, "ok\n", "")
+                        if "/grant:r" in args:
+                            for tok in args[args.index("/grant:r") + 1:]:
+                                sp, rt = tok.lstrip("*").split(":", 1)
+                                su = sp.upper()
+                                aces[:] = [a for a in aces if not (a["Source"] == "explicit" and a["Type"] == "Allow" and a["Sid"].upper() == su)]
+                                aces.append({"Sid": su, "Type": "Allow", "Rights": rt, "Source": "explicit", "Mapped": True})
+                            return subprocess.CompletedProcess(args, 0, "ok\n", "")
+                    return subprocess.CompletedProcess(
+                        args, 0,
+                        json.dumps({"OwnerSid": owner_sid, "Entries": [{"Sid": a["Sid"], "Mapped": a["Mapped"], "Type": a["Type"], "Rights": a["Rights"]} for a in aces]}),
+                        "",
+                    )
+                return sim
+
+            # 1) 診斷類別必須標為 unmapped_sid 且不含完整 SID
+            sample_out = json.dumps({
+                "OwnerSid": owner_sid,
+                "Entries": [{"Sid": e["Sid"], "Mapped": e["Mapped"], "Type": e["Type"], "Rights": e["Rights"]} for e in cases["f_inherited_unmapped"]],
+            })
+            det = clients_mod._classify_windows_acl_sids_detailed(sample_out, current_user_sid=owner_sid)
+            self.assertEqual(det["excess_categories"], ["unmapped_sid"])
+            self.assertEqual(det["excess_category_counts"], {"unmapped_sid": 1})
+            self.assertNotIn("S-1-5-21-", json.dumps(det))
+
+            # 2) 產品採 D68 實作於 f/a/c/b 四種含 unmapped SID 情境全部收緊成功
+            for cname, init_aces in cases.items():
+                aces = [dict(a) for a in init_aces]
+                sim = make_sim(aces, json.dumps(aces))
+                res = clients_mod._inspect_and_tighten_windows_acl(target, acl_runner=sim, read_checker=lambda _p, _a=aces: can_read(_a))
+                self.assertEqual(res["status"], "tightened", f"{cname}: {res}")
+                self.assertTrue(res["tightened"])
+                self.assertEqual({a["Sid"].upper() for a in aces if a["Type"] == "Allow"}, {"S-1-5-18", "S-1-5-32-544", owner_sid.upper()})
+
+            # 3) 鑑別力證明：模擬舊式 icacls /remove:g 呼叫同一模擬器必定回傳 1332 失敗（不會假通過）
+            legacy_aces = [dict(a) for a in cases["f_inherited_unmapped"]]
+            legacy_sim = make_sim(legacy_aces, json.dumps(legacy_aces))
+            r_1332 = legacy_sim(["icacls", str(target), "/remove:g", f"*{unmapped_sid}"])
+            self.assertEqual(r_1332.returncode, 1332)
+
+            # 4) PowerShell 移除不可用（FileNotFoundError）與其他錯誤（5）皆觸發失敗保險立即還原且保持可讀
+            for kwargs in ({"ps_missing": True}, {"fail_ps_remove": True}):
+                f_aces = [dict(a) for a in cases["f_inherited_unmapped"]]
+                f_sim = make_sim(f_aces, json.dumps(f_aces), **kwargs)
+                r_fail = clients_mod._inspect_and_tighten_windows_acl(target, acl_runner=f_sim, read_checker=lambda _p, _a=f_aces: can_read(_a))
+                self.assertEqual(r_fail["status"], "unverified", kwargs)
+                self.assertTrue(r_fail.get("acl_restored"), kwargs)
+                self.assertEqual(f_aces, cases["f_inherited_unmapped"])
+                self.assertTrue(can_read(f_aces))
 
 
 if __name__ == "__main__":
