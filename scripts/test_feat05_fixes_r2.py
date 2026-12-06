@@ -250,7 +250,7 @@ class TestFeat05FixesR2(unittest.TestCase):
             self.assertEqual(len(mgr.tombstoned_skills), 20)
 
     def test_legacy_channel_real_sync_delete_tombstone_and_reinstall(self) -> None:
-        """舊通道（關閉可攜清單）真實迴路同步：刪除標記不拉回，重裝後收斂。"""
+        """舊通道（移除回應中之可攜清單欄位）真實迴路同步：對端獨有技能可透過舊通道收到，刪除標記不拉回，重裝後收斂。"""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             a_home = _init_agents_home(root / "a")
@@ -259,22 +259,43 @@ class TestFeat05FixesR2(unittest.TestCase):
             daemon_a = _make_daemon(a_home, "AAAA1111", "BBBB2222", clock_a)
             daemon_b = _make_daemon(b_home, "BBBB2222", "AAAA1111", FakeClock())
 
+            _add_skill(a_home / "skills", "keep-skill", "# Keep\n")
             _add_skill(a_home / "skills", "legacy-s", "# Legacy v1\n")
             _add_skill(b_home / "skills", "legacy-s", "# Legacy v1\n")
+            _add_skill(b_home / "skills", "peer-legacy-only", "# Peer Legacy Only\n")
 
-            with patch.object(daemon_a, "_get_local_portable_manifest", return_value={}), patch.object(
-                daemon_b, "_get_local_portable_manifest", return_value={}
-            ):
-                # 1. 初始同步（第 1 輪）
-                self.assertTrue(_run_sync_round(daemon_a, daemon_b, "BBBB2222"))
-                # 2. A 刪除並推進時鐘，連跑 2 輪舊通道同步（第 2、3 輪）-> A 不得拉回
+            orig_a_enc = daemon_a.transport.encrypt_payload
+            orig_b_enc = daemon_b.transport.encrypt_payload
+
+            def legacy_only_a_enc(fp, payload):
+                if isinstance(payload, dict) and payload.get("type") == "sync_request":
+                    payload = dict(payload)
+                    payload.pop("portable_manifest", None)
+                    payload.pop("portable_packages", None)
+                return orig_a_enc(fp, payload)
+
+            def legacy_only_b_enc(fp, payload):
+                if isinstance(payload, dict) and payload.get("type") == "sync_response":
+                    payload = dict(payload)
+                    payload.pop("portable_manifest", None)
+                    payload.pop("portable_packages", None)
+                return orig_b_enc(fp, payload)
+
+            with patch.object(daemon_a.transport, "encrypt_payload", side_effect=legacy_only_a_enc), \
+                 patch.object(daemon_b.transport, "encrypt_payload", side_effect=legacy_only_b_enc):
+                # 1. 初始同步（第 1 輪，由 B 主動推送）：證明確實透過舊通道收到 peer-legacy-only
+                self.assertTrue(_run_sync_round(daemon_b, daemon_a, "AAAA1111"))
+                self.assertTrue((a_home / "skills" / "peer-legacy-only" / "SKILL.md").is_file())
+
+                # 2. A 刪除 legacy-s 並推進時鐘，連跑 2 輪舊通道同步（第 2、3 輪）-> A 不得拉回
                 _del_skill(a_home / "skills", "legacy-s")
                 daemon_a._refresh_sync_exclude_and_tombstones()
                 clock_a.advance(130.0)
                 for _ in range(2):
-                    self.assertTrue(_run_sync_round(daemon_a, daemon_b, "BBBB2222"))
+                    self.assertTrue(_run_sync_round(daemon_b, daemon_a, "AAAA1111"))
                     self.assertFalse((a_home / "skills" / "legacy-s").exists())
                     self.assertTrue((b_home / "skills" / "legacy-s" / "SKILL.md").is_file())
+
                 # 3. A 重新安裝並再跑 2 輪（第 4、5 輪）-> 解除標記
                 _add_skill(a_home / "skills", "legacy-s", "# Legacy v1\n")
                 for _ in range(2):
