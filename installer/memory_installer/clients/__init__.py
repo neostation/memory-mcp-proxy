@@ -805,7 +805,7 @@ def _inspect_and_tighten_windows_acl(
     acl_runner: Callable[[Sequence[str]], subprocess.CompletedProcess[str]],
     owner_name: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """D46/D55/D59：先以 SID 量測 Windows ACL，僅在非目標 SID 具讀取權時移除繼承並收緊後再驗證，並回報工具診斷資訊。"""
+    """D46/D55/D59/D63/D65：分步驟收緊 Windows ACL（移除繼承→重新查詢→依識別碼逐一移除授權→補齊允許授權→最終驗證）。"""
     del owner_name
     diagnostics: List[Dict[str, Any]] = []
     current_user_sid, who_diag = _resolve_windows_owner_sid_with_diag(acl_runner)
@@ -847,23 +847,88 @@ def _inspect_and_tighten_windows_acl(
             "warning": None,
         }
 
-    excess_sids = _extract_excess_allow_sids(proc.stdout or "", current_user_sid=current_user_sid)
-    grant_args = ["icacls", str(target), "/inheritance:r"]
-    for esid in excess_sids:
-        grant_args.extend(["/remove:g", f"*{esid}"])
-    grant_args.extend(["/grant:r", "*S-1-5-18:F", "*S-1-5-32-544:F"])
-    if current_user_sid:
-        grant_args.append(f"*{current_user_sid}:F")
-    fix_proc, fix_diag = _run_acl_with_diag(acl_runner, "icacls", grant_args)
-    diagnostics.append(fix_diag)
-    if fix_proc is None or fix_proc.returncode != 0:
+    # D65 步驟 2：單獨一條指令移除繼承，並立即重新查詢現況
+    inh_proc, inh_diag = _run_acl_with_diag(acl_runner, "icacls_inheritance", ["icacls", str(target), "/inheritance:r"])
+    diagnostics.append(inh_diag)
+    if inh_proc is None or inh_proc.returncode != 0:
         return {
             "status": "unverified",
             "tightened": False,
             "categories": allowed_cats + broad_cats,
             "diagnostics": diagnostics,
-            "warning": f"Windows 保護未能確認（收緊存取控制清單失敗，請以管理員或手動確認檔案 ACL）: {target}",
+            "warning": f"Windows 保護未能確認（移除繼承失敗，請以管理員或手動確認檔案 ACL）: {target}",
         }
+
+    mid_proc, mid_diag = _run_acl_with_diag(acl_runner, "get_acl_after_inheritance", _build_acl_sid_query_cmd(target))
+    diagnostics.append(mid_diag)
+    if mid_proc is None or mid_proc.returncode != 0:
+        return {
+            "status": "unverified",
+            "tightened": False,
+            "categories": allowed_cats + broad_cats,
+            "diagnostics": diagnostics,
+            "warning": f"Windows 保護未能確認（移除繼承後查詢失敗，請手動確認檔案 ACL）: {target}",
+        }
+    mid_allowed, mid_broad, mid_sid_ok = _classify_windows_acl_sids(mid_proc.stdout or "", current_user_sid=current_user_sid)
+    if not mid_sid_ok:
+        return {
+            "status": "unverified",
+            "tightened": False,
+            "categories": allowed_cats + broad_cats,
+            "diagnostics": diagnostics,
+            "warning": f"Windows 保護未能確認（移除繼承後無法取得安全識別碼）: {target}",
+        }
+
+    # D65 步驟 3：依最新查詢結果對每個非允許主體逐一移除授權規則；若主體已不存在則不視為錯誤
+    excess_sids = _extract_excess_allow_sids(mid_proc.stdout or "", current_user_sid=current_user_sid)
+    for esid in excess_sids:
+        rm_proc, rm_diag = _run_acl_with_diag(acl_runner, "icacls_remove", ["icacls", str(target), "/remove:g", f"*{esid}"])
+        if rm_proc is None:
+            diagnostics.append(rm_diag)
+            return {
+                "status": "unverified",
+                "tightened": False,
+                "categories": mid_allowed + mid_broad,
+                "diagnostics": diagnostics,
+                "warning": f"Windows 保護未能確認（移除非允許主體規則失敗，請手動確認檔案 ACL）: {target}",
+            }
+        if rm_proc.returncode != 0:
+            # 重新查詢確認該 SID 是否其實已不存在（不依賴語系錯誤文字）
+            chk_proc, chk_diag = _run_acl_with_diag(acl_runner, "get_acl_remove_check", _build_acl_sid_query_cmd(target))
+            if chk_proc is not None and chk_proc.returncode == 0:
+                rem_sids = _extract_excess_allow_sids(chk_proc.stdout or "", current_user_sid=current_user_sid)
+                if esid not in rem_sids:
+                    rm_diag["status"] = "absent_ignored"
+                    diagnostics.append(rm_diag)
+                    diagnostics.append(chk_diag)
+                    continue
+            diagnostics.append(rm_diag)
+            diagnostics.append(chk_diag)
+            return {
+                "status": "unverified",
+                "tightened": False,
+                "categories": mid_allowed + mid_broad,
+                "diagnostics": diagnostics,
+                "warning": f"Windows 保護未能確認（移除非允許主體規則失敗，請以管理員或手動確認檔案 ACL）: {target}",
+            }
+        diagnostics.append(rm_diag)
+
+    # D65 步驟 4：確保允許主體（系統、管理員、目前擁有者）具完整權限
+    grant_args = ["icacls", str(target), "/grant:r", "*S-1-5-18:F", "*S-1-5-32-544:F"]
+    if current_user_sid:
+        grant_args.append(f"*{current_user_sid}:F")
+    grant_proc, grant_diag = _run_acl_with_diag(acl_runner, "icacls_grant", grant_args)
+    diagnostics.append(grant_diag)
+    if grant_proc is None or grant_proc.returncode != 0:
+        return {
+            "status": "unverified",
+            "tightened": False,
+            "categories": mid_allowed + mid_broad,
+            "diagnostics": diagnostics,
+            "warning": f"Windows 保護未能確認（授權允許主體失敗，請手動確認檔案 ACL）: {target}",
+        }
+
+    # D65 步驟 5：最終重新量測驗證
     verify_proc, v_diag = _run_acl_with_diag(acl_runner, "get_acl_verify", _build_acl_sid_query_cmd(target))
     diagnostics.append(v_diag)
     if verify_proc is None or verify_proc.returncode != 0:
@@ -874,12 +939,15 @@ def _inspect_and_tighten_windows_acl(
             "diagnostics": diagnostics,
             "warning": f"Windows 保護未能確認（收緊後驗證失敗，請手動確認檔案 ACL）: {target}",
         }
-    v_allowed, v_broad, v_sid_ok = _classify_windows_acl_sids(verify_proc.stdout or "", current_user_sid=current_user_sid)
-    if not v_sid_ok or v_broad:
+    v_det = _classify_windows_acl_sids_detailed(verify_proc.stdout or "", current_user_sid=current_user_sid)
+    v_allowed = v_det["allowed_categories"]
+    v_broad = v_det["excess_categories"]
+    if not v_det["sid_ok"] or v_broad:
         return {
             "status": "unverified",
             "tightened": False,
             "categories": v_allowed + v_broad,
+            "excess_category_counts": v_det["excess_category_counts"],
             "diagnostics": diagnostics,
             "warning": f"Windows 保護未能確認（仍有非預期主體具讀取權或無法取得安全識別碼，請手動收緊檔案 ACL）: {target}",
         }

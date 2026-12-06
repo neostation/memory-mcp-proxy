@@ -1333,9 +1333,9 @@ class TestStage3Clients(unittest.TestCase):
 
             for fn, expected_tools in [
                 (runner_get_acl_fail, ["whoami", "get_acl_query"]),
-                (runner_icacls_missing, ["whoami", "get_acl_query", "icacls"]),
-                (runner_icacls_nonzero, ["whoami", "get_acl_query", "icacls"]),
-                (runner_verify_still_broad, ["whoami", "get_acl_query", "icacls", "get_acl_verify"]),
+                (runner_icacls_missing, ["whoami", "get_acl_query", "icacls_inheritance"]),
+                (runner_icacls_nonzero, ["whoami", "get_acl_query", "icacls_inheritance"]),
+                (runner_verify_still_broad, ["whoami", "get_acl_query", "icacls_inheritance", "get_acl_after_inheritance", "icacls_remove", "icacls_grant", "get_acl_verify"]),
             ]:
                 res = clients_mod._inspect_and_tighten_windows_acl(target_sample, acl_runner=fn)
                 self.assertEqual(res["status"], "unverified")
@@ -1549,39 +1549,44 @@ class TestStage3Clients(unittest.TestCase):
             ]
 
             for cname, initial_entries, expected_removes in cases:
-                state = {"tightened": False, "icacls_args": None}
+                state = {"inh_done": False, "removed": set(), "icacls_calls": []}
 
                 def runner(args, _entries=initial_entries, _st=state):
                     if args[0] == "whoami":
                         return subprocess.CompletedProcess(args, 0, '"主機\\使用者","S-1-5-21-1000"\n', "")
                     if args[0] == "icacls":
-                        _st["icacls_args"] = list(args)
-                        _st["tightened"] = True
+                        _st["icacls_calls"].append(list(args))
+                        if "/inheritance:r" in args:
+                            _st["inh_done"] = True
+                        elif "/remove:g" in args:
+                            idx = args.index("/remove:g")
+                            _st["removed"].add(args[idx + 1].lstrip("*").upper())
                         return subprocess.CompletedProcess(args, 0, "ok\n", "")
-                    if _st["tightened"]:
+                    if not _st["inh_done"]:
                         return subprocess.CompletedProcess(args, 0, json.dumps({
                             "OwnerSid": "S-1-5-21-1000",
-                            "Entries": [
-                                {"Sid": "S-1-5-18", "Type": "Allow", "Rights": "FullControl"},
-                                {"Sid": "S-1-5-32-544", "Type": "Allow", "Rights": "FullControl"},
-                                {"Sid": "S-1-5-21-1000", "Type": "Allow", "Rights": "FullControl"},
-                            ],
+                            "Entries": _entries,
                         }), "")
+                    remaining = [
+                        e for e in _entries
+                        if not (e.get("Type") != "Deny" and e["Sid"].upper() in _st["removed"])
+                    ]
                     return subprocess.CompletedProcess(args, 0, json.dumps({
                         "OwnerSid": "S-1-5-21-1000",
-                        "Entries": _entries,
+                        "Entries": remaining,
                     }), "")
 
                 res = clients_mod._inspect_and_tighten_windows_acl(target, acl_runner=runner)
                 self.assertEqual(res["status"], "tightened", f"{cname}: {res}")
                 self.assertTrue(res["tightened"])
-                icacls_args = state["icacls_args"]
-                self.assertIsNotNone(icacls_args)
-                self.assertIn("/inheritance:r", icacls_args)
-                self.assertIn("/remove:g", icacls_args)
+                all_args = [a for call in state["icacls_calls"] for a in call]
+                self.assertIn("/inheritance:r", all_args)
+                self.assertIn("/remove:g", all_args)
+                self.assertIn("/grant:r", all_args)
                 for rem in expected_removes:
-                    self.assertIn(rem, icacls_args, cname)
-                self.assertNotIn("*S-1-1-0" if cname == "deny_plus_excess_allow" else "NONE", icacls_args)
+                    self.assertIn(rem, all_args, cname)
+                if cname == "deny_plus_excess_allow":
+                    self.assertNotIn("*S-1-1-0", all_args)
 
             # (e) 已私有：不得呼叫 icacls
             icacls_called = {"flag": False}
@@ -1687,6 +1692,126 @@ class TestStage3Clients(unittest.TestCase):
             dumped = json.dumps(p, ensure_ascii=False)
             self.assertNotIn("SecretOwner", dumped)
             self.assertNotIn("S-1-5-21-", dumped)
+
+    def test_d65_stateful_acl_simulator_two_inheritance_modes_and_five_scenarios(self) -> None:
+        """D65：有狀態存取控制模擬器涵蓋五情境（a–e）與兩種移除繼承語意（刪除／轉為明確）及不存在主體容錯。"""
+        import memory_installer.clients as clients_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "token_cfg.json"
+            target.write_text("{}\n", encoding="utf-8")
+
+            owner_sid = "S-1-5-21-100-200-300-1001"
+            base_allowed = [
+                {"Sid": "S-1-5-18", "Type": "Allow", "Rights": "FullControl", "Source": "inherited"},
+                {"Sid": "S-1-5-32-544", "Type": "Allow", "Rights": "FullControl", "Source": "inherited"},
+                {"Sid": owner_sid, "Type": "Allow", "Rights": "FullControl", "Source": "explicit"},
+            ]
+            scenarios = {
+                "a_inherited": base_allowed + [
+                    {"Sid": "S-1-1-0", "Type": "Allow", "Rights": "Read", "Source": "inherited"},
+                    {"Sid": "S-1-5-21-100-200-300-1005", "Type": "Allow", "Rights": "Read", "Source": "inherited"},
+                ],
+                "b_explicit": [dict(e, Source="explicit") for e in base_allowed] + [
+                    {"Sid": "S-1-5-19", "Type": "Allow", "Rights": "Read", "Source": "explicit"},
+                ],
+                "c_both": base_allowed + [
+                    {"Sid": "S-1-1-0", "Type": "Allow", "Rights": "Read", "Source": "inherited"},
+                    {"Sid": "S-1-5-19", "Type": "Allow", "Rights": "Read", "Source": "explicit"},
+                    {"Sid": "S-1-5-21-100-200-300-1005", "Type": "Allow", "Rights": "Read", "Source": "inherited"},
+                ],
+                "d_deny_and_allow": base_allowed + [
+                    {"Sid": "S-1-5-7", "Type": "Deny", "Rights": "Read", "Source": "explicit"},
+                    {"Sid": "S-1-1-0", "Type": "Allow", "Rights": "Read", "Source": "explicit"},
+                ],
+                "e_private": [dict(e, Source="explicit") for e in base_allowed],
+            }
+
+            for inh_mode in ("delete_inherited", "convert_to_explicit"):
+                for sname, init_aces in scenarios.items():
+                    aces = [dict(a) for a in init_aces]
+                    icacls_called = {"count": 0}
+
+                    def sim_runner(args, _aces=aces, _mode=inh_mode, _cnt=icacls_called):
+                        if args[:2] == ["whoami", "/user"]:
+                            return subprocess.CompletedProcess(args, 0, f'"HOST\\User","{owner_sid}"\n', "")
+                        if args[0] == "icacls":
+                            _cnt["count"] += 1
+                            if "/inheritance:r" in args and len(args) == 3:
+                                if _mode == "delete_inherited":
+                                    _aces[:] = [a for a in _aces if a["Source"] != "inherited"]
+                                else:
+                                    for a in _aces:
+                                        a["Source"] = "explicit"
+                                return subprocess.CompletedProcess(args, 0, "processed\n", "")
+                            if "/remove:g" in args:
+                                idx = args.index("/remove:g")
+                                target_sid = args[idx + 1].lstrip("*").upper()
+                                matched = [a for a in _aces if a["Source"] == "explicit" and a["Type"] == "Allow" and a["Sid"].upper() == target_sid]
+                                if not matched:
+                                    return subprocess.CompletedProcess(args, 1, "", "principal not found")
+                                _aces[:] = [a for a in _aces if not (a["Source"] == "explicit" and a["Type"] == "Allow" and a["Sid"].upper() == target_sid)]
+                                return subprocess.CompletedProcess(args, 0, "processed\n", "")
+                            if "/grant:r" in args:
+                                for tok in args[args.index("/grant:r") + 1:]:
+                                    sid_part, rights = tok.lstrip("*").split(":", 1)
+                                    sid_u = sid_part.upper()
+                                    _aces[:] = [a for a in _aces if not (a["Source"] == "explicit" and a["Type"] == "Allow" and a["Sid"].upper() == sid_u)]
+                                    _aces.append({"Sid": sid_u, "Type": "Allow", "Rights": rights, "Source": "explicit"})
+                                return subprocess.CompletedProcess(args, 0, "processed\n", "")
+                            return subprocess.CompletedProcess(args, 2, "", "unexpected icacls")
+                        # Get-Acl query
+                        return subprocess.CompletedProcess(
+                            args, 0,
+                            json.dumps({
+                                "OwnerSid": owner_sid,
+                                "Entries": [{"Sid": a["Sid"], "Type": a["Type"], "Rights": a["Rights"]} for a in _aces],
+                            }),
+                            "",
+                        )
+
+                    res = clients_mod._inspect_and_tighten_windows_acl(target, acl_runner=sim_runner)
+                    if sname == "e_private":
+                        self.assertEqual(res["status"], "already_private", f"{inh_mode}/{sname}: {res}")
+                        self.assertFalse(res["tightened"])
+                        self.assertEqual(icacls_called["count"], 0)
+                    else:
+                        self.assertEqual(res["status"], "tightened", f"{inh_mode}/{sname}: {res}")
+                        self.assertTrue(res["tightened"])
+                        allow_sids = {a["Sid"].upper() for a in aces if a["Type"] == "Allow"}
+                        self.assertEqual(allow_sids, {"S-1-5-18", "S-1-5-32-544", owner_sid.upper()})
+
+            # 若 /remove:g 遇到在兩次查詢之間已消失之主體（回傳非零），重新查詢確認不存在後應視為成功不中止
+            race_aces = [
+                {"Sid": "S-1-5-18", "Type": "Allow", "Rights": "FullControl", "Source": "explicit"},
+                {"Sid": "S-1-5-32-544", "Type": "Allow", "Rights": "FullControl", "Source": "explicit"},
+                {"Sid": owner_sid, "Type": "Allow", "Rights": "FullControl", "Source": "explicit"},
+                {"Sid": "S-1-1-0", "Type": "Allow", "Rights": "Read", "Source": "explicit"},
+            ]
+            race_state = {"first_remove_called": False}
+
+            def race_runner(args):
+                if args[:2] == ["whoami", "/user"]:
+                    return subprocess.CompletedProcess(args, 0, f'"HOST\\User","{owner_sid}"\n', "")
+                if args[0] == "icacls":
+                    if "/inheritance:r" in args:
+                        return subprocess.CompletedProcess(args, 0, "ok\n", "")
+                    if "/remove:g" in args:
+                        # 模擬外部同時移除了 S-1-1-0 導致此次 /remove:g 回傳 1
+                        race_aces[:] = [a for a in race_aces if a["Sid"] != "S-1-1-0"]
+                        race_state["first_remove_called"] = True
+                        return subprocess.CompletedProcess(args, 1, "", "not found")
+                    if "/grant:r" in args:
+                        return subprocess.CompletedProcess(args, 0, "ok\n", "")
+                return subprocess.CompletedProcess(
+                    args, 0,
+                    json.dumps({"OwnerSid": owner_sid, "Entries": race_aces}),
+                    "",
+                )
+
+            race_res = clients_mod._inspect_and_tighten_windows_acl(target, acl_runner=race_runner)
+            self.assertTrue(race_state["first_remove_called"])
+            self.assertEqual(race_res["status"], "tightened", race_res)
+            self.assertTrue(any(d.get("status") == "absent_ignored" for d in race_res["diagnostics"]))
 
 
 if __name__ == "__main__":
