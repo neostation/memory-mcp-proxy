@@ -928,7 +928,11 @@ class TestProcessLevelObservability(unittest.TestCase):
                 (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text(mgr_code, encoding="utf-8")
                 bdir = r / "bin"
                 bdir.mkdir()
-                (bdir / "uv.cmd").write_text(f'@echo off\r\n"{sys.executable}" %3 %4 %5 %6 %7 %8 %9\r\n', encoding="utf-8")
+                (bdir / "uv_stub.py").write_text(
+                    "import subprocess, sys\nraise SystemExit(subprocess.run([sys.executable, *sys.argv[3:]], check=False).returncode)\n",
+                    encoding="utf-8",
+                )
+                (bdir / "uv.cmd").write_text(f'@echo off\r\n"{sys.executable}" "%~dp0uv_stub.py" %*\r\n', encoding="utf-8")
                 payload = _make_payload(r, version="1.3.0", mgr_script=mgr_code)
                 return ["update", "--apply", "--home-dir", str(home), "--payload", str(payload), "--port", str(port)], _base_win_env(home, bdir)
 
@@ -975,7 +979,13 @@ class TestProcessLevelObservability(unittest.TestCase):
                     sc_name,
                     fn,
                     terminate_import="import ctypes, os, subprocess, sys",
-                    terminate_stmt="k32 = ctypes.windll.kernel32; k32.TerminateProcess(k32.GetCurrentProcess(), 137)",
+                    terminate_stmt=(
+                        "k32 = ctypes.windll.kernel32; "
+                        "k32.GetCurrentProcess.restype = ctypes.c_void_p; "
+                        "k32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]; "
+                        "k32.TerminateProcess.restype = ctypes.c_int; "
+                        "k32.TerminateProcess(k32.GetCurrentProcess(), 137)"
+                    ),
                     expected_rc=137,
                     hook_fn_names=("mkdir", "chmod", "replace", "unlink", "rmdir"),
                     exhaustive=exhaustive,

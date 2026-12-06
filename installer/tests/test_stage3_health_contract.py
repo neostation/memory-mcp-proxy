@@ -106,8 +106,12 @@ class TestStage3HealthContract(unittest.TestCase):
                 bdir = root / "bin"
                 bdir.mkdir()
                 if os.name == "nt":
+                    (bdir / "uv_stub.py").write_text(
+                        "import subprocess, sys\nraise SystemExit(subprocess.run([sys.executable, *sys.argv[3:]], check=False).returncode)\n",
+                        encoding="utf-8",
+                    )
                     (bdir / "uv.cmd").write_text(
-                        f'@echo off\r\n"{sys.executable}" %3 %4 %5 %6 %7 %8 %9\r\n',
+                        f'@echo off\r\n"{sys.executable}" "%~dp0uv_stub.py" %*\r\n',
                         encoding="utf-8",
                     )
                     path_val = f"{bdir};{os.environ.get('PATH', '')}"
