@@ -1248,6 +1248,24 @@ class MeshDaemon:
                 pass
             shutil.rmtree(skill_base_dir, ignore_errors=True)
 
+    @staticmethod
+    def _skill_name_from_rel(rel_posix: str) -> Optional[str]:
+        norm = rel_posix.replace("\\", "/").lstrip("./")
+        if norm.startswith("skills/"):
+            parts = norm.split("/", 2)
+            if len(parts) >= 2 and parts[1]:
+                return parts[1]
+        return None
+
+    @contextlib.contextmanager
+    def _mark_skills_applying(self, skill_names: Iterable[str]):
+        """D78：批次有鎖記錄正在被套用／解包的技能，確保結束（含例外）必移除。"""
+        with contextlib.ExitStack() as stack:
+            for s in sorted(set(skill_names)):
+                if s:
+                    stack.enter_context(self._mark_skill_applying(s))
+            yield
+
     @contextlib.contextmanager
     def _mark_skill_applying(self, skill_name: Optional[str]):
         """D78：有鎖記錄正在被套用／解包的技能，確保結束（含例外）必移除。"""
@@ -1745,6 +1763,22 @@ class MeshDaemon:
         timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         backup_dir = self.memory_root / "backups" / f"p2p_sync_{timestamp}"
         local_fp = self.pairing_mgr.local_fingerprint.upper()
+        applying_skill_names = [s for s in (self._skill_name_from_rel(r) for r in peer_blobs) if s]
+        with self._mark_skills_applying(applying_skill_names):
+            return self._reconcile_client_portable_inner(
+                peer_blobs, my_portable, peer_portable, peer_fp, timestamp, backup_dir, local_fp
+            )
+
+    def _reconcile_client_portable_inner(
+        self,
+        peer_blobs: Dict[str, bytes],
+        my_portable: Mapping[str, Mapping[str, Any]],
+        peer_portable: Optional[Mapping[str, Mapping[str, Any]]],
+        peer_fp: str,
+        timestamp: str,
+        backup_dir: Path,
+        local_fp: str,
+    ) -> Tuple[int, list[str], int, list[str], list[str], int, dict[str, dict[str, int]], list[dict[str, Any]]]:
 
         incoming_count = 0
         incoming_skill_names: set[str] = set()
