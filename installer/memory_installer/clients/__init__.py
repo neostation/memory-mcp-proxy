@@ -223,13 +223,19 @@ def _read_json_config(
     *,
     home_dir: Path,
 ) -> Tuple[Optional[Dict[str, Any]], Any, str]:
-    """回傳 (parsed_dict_or_none, indent, parse_state: 'missing'|'empty'|'invalid'|'ok')。"""
+    """回傳 (parsed_dict_or_none, indent, parse_state: 'missing'|'empty'|'invalid'|'unreadable'|'ok')。"""
     if not path.exists() and not is_link_or_reparse(path):
         return None, 2, "missing"
-    real = _resolve_in_home_target(path, home_dir=home_dir)
+    try:
+        real = _resolve_in_home_target(path, home_dir=home_dir)
+    except (OSError, PolicyViolationError):
+        return None, 2, "unreadable"
     if not real.is_file():
         return None, 2, "invalid"
-    raw_bytes, _ = read_file_once(real, anchor=home_dir)
+    try:
+        raw_bytes, _ = read_file_once(real, anchor=home_dir)
+    except (OSError, PolicyViolationError):
+        return None, 2, "unreadable"
     if len(raw_bytes) == 0 or not raw_bytes.strip():
         return None, 2, "empty"
     try:
@@ -272,7 +278,7 @@ def _probe_json_mcp_entry(
 ) -> str:
     if parse_state == "missing":
         return "missing"
-    if parse_state in ("empty", "invalid"):
+    if parse_state in ("empty", "invalid", "unreadable"):
         return "indeterminate"
     assert data is not None
     servers = data.get("mcpServers")
@@ -305,20 +311,29 @@ def _probe_instruction(
         return "indeterminate", None
     if not real.is_file():
         return "indeterminate", real
-    raw_bytes, _ = read_file_once(real, anchor=home_dir)
+    try:
+        raw_bytes, _ = read_file_once(real, anchor=home_dir)
+    except (OSError, PolicyViolationError):
+        return "indeterminate", real
     text = raw_bytes.decode("utf-8", errors="ignore")
     _, st = _upsert_policy_import_block(text, agents_home)
     return ("wired" if st == "unchanged" else "missing"), real
 
 
 def _read_codex_toml(path: Path, *, home_dir: Path) -> Tuple[Optional[Dict[str, Any]], str, str]:
-    """回傳 (parsed_dict_or_none, raw_text, parse_state: 'missing'|'empty'|'invalid'|'ok')。"""
+    """回傳 (parsed_dict_or_none, raw_text, parse_state: 'missing'|'empty'|'invalid'|'unreadable'|'ok')。"""
     if not path.exists() and not is_link_or_reparse(path):
         return None, "", "missing"
-    real = _resolve_in_home_target(path, home_dir=home_dir)
+    try:
+        real = _resolve_in_home_target(path, home_dir=home_dir)
+    except (OSError, PolicyViolationError):
+        return None, "", "unreadable"
     if not real.is_file():
         return None, "", "invalid"
-    raw_bytes, _ = read_file_once(real, anchor=home_dir)
+    try:
+        raw_bytes, _ = read_file_once(real, anchor=home_dir)
+    except (OSError, PolicyViolationError):
+        return None, "", "unreadable"
     if len(raw_bytes) == 0 or not raw_bytes.strip():
         return None, "", "empty"
     try:
@@ -340,7 +355,7 @@ def _probe_codex_mcp(
         return "missing"
     if parse_state == "empty":
         return "missing"
-    if parse_state == "invalid":
+    if parse_state in ("invalid", "unreadable"):
         return "indeterminate"
     assert data is not None
     servers = data.get("mcp_servers")
@@ -1151,9 +1166,14 @@ def apply_clients(
         if not cdir.is_dir() or is_link_or_reparse(cdir):
             continue
         inst_file = cdir / inst_name
-        real_inst = _resolve_in_home_target(inst_file, home_dir=home_dir)
-        existed = real_inst.is_file()
-        orig = read_file_once(real_inst, anchor=home_dir)[0].decode("utf-8") if existed else ""
+        try:
+            real_inst = _resolve_in_home_target(inst_file, home_dir=home_dir)
+            existed = real_inst.is_file()
+            orig = read_file_once(real_inst, anchor=home_dir)[0].decode("utf-8") if existed else ""
+        except (OSError, PolicyViolationError):
+            skipped_indeterminate[f"{name}_instruction"] = f"{name} 指令檔無法讀取，略過不覆寫"
+            results[f"{name}_instruction"] = "indeterminate"
+            continue
         updated, status = _upsert_policy_import_block(orig, agents_home)
         results[f"{name}_instruction"] = status
         if status != "unchanged":
@@ -1238,8 +1258,8 @@ def apply_clients(
     if "codex" in selected and (home_dir / ".codex").is_dir():
         cfg_toml = home_dir / ".codex" / "config.toml"
         data, raw_text, pstate = _read_codex_toml(cfg_toml, home_dir=home_dir)
-        if pstate == "invalid":
-            skipped_indeterminate["codex_mcp"] = "Codex config.toml 解析失敗，略過不修改"
+        if pstate in ("invalid", "unreadable"):
+            skipped_indeterminate["codex_mcp"] = f"Codex config.toml {'無法讀取' if pstate == 'unreadable' else '解析失敗'}，略過不修改"
             results["codex_mcp"] = "indeterminate"
         else:
             st = _probe_codex_mcp(data, pstate, port=port, token=token or None)
@@ -1263,8 +1283,8 @@ def apply_clients(
     if "gemini" in selected and ((home_dir / ".gemini").is_dir() or (home_dir / ".gemini" / "settings.json").is_file()):
         gs = home_dir / ".gemini" / "settings.json"
         data, indent, pstate = _read_json_config(gs, home_dir=home_dir)
-        if pstate in ("empty", "invalid"):
-            skipped_indeterminate["gemini_mcp"] = f"Gemini settings.json 為 {pstate}，略過不覆寫"
+        if pstate in ("empty", "invalid", "unreadable"):
+            skipped_indeterminate["gemini_mcp"] = f"Gemini settings.json {'無法讀取' if pstate == 'unreadable' else f'為 {pstate}'}，略過不覆寫"
             results["gemini_mcp"] = "indeterminate"
         else:
             st = _probe_json_mcp_entry(data, pstate, url_key="httpUrl", port=port, token=token or None)
@@ -1295,8 +1315,8 @@ def apply_clients(
             fallback = ag_dir / "mcp_config.json"
             target_ag = primary if (primary.exists() or not fallback.exists()) else fallback
             data, indent, pstate = _read_json_config(target_ag, home_dir=home_dir)
-            if pstate in ("empty", "invalid"):
-                skipped_indeterminate["antigravity_mcp"] = f"Antigravity 設定檔為 {pstate}，略過不覆寫"
+            if pstate in ("empty", "invalid", "unreadable"):
+                skipped_indeterminate["antigravity_mcp"] = f"Antigravity 設定檔{'無法讀取' if pstate == 'unreadable' else f'為 {pstate}'}，略過不覆寫"
                 results["antigravity_mcp"] = "indeterminate"
             else:
                 st = _probe_json_mcp_entry(data, pstate, url_key="url", port=port, token=token or None)

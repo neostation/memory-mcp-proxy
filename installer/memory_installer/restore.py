@@ -638,6 +638,14 @@ def restore_from_backup(
         # 3. 還原被覆寫的檔案（含既有的 LaunchAgent plist 等服務定義原始位元組）
         for bak, target, expected_bak_sha in restores:
             try:
+                if target.is_file() and not is_link_or_reparse(target):
+                    try:
+                        _, cur_sha = read_file_once(target, anchor=resolved_home)
+                        if cur_sha == expected_bak_sha:
+                            # D58：內容與備份完全相同（從未被改動）則略過，不寫入也不碰唯讀屬性
+                            continue
+                    except (OSError, PolicyViolationError):
+                        pass
                 copy_file_atomic(
                     bak,
                     target,

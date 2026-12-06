@@ -224,16 +224,20 @@ def run_cli(
                 return 1
 
     payload_version = str(manifest["version"]) if manifest else read_installer_version()
-    env = probe_environment(
-        home_dir=home_dir,
-        agents_home=agents_home,
-        payload_version=payload_version,
-        manifest=manifest,
-        port=args.port,
-        health_checker=health_checker,
-        uv_finder=uv_finder,
-        selected_clients=selected_clients,
-    )
+    try:
+        env = probe_environment(
+            home_dir=home_dir,
+            agents_home=agents_home,
+            payload_version=payload_version,
+            manifest=manifest,
+            port=args.port,
+            health_checker=health_checker,
+            uv_finder=uv_finder,
+            selected_clients=selected_clients,
+        )
+    except (OSError, PolicyViolationError) as exc:
+        emit_json({"ok": False, "mode": mode, "applied": False, "exit_code": 1, "error": str(exc)}, stream=sys.stderr)
+        return 1
 
     warnings: List[str] = []
     if not env.get("uv_ok"):

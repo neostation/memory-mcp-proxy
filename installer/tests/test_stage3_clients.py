@@ -932,6 +932,154 @@ class TestStage3Clients(unittest.TestCase):
                 agents.chmod(0o755)
             self.assertEqual((home / ".claude" / "CLAUDE.md").read_bytes(), before_claude)
 
+    def test_d57_probe_unreadable_config_marks_indeterminate_without_traceback(self) -> None:
+        """D57：探測／預覽讀到不可讀或被鎖定設定檔時，該客戶端判無法判定、不阻擋其他客戶端、無例外追蹤。"""
+        from unittest import mock
+        from memory_installer import clients as clients_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            agents = home / ".agents"
+            (agents / "security").mkdir(parents=True)
+            (agents / "security" / "mcp_proxy.token").write_text(("a1" * 32) + "\n", encoding="utf-8")
+            (home / ".codex").mkdir()
+            (home / ".gemini").mkdir()
+            codex_cfg = home / ".codex" / "config.toml"
+            gem_cfg = home / ".gemini" / "settings.json"
+            codex_cfg.write_text('model = "gpt-5"\n', encoding="utf-8")
+            gem_cfg.write_text('{}\n', encoding="utf-8")
+
+            # 1) 跨平台替身共用違規：probe_clients 不拋錯且不阻擋 gemini
+            orig_rfo = clients_mod.read_file_once
+
+            def locked_codex(path, **kwargs):
+                if path == codex_cfg:
+                    raise PermissionError(13, "sharing violation")
+                return orig_rfo(path, **kwargs)
+
+            with mock.patch("memory_installer.clients.read_file_once", side_effect=locked_codex):
+                st = probe_clients(home, agents, port=49210, selected_clients=["codex", "gemini"])
+            self.assertEqual(st["details"]["codex"]["mcp_status"], "indeterminate")
+            self.assertEqual(st["details"]["gemini"]["mcp_status"], "missing")
+
+            # 2) POSIX 權限關閉夾具（0o000）：真實入口 status/auto/repair 預覽／repair --apply 全程結構化無追蹤
+            if os.name != "nt":
+                codex_cfg.chmod(0o000)
+                try:
+                    env = {
+                        "HOME": str(home),
+                        "PATH": "/usr/bin:/bin",
+                        "INST01_DISABLE_CLAUDE_CLI": "1",
+                    }
+                    for subargs in (
+                        ["status", "--home-dir", str(home)],
+                        ["auto", "--home-dir", str(home)],
+                        ["repair", "--home-dir", str(home)],
+                        ["repair", "--apply", "--home-dir", str(home), "--clients", "codex,gemini"],
+                    ):
+                        proc = subprocess.run(
+                            [sys.executable, str(INSTALLER_DIR / "install.py"), *subargs],
+                            env=env,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            check=False,
+                        )
+                        if "--apply" in subargs:
+                            self.assertIn(proc.returncode, (0, 1, 3), f"{subargs}: {proc.stderr}")
+                        else:
+                            self.assertEqual(proc.returncode, 0, f"{subargs}: {proc.stderr}")
+                        self.assertNotIn("Traceback", proc.stdout + proc.stderr)
+                        out = json.loads(proc.stdout.strip() or proc.stderr.strip())
+                        if "environment" in out:
+                            self.assertEqual(out["environment"]["clients_status"]["details"]["codex"]["mcp_status"], "indeterminate")
+                finally:
+                    codex_cfg.chmod(0o644)
+
+    def test_d58_rollback_skips_unmodified_readonly_and_fails_modified_readonly(self) -> None:
+        """D58：回滾略過內容與備份相同的未改動唯讀檔（結束碼 1）；真正被改動後成唯讀者仍回報未完成（結束碼 3）。"""
+        from unittest import mock
+        from memory_installer import clients as clients_mod, restore as restore_mod
+
+        tok = "b2" * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            agents = home / ".agents"
+            (agents / "security").mkdir(parents=True)
+            (agents / "security" / "mcp_proxy.token").write_text(tok + "\n", encoding="utf-8")
+            (home / ".gemini").mkdir()
+            (home / ".codex").mkdir()
+            gem_cfg = home / ".gemini" / "settings.json"
+            codex_cfg = home / ".codex" / "config.toml"
+            gem_orig = b'{"theme": "dark"}\r\n'
+            codex_orig = b'model = "gpt-5"\r\n'
+            gem_cfg.write_bytes(gem_orig)
+            codex_cfg.write_bytes(codex_orig)
+
+            env = probe_environment(home_dir=home, agents_home=agents, payload_version="1.3.0")
+            plan = build_plan(env, mode="repair", home_dir=home, agents_home=agents, selected_clients=["gemini", "codex"])
+
+            orig_awt = clients_mod.atomic_write_text
+            orig_cfa = restore_mod.copy_file_atomic
+
+            def fail_write_codex(target, content, **kwargs):
+                if target.name == "config.toml":
+                    raise PermissionError(13, "readonly target")
+                return orig_awt(target, content, **kwargs)
+
+            def fail_restore_codex(src, dst, **kwargs):
+                if dst.name == "config.toml":
+                    raise PermissionError(13, "readonly target")
+                return orig_cfa(src, dst, **kwargs)
+
+            # 1) codex 從未被改動且唯讀 -> 回滾應略過該檔並成功（exit_code=1）
+            with (
+                mock.patch("memory_installer.clients.atomic_write_text", side_effect=fail_write_codex),
+                mock.patch("memory_installer.restore.copy_file_atomic", side_effect=fail_restore_codex),
+            ):
+                rb1 = execute_apply(
+                    plan, home_dir=home, agents_home=agents, payload_root=None, apply=True,
+                    selected_clients=["gemini", "codex"],
+                )
+            self.assertFalse(rb1["ok"])
+            self.assertTrue(rb1["rolled_back"], rb1)
+            self.assertEqual(rb1["exit_code"], 1)
+            self.assertEqual(gem_cfg.read_bytes(), gem_orig)
+            self.assertEqual(codex_cfg.read_bytes(), codex_orig)
+
+            # 2) 真正被改動後無法寫回（模擬改動後變唯讀）-> 仍須回報 rollback_incomplete=True, exit_code=3
+            (home / ".gemini" / "config").mkdir(parents=True)
+            ag_cfg = home / ".gemini" / "config" / "mcp_config.json"
+            ag_cfg.write_bytes(b'{"mcpServers": {}}\r\n')
+            env2 = probe_environment(home_dir=home, agents_home=agents, payload_version="1.3.0")
+            plan2 = build_plan(env2, mode="repair", home_dir=home, agents_home=agents, selected_clients=["gemini", "antigravity"])
+
+            def fail_write_ag_after_mutating_gem(target, content, **kwargs):
+                if target.name == "mcp_config.json":
+                    raise PermissionError(13, "abort")
+                return orig_awt(target, content, **kwargs)
+
+            def fail_restore_gem(src, dst, **kwargs):
+                if dst.name == "settings.json":
+                    raise PermissionError(13, "modified file became readonly")
+                return orig_cfa(src, dst, **kwargs)
+
+            with (
+                mock.patch("memory_installer.clients.atomic_write_text", side_effect=fail_write_ag_after_mutating_gem),
+                mock.patch("memory_installer.restore.copy_file_atomic", side_effect=fail_restore_gem),
+            ):
+                rb2 = execute_apply(
+                    plan2, home_dir=home, agents_home=agents, payload_root=None, apply=True,
+                    selected_clients=["gemini", "antigravity"],
+                )
+            self.assertFalse(rb2["ok"])
+            self.assertTrue(rb2["rollback_incomplete"])
+            self.assertEqual(rb2["exit_code"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()
