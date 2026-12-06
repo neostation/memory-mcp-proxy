@@ -174,7 +174,9 @@ class TestFeat05SyncExclude(unittest.TestCase):
                     exclude_clock=clock_b,
                 )
 
-            # 兩端皆有 skill-x
+            # 兩端皆有 skill-x（另加 keep-skill 以免根目錄變空觸發 D77 保護）
+            (a_home / "skills" / "keep-skill").mkdir(parents=True, exist_ok=True)
+            (a_home / "skills" / "keep-skill" / "SKILL.md").write_text("# Keep\n", encoding="utf-8")
             for d in (a_home, b_home):
                 (d / "skills" / "skill-x").mkdir(parents=True, exist_ok=True)
                 (d / "skills" / "skill-x" / "SKILL.md").write_text("# Skill X v1\n", encoding="utf-8")

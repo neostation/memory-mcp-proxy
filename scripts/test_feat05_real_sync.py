@@ -80,7 +80,9 @@ class TestFeat05RealSync(unittest.TestCase):
             daemon_a = _make_daemon(a_home, "AAAA1111", "BBBB2222", clock_a)
             daemon_b = _make_daemon(b_home, "BBBB2222", "AAAA1111", clock_b)
 
-            # 1. 雙方初始皆有 skill-x，先跑一輪真實同步達成一致
+            # 1. 雙方初始皆有 skill-x（另加 keep-skill 以免根目錄變空觸發 D77 掛載保護），先跑一輪真實同步達成一致
+            (a_home / "skills" / "keep-skill").mkdir(parents=True, exist_ok=True)
+            (a_home / "skills" / "keep-skill" / "SKILL.md").write_text("# Keep\n", encoding="utf-8")
             for d in (a_home, b_home):
                 (d / "skills" / "skill-x").mkdir(parents=True, exist_ok=True)
                 (d / "skills" / "skill-x" / "SKILL.md").write_text("# Skill X v1\n", encoding="utf-8")
@@ -109,6 +111,8 @@ class TestFeat05RealSync(unittest.TestCase):
             daemon_a = _make_daemon(a_home, "AAAA1111", "BBBB2222", clock_a)
             daemon_b = _make_daemon(b_home, "BBBB2222", "AAAA1111", clock_b)
 
+            (a_home / "skills" / "keep-skill").mkdir(parents=True, exist_ok=True)
+            (a_home / "skills" / "keep-skill" / "SKILL.md").write_text("# Keep\n", encoding="utf-8")
             for d in (a_home, b_home):
                 (d / "skills" / "skill-r").mkdir(parents=True, exist_ok=True)
                 (d / "skills" / "skill-r" / "SKILL.md").write_text("# Skill R v1\n", encoding="utf-8")

@@ -151,6 +151,7 @@ class TestFeat05StateMachine(unittest.TestCase):
             skills.mkdir(parents=True)
             clock = FakeClock()
             mgr = SyncExcludeManager(agents, clock=clock)
+            _setup_skill(skills, "keep-skill")
             _setup_skill(skills, "s8")
             mgr.advance_tombstones(skills)
             _remove_skill(skills, "s8")
