@@ -14,40 +14,9 @@ from .apply import _clear_active_tx, _record_created_file_hash, _write_tx_state
 from .fs_ops import atomic_write_bytes, copy_file_atomic, mkdir_safe, read_file_once, resolve_checked_path, unlink_safe
 from .policy import PolicyViolationError, assert_no_symlink_components, is_link_or_reparse
 from .restore import create_exclusive_backup_dir, restore_from_backup, write_restore_artifacts
+from .script_builders import POSIX_SHIM_CONTENT, WINDOWS_SHIM_CONTENT
 
 SHIM_STATE_FILENAME = "installer_shim_state.json"
-
-POSIX_SHIM_CONTENT = (
-    "#!/usr/bin/env sh\n"
-    "set -eu\n"
-    "ENTRY=\"$HOME/.agents/scripts/memory_install.py\"\n"
-    "if [ ! -f \"$ENTRY\" ]; then\n"
-    "  echo \"找不到已部署的安裝器入口: $ENTRY\" >&2\n"
-    "  exit 1\n"
-    "fi\n"
-    "if command -v uv >/dev/null 2>&1; then\n"
-    "  exec uv run --script \"$ENTRY\" \"$@\"\n"
-    "fi\n"
-    "echo \"找不到 uv，請先安裝 uv（例如：curl -LsSf https://astral.sh/uv/install.sh | sh 或參閱 https://docs.astral.sh/uv/getting-started/installation/）後再執行。\" >&2\n"
-    "exit 2\n"
-)
-
-WINDOWS_SHIM_CONTENT = (
-    "@echo off\r\n"
-    "setlocal\r\n"
-    "set \"ENTRY=%USERPROFILE%\\.agents\\scripts\\memory_install.py\"\r\n"
-    "if not exist \"%ENTRY%\" (\r\n"
-    "  echo 找不到已部署的安裝器入口: %ENTRY% 1>&2\r\n"
-    "  exit /b 1\r\n"
-    ")\r\n"
-    "where uv >nul 2>&1\r\n"
-    "if %errorlevel%==0 (\r\n"
-    "  uv run --script \"%ENTRY%\" %*\r\n"
-    "  exit /b %errorlevel%\r\n"
-    ")\r\n"
-    "echo 找不到 uv，請先安裝 uv（例如執行 winget install astral-sh.uv 或參閱 https://docs.astral.sh/uv/getting-started/installation/）後再執行。 1>&2\r\n"
-    "exit /b 2\r\n"
-)
 
 
 def _is_windows_target(platform_override: Optional[str]) -> bool:

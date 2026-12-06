@@ -15,6 +15,14 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..fs_ops import atomic_write_bytes, atomic_write_text, chmod_safe, mkdir_safe, read_file_once, resolve_checked_path
 from ..policy import PolicyViolationError, assert_no_symlink_components, build_external_cli_env, is_link_or_reparse
+from ..script_builders import (
+    build_acl_remove_sid_script,
+    build_acl_restore_sddl_script,
+    build_acl_save_sddl_script,
+    build_acl_sid_query_script,
+    encode_powershell_script,
+    get_powershell_executable,
+)
 
 KNOWN_CLIENTS = ("claude", "codex", "gemini", "antigravity")
 CLIENT_INSTRUCTION_MAP = (
@@ -647,41 +655,16 @@ def _resolve_windows_owner_sid(acl_runner: Callable[[Sequence[str]], subprocess.
 
 def _build_acl_sid_query_cmd(target: Path) -> List[str]:
     """以 PowerShell Get-Acl 取得包含 SecurityIdentifier（SID）、是否可解析名稱（Mapped）與擁有者 SID 之 JSON，與系統顯示語系無關。"""
-    ps_bin = "pwsh" if shutil.which("pwsh") else "powershell"
-    escaped = str(target).replace("'", "''")
-    script = (
-        f"$a = Get-Acl -LiteralPath '{escaped}'; "
-        "try { $ownerSid = $a.GetOwner([System.Security.Principal.SecurityIdentifier]).Value } "
-        "catch { try { $ownerSid = ([System.Security.Principal.NTAccount]$a.Owner).Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { $ownerSid = $null } }; "
-        "$entries = @($a.Access | ForEach-Object { "
-        "try { $sid = $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { $sid = $null }; "
-        "$mapped = $true; "
-        "if ($sid) { try { $null = ([System.Security.Principal.SecurityIdentifier]$sid).Translate([System.Security.Principal.NTAccount]) } catch { $mapped = $false } }; "
-        "[PSCustomObject]@{ Sid = $sid; Mapped = $mapped; Type = $_.AccessControlType.ToString(); Rights = $_.FileSystemRights.ToString() } "
-        "}); "
-        "[PSCustomObject]@{ OwnerSid = $ownerSid; Entries = $entries } | ConvertTo-Json -Depth 4 -Compress"
-    )
+    ps_bin = get_powershell_executable()
+    script = build_acl_sid_query_script(str(target))
     return [ps_bin, "-NoProfile", "-Command", script]
 
 
 def _build_acl_remove_sid_cmd(target: Path, sid_str: str) -> List[str]:
-    """D68：透過 .NET FileSecurity 以 SecurityIdentifier 物件直接移除指定主體之明確 Allow 規則（不經名稱解析）。"""
-    ps_bin = "pwsh" if shutil.which("pwsh") else "powershell"
-    escaped = str(target).replace("'", "''")
-    sid_clean = sid_str.strip().upper()
-    if not sid_clean.startswith("S-1-"):
-        raise ValueError(f"無效的 SID: {sid_str}")
-    script = (
-        f"$p = '{escaped}'; "
-        f"$sid = New-Object System.Security.Principal.SecurityIdentifier('{sid_clean}'); "
-        "$acl = Get-Acl -LiteralPath $p; "
-        "$rules = @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]) "
-        "| Where-Object { $_.IdentityReference -eq $sid -and $_.AccessControlType -eq [System.Security.AccessControlType]::Allow }); "
-        "if ($rules.Count -eq 0) { exit 4 }; "
-        "foreach ($r in $rules) { [void]$acl.RemoveAccessRuleSpecific($r) }; "
-        "Set-Acl -LiteralPath $p -AclObject $acl"
-    )
-    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    """D68/D70：透過集中產生之 PowerShell 腳本與 SecurityIdentifier 物件直接移除指定主體明確 Allow 規則。"""
+    ps_bin = get_powershell_executable()
+    script = build_acl_remove_sid_script(str(target), sid_str)
+    encoded = encode_powershell_script(script)
     return [ps_bin, "-NoProfile", "-EncodedCommand", encoded]
 
 
@@ -1100,11 +1083,11 @@ def save_windows_acl_sddl(
     *,
     acl_runner: Callable[[Sequence[str]], subprocess.CompletedProcess[str]],
 ) -> Optional[str]:
-    """D56：讀取並保存目標檔既有 Windows ACL 之 SDDL 字串供回滾還原。"""
-    ps_bin = "pwsh" if shutil.which("pwsh") else "powershell"
-    escaped = str(target).replace("'", "''")
+    """D56/D70：讀取並保存目標檔既有 Windows ACL 之 SDDL 字串供回滾還原。"""
+    ps_bin = get_powershell_executable()
+    script = build_acl_save_sddl_script(str(target))
     try:
-        proc = acl_runner([ps_bin, "-NoProfile", "-Command", f"(Get-Acl -LiteralPath '{escaped}').Sddl"])
+        proc = acl_runner([ps_bin, "-NoProfile", "-Command", script])
     except OSError:
         return None
     if proc.returncode != 0 or not (proc.stdout or "").strip():
@@ -1118,15 +1101,9 @@ def restore_windows_acl_sddl(
     *,
     acl_runner: Callable[[Sequence[str]], subprocess.CompletedProcess[str]],
 ) -> bool:
-    """D56：還原目標檔原 Windows ACL 之 SDDL 字串。"""
-    ps_bin = "pwsh" if shutil.which("pwsh") else "powershell"
-    escaped = str(target).replace("'", "''")
-    escaped_sddl = sddl.replace("'", "''")
-    script = (
-        f"$acl = Get-Acl -LiteralPath '{escaped}'; "
-        f"$acl.SetSecurityDescriptorSddlForm('{escaped_sddl}'); "
-        f"Set-Acl -LiteralPath '{escaped}' -AclObject $acl"
-    )
+    """D56/D70：還原目標檔原 Windows ACL 之 SDDL 字串。"""
+    ps_bin = get_powershell_executable()
+    script = build_acl_restore_sddl_script(str(target), sddl)
     try:
         proc = acl_runner([ps_bin, "-NoProfile", "-Command", script])
         return proc.returncode == 0
