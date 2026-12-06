@@ -47,6 +47,7 @@ from mesh.discovery import (
     create_discovery_packet,
     verify_discovery_packet,
 )
+from mesh.sync_exclude import SyncExcludeManager
 from mesh.three_way_merge import three_way_merge_text
 from mesh.transport import SecureTransport
 from security.notify import prompt_desktop_approval
@@ -787,6 +788,7 @@ class MeshDaemon:
         agents_root=None,
         key_id: Optional[str] = None,
         auto_approve_same_key: bool = False,
+        exclude_clock: Optional[Callable[[], float]] = None,
     ):
         self.security_root = security_root or (Path.home() / ".agents" / "security")
         self.memory_root = memory_root or (Path.home() / ".agents" / "memory")
@@ -799,6 +801,8 @@ class MeshDaemon:
         base_scope = key_id if key_id else "default"
         self.sync_base_dir = self.memory_root / "sync_base" / base_scope
         self.vector_clock_file = self.memory_root / f"sync_vectors_{base_scope}.json"
+        self.sync_exclude = SyncExcludeManager(self.agents_root, clock=exclude_clock)
+        self._applying_skills: set[str] = set()
 
         self.cluster_token = cluster_token or get_cluster_token(self.security_root)
         if cluster_token is not None and self.cluster_token == hashlib.sha256(b"agent_mesh_sovereign_cluster_v1").digest():
@@ -873,6 +877,9 @@ class MeshDaemon:
             "merged_auto": 0,
             "conflicts": [],
             "conflict_copies": [],
+            "excluded_skills": 0,
+            "tombstoned_skills": 0,
+            "exclude_config_error": "",
         }
 
     def _retry_file(self) -> Path:
@@ -1199,12 +1206,63 @@ class MeshDaemon:
         files_meta.sort()
         return hashlib.sha256("|".join(files_meta).encode()).hexdigest()[:12]
 
+    def _is_rel_sync_excluded(self, rel_posix: str) -> bool:
+        return self.sync_exclude.is_rel_excluded(rel_posix)
+
+    def _clear_skill_sync_state(self, skill_name: str) -> None:
+        """D74：標記技能時先備份至 conf 同層 backups/，再以既有有鎖機制清除向量時鐘與合併基準。"""
+        prefix = f"skills/{skill_name}/"
+        exact = f"skills/{skill_name}"
+        ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        backup_dir = self.agents_root / "backups" / f"tombstone-{ts}"
+        with journal_append_lock(self.vector_clock_file):
+            clocks = self._load_vector_clocks()
+            removed_vc: Dict[str, Any] = {}
+            for k in list(clocks.keys()):
+                if k == "__pending__" and isinstance(clocks[k], dict):
+                    pend = clocks[k]
+                    for pk in list(pend.keys()):
+                        if pk == exact or pk.startswith(prefix):
+                            removed_vc[f"__pending__/{pk}"] = pend.pop(pk)
+                elif k == exact or k.startswith(prefix):
+                    removed_vc[k] = clocks.pop(k)
+            if removed_vc:
+                backup_dir.mkdir(parents=True, exist_ok=True)
+                _atomic_write_bytes(
+                    backup_dir / f"{skill_name}_vector_clocks.json",
+                    json.dumps(removed_vc, ensure_ascii=False, indent=2).encode("utf-8"),
+                )
+                self._save_vector_clocks(clocks, must_exist=self.vector_clock_file.exists())
+
+        skill_base_dir = self.sync_base_dir / "skills" / skill_name
+        if skill_base_dir.exists():
+            dest_base = backup_dir / "sync_base" / "skills" / skill_name
+            dest_base.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                shutil.copytree(skill_base_dir, dest_base, dirs_exist_ok=True)
+            except OSError:
+                pass
+            shutil.rmtree(skill_base_dir, ignore_errors=True)
+
+    def _refresh_sync_exclude_and_tombstones(self) -> None:
+        self.sync_exclude.advance_tombstones(
+            self.skills_root,
+            builtin_excluded=self.EXCLUDED_SKILLS,
+            applying_skills=self._applying_skills,
+            on_tombstone=self._clear_skill_sync_state,
+        )
+        self.last_sync_stats["excluded_skills"] = len(self.sync_exclude.excluded_skills)
+        self.last_sync_stats["tombstoned_skills"] = len(self.sync_exclude.tombstoned_skills)
+        self.last_sync_stats["exclude_config_error"] = self.sync_exclude.last_config_error
+
     def _get_local_skills_manifest(self) -> dict[str, str]:
         if not self.skills_root.exists():
             return {}
         manifest = {}
         for d in self.skills_root.iterdir():
             if (d.is_dir() or (d.is_symlink() and d.exists())) and d.name not in self.EXCLUDED_SKILLS:
+                if self.sync_exclude.is_skill_excluded(d.name):
+                    continue
                 manifest[d.name] = self._compute_skill_hash(d)
         return manifest
 
@@ -1265,7 +1323,7 @@ class MeshDaemon:
             pending[rel] = (sha, mtime_sec, fp, signature)
 
         def _process_portable_file(rel: str, fp: Path, *, force: bool = False) -> None:
-            if not _is_portable_rel_path(rel, include_skills=include_skills):
+            if not _is_portable_rel_path(rel, include_skills=include_skills) or self._is_rel_sync_excluded(rel):
                 return
             if rel in blocked_pending:
                 return
@@ -1574,7 +1632,7 @@ class MeshDaemon:
         return sorted(selected)
 
     def _package_portable_files(self, rel_paths: Iterable[str]) -> Optional[str]:
-        paths = [r for r in rel_paths if _is_portable_rel_path(r, include_skills=True)]
+        paths = [r for r in rel_paths if _is_portable_rel_path(r, include_skills=True) and not self._is_rel_sync_excluded(r)]
         self._last_package_skipped_paths = set()
         if not paths:
             return None
@@ -1649,7 +1707,7 @@ class MeshDaemon:
                         rel_posix = Path(member.filename).as_posix()
                         if Path(member.filename).is_absolute() or ".." in Path(member.filename).parts:
                             continue
-                        if _is_portable_rel_path(rel_posix, include_skills=True):
+                        if _is_portable_rel_path(rel_posix, include_skills=True) and not self._is_rel_sync_excluded(rel_posix):
                             peer_blobs[rel_posix] = zf.read(member)
             except Exception:
                 # 整份封包毀損時不能宣稱成功同步。
@@ -1844,7 +1902,7 @@ class MeshDaemon:
                 try:
                     if Path(member.filename).is_absolute() or ".." in Path(member.filename).parts:
                         raise ValueError("invalid path")
-                    if not _is_portable_rel_path(rel_posix, include_skills=True):
+                    if not _is_portable_rel_path(rel_posix, include_skills=True) or self._is_rel_sync_excluded(rel_posix):
                         raise ValueError("unsupported path")
                     stage = "path_resolution"
                     dest_file = self._resolve_local_portable_path(rel_posix)
@@ -1934,7 +1992,7 @@ class MeshDaemon:
         return report if return_details else report["applied"]
 
     def _package_skill(self, skill_name: str):
-        if not skill_name or skill_name in self.EXCLUDED_SKILLS:
+        if not skill_name or skill_name in self.EXCLUDED_SKILLS or self.sync_exclude.is_skill_excluded(skill_name):
             return None
         skill_dir = self.skills_root / skill_name
         if not skill_dir.exists():
@@ -1958,7 +2016,7 @@ class MeshDaemon:
             return None
 
     def _unpack_skill(self, skill_name: str, b64_pkg: str) -> bool:
-        if not skill_name or skill_name in self.EXCLUDED_SKILLS or "/" in skill_name or "\\" in skill_name or ".." in skill_name:
+        if not skill_name or skill_name in self.EXCLUDED_SKILLS or self.sync_exclude.is_skill_excluded(skill_name) or "/" in skill_name or "\\" in skill_name or ".." in skill_name:
             return False
         target_dir = self.skills_root / skill_name
         try:
@@ -2186,6 +2244,7 @@ class MeshDaemon:
                     deltas_for_peer.append({"journal": j_file.name, "lines": new_lines})
             self.last_sync_stats["outgoing_events"] += sum(len(d["lines"]) for d in deltas_for_peer)
 
+            self._refresh_sync_exclude_and_tombstones()
             _perf_end(self.agents_root, "server", "compute_deltas", _deltas_start)
             my_skills = _perf_call(self.agents_root, "server", "own_mf_skills", self._get_local_skills_manifest, )
             server_skills_packages = {}
@@ -2196,7 +2255,7 @@ class MeshDaemon:
                     if pkg:
                         server_skills_packages[s_name] = pkg
             for s_name in peer_skills:
-                if s_name not in my_skills and s_name not in self.EXCLUDED_SKILLS and peer_portable is None:
+                if s_name not in my_skills and s_name not in self.EXCLUDED_SKILLS and not self.sync_exclude.is_skill_excluded(s_name) and peer_portable is None:
                     skills_needed_from_peer.append(s_name)
 
             my_portable = _perf_call(self.agents_root, "server", "own_mf_portable", self._get_local_portable_manifest, include_skills=True)
@@ -2449,7 +2508,8 @@ class MeshDaemon:
             push_back_paths = sorted(set(push_back_paths))
             deferred = {h for h, rec in active_retries.items() if float(rec.get("retry_after", 0)) > now}
             push_back_paths = [rel for rel in push_back_paths
-                               if hashlib.sha256(rel.encode("utf-8", errors="surrogatepass")).hexdigest() not in deferred]
+                               if hashlib.sha256(rel.encode("utf-8", errors="surrogatepass")).hexdigest() not in deferred
+                               and not self._is_rel_sync_excluded(rel)]
             self.last_sync_stats["outgoing_portable_deferred"] = len(deferred)
             self.last_sync_stats["incoming_portable"] += inc_p
             self.last_sync_stats["incoming_skills"] += inc_skill_cnt
@@ -2594,6 +2654,7 @@ class MeshDaemon:
                 sock.close()
                 raise
             self.last_sync_stats = self._empty_stats()
+            self._refresh_sync_exclude_and_tombstones()
             self._server_generation += 1
             generation = self._server_generation
             self.is_running = True
