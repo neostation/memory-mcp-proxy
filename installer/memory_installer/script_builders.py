@@ -29,6 +29,58 @@ KNOWN_DOTNET_TYPES: Dict[str, Tuple[str, ...]] = {
     "string[]": (),
 }
 
+# 所有傳給外部直譯器之腳本清冊（D70 B 組：共 8 項）
+EXTERNAL_SCRIPT_INVENTORY: Tuple[Dict[str, str], ...] = (
+    {
+        "name": "build_acl_sid_query_script",
+        "interpreter": "powershell",
+        "source": "memory_installer/script_builders.py",
+        "verification": "靜態 .NET 型別白名單與括號／引號平衡；有 PowerShell 時執行 Parser::ParseInput 與型別解析",
+    },
+    {
+        "name": "build_acl_remove_sid_script",
+        "interpreter": "powershell",
+        "source": "memory_installer/script_builders.py",
+        "verification": "靜態 .NET 型別白名單與括號／引號平衡、SID 嚴格驗證；有 PowerShell 時執行語法與型別解析",
+    },
+    {
+        "name": "build_acl_save_sddl_script",
+        "interpreter": "powershell",
+        "source": "memory_installer/script_builders.py",
+        "verification": "靜態括號／引號平衡與單引號跳脫；有 PowerShell 時執行語法解析",
+    },
+    {
+        "name": "build_acl_restore_sddl_script",
+        "interpreter": "powershell",
+        "source": "memory_installer/script_builders.py",
+        "verification": "靜態括號／引號平衡與單引號／控制字元驗證；有 PowerShell 時執行語法解析",
+    },
+    {
+        "name": "install.ps1",
+        "interpreter": "powershell",
+        "source": "installer/install.ps1",
+        "verification": "靜態 .NET 型別白名單與括號／引號平衡；有 PowerShell 時執行 Parser::ParseInput 與型別解析",
+    },
+    {
+        "name": "posix_shim",
+        "interpreter": "sh",
+        "source": "memory_installer/script_builders.py (POSIX_SHIM_CONTENT)",
+        "verification": "靜態 shebang 與 set -eu 檢查；有 sh 時執行 sh -n 語法檢查",
+    },
+    {
+        "name": "install.sh",
+        "interpreter": "bash",
+        "source": "installer/install.sh",
+        "verification": "靜態 shebang 與 set -euo pipefail 檢查；有 bash 時執行 bash -n 語法檢查",
+    },
+    {
+        "name": "windows_shim",
+        "interpreter": "cmd",
+        "source": "memory_installer/script_builders.py (WINDOWS_SHIM_CONTENT)",
+        "verification": "靜態 @echo off、CRLF 換行、括號／引號平衡與 exit /b 檢查；Windows 環境檢查可執行環境",
+    },
+)
+
 _SID_PATTERN = re.compile(r"^S-1-[0-9]+(?:-[0-9]+)*$")
 
 POSIX_SHIM_CONTENT = (

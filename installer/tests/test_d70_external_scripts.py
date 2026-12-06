@@ -15,7 +15,10 @@ if str(INSTALLER_ROOT) not in sys.path:
 
 from memory_installer.clients import _build_acl_remove_sid_cmd, _build_acl_sid_query_cmd
 from memory_installer.script_builders import (
+    EXTERNAL_SCRIPT_INVENTORY,
     KNOWN_DOTNET_TYPES,
+    POSIX_SHIM_CONTENT,
+    WINDOWS_SHIM_CONTENT,
     build_acl_remove_sid_script,
     build_acl_restore_sddl_script,
     build_acl_save_sddl_script,
@@ -74,17 +77,52 @@ def _check_balanced_ps_delimiters(script: str) -> list[str]:
     return errors
 
 
+def _strip_ps_string_literals(script: str) -> str:
+    """移除 PowerShell 單／雙引號字串字面值內容，避免正則字元集（如 '^[Yy]'）被誤判為型別。"""
+    out: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(script)
+    while i < n:
+        ch = script[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and script[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+                out.append("''")
+        elif in_double:
+            if ch == "`" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+                out.append('""')
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            else:
+                out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def validate_powershell_script_static(name: str, script: str) -> list[str]:
     """D70 靜態檢查：驗證所有 .NET 型別與靜態成員皆在 KNOWN_DOTNET_TYPES 白名單內，且括號／引號平衡。"""
     errors: list[str] = []
     for err in _check_balanced_ps_delimiters(script):
         errors.append(f"{name}: {err}")
 
-    for type_name in _PS_TYPE_TOKEN_RE.findall(script):
+    code_only = _strip_ps_string_literals(script)
+    for type_name in _PS_TYPE_TOKEN_RE.findall(code_only):
         if type_name not in KNOWN_DOTNET_TYPES:
             errors.append(f"{name}: 未知或未登記的 .NET 型別 [{type_name}]")
 
-    for type_name, member in _PS_STATIC_MEMBER_RE.findall(script):
+    for type_name, member in _PS_STATIC_MEMBER_RE.findall(code_only):
         allowed_members = KNOWN_DOTNET_TYPES.get(type_name)
         if allowed_members is None:
             errors.append(f"{name}: 靜態成員存取使用未登記型別 [{type_name}]::{member}")
@@ -96,10 +134,11 @@ def validate_powershell_script_static(name: str, script: str) -> list[str]:
 
 def validate_powershell_script_live(ps_bin: str, name: str, script: str) -> list[str]:
     """D70 直譯器實跑檢查（僅語法解析與型別解析，不執行任何變更）。"""
+    code_only = _strip_ps_string_literals(script)
     types_to_check = sorted(
         {
             t
-            for t in _PS_TYPE_TOKEN_RE.findall(script)
+            for t in _PS_TYPE_TOKEN_RE.findall(code_only)
             if t not in ("void", "switch", "string[]", "PSCustomObject")
         }
     )
@@ -187,6 +226,54 @@ class TestD70ExternalScripts(unittest.TestCase):
         for name, script in self._sample_ps_scripts().items():
             all_errors.extend(validate_powershell_script_live(ps_bin, name, script))
         self.assertEqual(all_errors, [])
+
+    def test_d70_inventory_covers_all_eight_external_scripts(self) -> None:
+        names = [item["name"] for item in EXTERNAL_SCRIPT_INVENTORY]
+        self.assertEqual(len(names), 8)
+        self.assertEqual(len(set(names)), 8)
+        for item in EXTERNAL_SCRIPT_INVENTORY:
+            self.assertTrue(item["interpreter"])
+            self.assertTrue(item["source"])
+            self.assertTrue(item["verification"])
+
+    def test_d70_install_ps1_static_and_live_interpreter_check(self) -> None:
+        ps1_path = INSTALLER_ROOT / "install.ps1"
+        ps1_text = ps1_path.read_text(encoding="utf-8")
+        static_errs = validate_powershell_script_static("install.ps1", ps1_text)
+        self.assertEqual(static_errs, [])
+
+        ps_bin = shutil.which("pwsh") or shutil.which("powershell")
+        if not ps_bin:
+            self.skipTest("此平台未安裝 pwsh 或 powershell，略過 install.ps1 直譯器實跑檢查")
+        live_errs = validate_powershell_script_live(ps_bin, "install.ps1", ps1_text)
+        self.assertEqual(live_errs, [])
+
+    def test_d70_posix_shell_scripts_static_and_live_syntax_check(self) -> None:
+        install_sh = (INSTALLER_ROOT / "install.sh").read_text(encoding="utf-8")
+        self.assertTrue(POSIX_SHIM_CONTENT.startswith("#!/usr/bin/env sh\nset -eu\n"))
+        self.assertTrue(install_sh.startswith("#!/usr/bin/env bash\nset -euo pipefail\n"))
+
+        sh_bin = shutil.which("sh")
+        if not sh_bin:
+            self.skipTest("此平台無 sh，略過 POSIX shell 語法檢查")
+        proc_shim = subprocess.run([sh_bin, "-n"], input=POSIX_SHIM_CONTENT, text=True, capture_output=True, check=False)
+        self.assertEqual(proc_shim.returncode, 0, proc_shim.stderr)
+
+        bash_bin = shutil.which("bash")
+        if not bash_bin:
+            self.skipTest("此平台無 bash，略過 install.sh 語法檢查")
+        proc_bash = subprocess.run([bash_bin, "-n", str(INSTALLER_ROOT / "install.sh")], text=True, capture_output=True, check=False)
+        self.assertEqual(proc_bash.returncode, 0, proc_bash.stderr)
+
+    def test_d70_windows_batch_shim_static_and_crlf_check(self) -> None:
+        self.assertTrue(WINDOWS_SHIM_CONTENT.startswith("@echo off\r\n"))
+        self.assertIn("exit /b 2\r\n", WINDOWS_SHIM_CONTENT)
+        # 確認每一行皆為 CRLF，無孤立 LF
+        without_crlf = WINDOWS_SHIM_CONTENT.replace("\r\n", "")
+        self.assertNotIn("\n", without_crlf)
+        self.assertEqual(WINDOWS_SHIM_CONTENT.count("("), WINDOWS_SHIM_CONTENT.count(")"))
+        for idx, line in enumerate(WINDOWS_SHIM_CONTENT.split("\r\n"), start=1):
+            self.assertEqual(line.count('"') % 2, 0, f"windows_shim 第 {idx} 行雙引號未成對: {line}")
 
 
 if __name__ == "__main__":
