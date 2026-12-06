@@ -1192,7 +1192,7 @@ class TestStage3Clients(unittest.TestCase):
             )
             self.assertTrue(p_win["needs_repair"])
             self.assertEqual(p_win["details"]["gemini"]["status"], "permission_too_open")
-            self.assertEqual(p_win["permission_issues"][0]["excess_categories"], ["other_principal"])
+            self.assertEqual(p_win["permission_issues"][0]["excess_categories"], ["other_user"])
 
             a_win = apply_clients(
                 home, agents, apply=True, selected_clients=["gemini"], port=49210,
@@ -1201,6 +1201,209 @@ class TestStage3Clients(unittest.TestCase):
             self.assertTrue(a_win["ok"])
             self.assertEqual(a_win["results"]["gemini_mcp"], "permission_tightened")
             self.assertIn(str(gem_cfg), a_win["tightened_permissions"])
+
+    def test_d62_windows_acl_sid_fine_grained_categories_and_no_pii(self) -> None:
+        """D62：Windows ACL 過寬 SID 應細分為 6 種匿名類別且不輸出帳號名稱或個人 SID。"""
+        import memory_installer.clients as clients_mod
+        raw = json.dumps({
+            "OwnerSid": "S-1-5-21-1000-1001",
+            "Entries": [
+                {"Sid": "S-1-5-18", "Type": "Allow", "Rights": "FullControl"},
+                {"Sid": "S-1-5-32-544", "Type": "Allow", "Rights": "FullControl"},
+                {"Sid": "S-1-5-21-1000-1001", "Type": "Allow", "Rights": "FullControl"},
+                {"Sid": "S-1-1-0", "Type": "Allow", "Rights": "Read"},
+                {"Sid": "S-1-15-2-1", "Type": "Allow", "Rights": "Read"},
+                {"Sid": "S-1-3-0", "Type": "Allow", "Rights": "Read"},
+                {"Sid": "S-1-5-19", "Type": "Allow", "Rights": "Read"},
+                {"Sid": "S-1-5-80-12345", "Type": "Allow", "Rights": "Read"},
+                {"Sid": "S-1-5-21-1000-9999", "Type": "Allow", "Rights": "Read"},
+                {"Sid": "S-1-16-8192", "Type": "Allow", "Rights": "Read"},
+            ],
+        })
+        allowed, broad, sid_ok = clients_mod._classify_windows_acl_sids(
+            raw, current_user_sid="S-1-5-21-1000-1001"
+        )
+        self.assertTrue(sid_ok)
+        self.assertEqual(allowed, ["system_or_admin", "owner"])
+        self.assertEqual(
+            broad,
+            ["broad_group", "app_package", "creator_owner", "service_account", "other_user", "unclassified"],
+        )
+        serialized = json.dumps({"allowed": allowed, "broad": broad})
+        self.assertNotIn("S-1-5-21-", serialized)
+
+    def test_d59_default_acl_runner_uses_full_env_and_never_fakes_tighten_success(self) -> None:
+        """D59：ACL 執行器保留完整環境；收緊失敗或驗證未通過時回報 tighten_failed 並避免 auto 無限 repair 迴圈。"""
+        import memory_installer.clients as clients_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            agents = home / ".agents"
+            (agents / "security").mkdir(parents=True)
+            tok_file = agents / "security" / "mcp_proxy.token"
+            tok = "a" * 64
+            tok_file.write_text(tok + "\n", encoding="utf-8")
+
+            # 1) 驗證 _default_acl_runner 使用完整系統環境（不會如 build_external_cli_env 濾掉系統變數）
+            orig_sentinel = os.environ.get("INST01_D59_ENV_SENTINEL")
+            os.environ["INST01_D59_ENV_SENTINEL"] = "kept_for_acl"
+            try:
+                proc = clients_mod._default_acl_runner(
+                    [sys.executable, "-c", "import os; print(os.environ.get('INST01_D59_ENV_SENTINEL', ''))"],
+                    home_dir=home,
+                )
+                self.assertEqual(proc.returncode, 0)
+                self.assertEqual(proc.stdout.strip(), "kept_for_acl")
+            finally:
+                if orig_sentinel is None:
+                    os.environ.pop("INST01_D59_ENV_SENTINEL", None)
+                else:
+                    os.environ["INST01_D59_ENV_SENTINEL"] = orig_sentinel
+
+            # 2) 驗證四種失敗情境皆產生結構化 diagnostics 且不回報成功
+            target_sample = root / "sample.json"
+            target_sample.write_text("{}", encoding="utf-8")
+
+            def runner_icacls_missing(args):
+                if args[0] == "whoami":
+                    return subprocess.CompletedProcess(args, 0, '"HOST\\AliceSecret","S-1-5-21-1000"\n', "")
+                if "/inheritance:r" in args:
+                    raise FileNotFoundError("icacls")
+                return subprocess.CompletedProcess(
+                    args, 0,
+                    json.dumps({
+                        "OwnerSid": "S-1-5-21-1000",
+                        "Entries": [
+                            {"Sid": "S-1-5-21-1000", "Type": "Allow", "Rights": "FullControl"},
+                            {"Sid": "S-1-1-0", "Type": "Allow", "Rights": "Read"},
+                        ],
+                    }),
+                    "",
+                )
+
+            def runner_icacls_nonzero(args):
+                if args[0] == "whoami":
+                    return subprocess.CompletedProcess(args, 0, '"HOST\\AliceSecret","S-1-5-21-1000"\n', "")
+                if "/inheritance:r" in args:
+                    return subprocess.CompletedProcess(args, 5, "", "Access denied for AliceSecret")
+                return subprocess.CompletedProcess(
+                    args, 0,
+                    json.dumps({
+                        "OwnerSid": "S-1-5-21-1000",
+                        "Entries": [
+                            {"Sid": "S-1-5-21-1000", "Type": "Allow", "Rights": "FullControl"},
+                            {"Sid": "S-1-1-0", "Type": "Allow", "Rights": "Read"},
+                        ],
+                    }),
+                    "",
+                )
+
+            def runner_verify_still_broad(args):
+                if args[0] == "whoami":
+                    return subprocess.CompletedProcess(args, 0, '"HOST\\AliceSecret","S-1-5-21-1000"\n', "")
+                if "/inheritance:r" in args:
+                    return subprocess.CompletedProcess(args, 0, "ok\n", "")
+                return subprocess.CompletedProcess(
+                    args, 0,
+                    json.dumps({
+                        "OwnerSid": "S-1-5-21-1000",
+                        "Entries": [
+                            {"Sid": "S-1-5-21-1000", "Type": "Allow", "Rights": "FullControl"},
+                            {"Sid": "S-1-5-32-545", "Type": "Allow", "Rights": "Read"},
+                        ],
+                    }),
+                    "",
+                )
+
+            def runner_get_acl_fail(args):
+                if args[0] == "whoami":
+                    return subprocess.CompletedProcess(args, 0, '"HOST\\AliceSecret","S-1-5-21-1000"\n', "")
+                return subprocess.CompletedProcess(args, 1, "", "Get-Acl failed")
+
+            for fn, expected_tools in [
+                (runner_get_acl_fail, ["whoami", "get_acl_query"]),
+                (runner_icacls_missing, ["whoami", "get_acl_query", "icacls"]),
+                (runner_icacls_nonzero, ["whoami", "get_acl_query", "icacls"]),
+                (runner_verify_still_broad, ["whoami", "get_acl_query", "icacls", "get_acl_verify"]),
+            ]:
+                res = clients_mod._inspect_and_tighten_windows_acl(target_sample, acl_runner=fn)
+                self.assertEqual(res["status"], "unverified")
+                self.assertFalse(res["tightened"])
+                self.assertEqual([d["tool"] for d in res["diagnostics"]], expected_tools)
+                dump = json.dumps(res, ensure_ascii=False)
+                self.assertNotIn("AliceSecret", dump)
+                self.assertNotIn("S-1-5-21-1000", dump)
+
+            # 3) 整合測試：已接線但 ACL 無法收緊 -> apply_clients 回報 tighten_failed 與 ok_with_warnings，
+            #    且後續 probe_environment(auto) 回傳 ok_with_warnings（不陷入無限 repair 迴圈）
+            (home / ".gemini").mkdir()
+            gem_cfg = home / ".gemini" / "settings.json"
+            gem_cfg.write_text(json.dumps({
+                "mcpServers": {
+                    "memory-mcp-proxy": {
+                        "httpUrl": "http://127.0.0.1:49210/mcp",
+                        "headers": {"Authorization": f"Bearer {tok}"},
+                    }
+                }
+            }), encoding="utf-8")
+
+            a_fail = apply_clients(
+                home, agents, apply=True, selected_clients=["gemini"], port=49210,
+                acl_runner=runner_verify_still_broad, windows_acl_mode=True,
+            )
+            self.assertTrue(a_fail["ok"])
+            self.assertTrue(a_fail["ok_with_warnings"])
+            self.assertEqual(a_fail["status"], "ok_with_warnings")
+            self.assertEqual(a_fail["results"]["gemini_mcp"], "tighten_failed")
+            self.assertIn(str(gem_cfg), a_fail["tighten_failed_paths"])
+            self.assertTrue(a_fail["attention_needed"])
+
+            # 模擬外部已建立基本架構與運作中服務，驗證 probe_environment 不再推薦 repair
+            (agents / "scripts").mkdir(parents=True, exist_ok=True)
+            (agents / "scripts" / "memory_mcp_proxy.py").write_text('PROXY_VERSION = "1.3.0"\n', encoding="utf-8")
+            (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text("# manage\n", encoding="utf-8")
+            (agents / "conf").mkdir(parents=True, exist_ok=True)
+            (agents / "memory").mkdir(parents=True, exist_ok=True)
+            (agents / "rules").mkdir(parents=True, exist_ok=True)
+            (agents / "AGENTS.md").write_text("# agents\n", encoding="utf-8")
+            payload = root / "payload"
+            payload.mkdir()
+            import hashlib as _hl
+            h = _hl.sha256((agents / "scripts" / "memory_mcp_proxy.py").read_bytes()).hexdigest()
+            manifest = {"version": "1.3.0", "files": {"scripts/memory_mcp_proxy.py": {"sha256": h}}}
+
+            from memory_installer.probe import probe_environment
+            from memory_installer.plan import build_plan
+            # 暫時替換 probe_clients 的 acl_runner 不可直接從 probe_environment 傳入，
+            # 驗證 load_unfixable_acl_paths 已正確寫入並可供 probe_environment 判定
+            unfixable = clients_mod.load_unfixable_acl_paths(agents)
+            self.assertIn(str(gem_cfg), unfixable)
+
+            # 在 POSIX 環境下模擬未手動修復但 unfixable 記錄存在之狀態（chmod 0o644 觸發 permission_too_open）
+            gem_cfg.chmod(0o644)
+            env_after = probe_environment(
+                home_dir=home,
+                agents_home=agents,
+                manifest=manifest,
+                selected_clients=["gemini"],
+                port=49210,
+                health_checker=lambda _p: {"ok": True, "version": "1.3.0"},
+            )
+            self.assertEqual(env_after["recommended_mode"], "ok_with_warnings")
+            plan_auto = build_plan(env_after, mode="auto", agents_home=agents, home_dir=home)
+            self.assertEqual(plan_auto["effective_mode"], "ok_with_warnings")
+
+            # 若使用者手動修復權限（chmod 0o600），probe_environment 自動恢復推薦 ok
+            gem_cfg.chmod(0o600)
+            env_fixed = probe_environment(
+                home_dir=home,
+                agents_home=agents,
+                manifest=manifest,
+                selected_clients=["gemini"],
+                port=49210,
+                health_checker=lambda _p: {"ok": True, "version": "1.3.0"},
+            )
+            self.assertEqual(env_fixed["recommended_mode"], "ok")
 
 
 if __name__ == "__main__":

@@ -304,6 +304,17 @@ def execute_apply(
             "exit_code": 0,
         }
 
+    if mode == "ok_with_warnings":
+        return redact_mapping({
+            "ok": True,
+            "mode": "ok_with_warnings",
+            "applied": False,
+            "status": "ok_with_warnings",
+            "warnings": list(plan.get("warnings", [])),
+            "clients_note": "部分設定檔權限過寬且先前自動收緊未通過驗證，請依診斷手動處理（不重複進入自動修復迴圈）",
+            "exit_code": 0,
+        }, agents_home=agents_home)
+
     if mode == "restore":
         uncommitted = check_uncommitted_transaction(agents_home)
         target_backup = backup_override
@@ -462,10 +473,13 @@ def execute_apply(
             _clear_active_tx(agents_home)
             return redact_mapping({
                 "ok": True,
-                "mode": "repair",
+                "mode": mode,
+                "status": "ok_with_warnings" if client_res.get("ok_with_warnings") else "repaired",
                 "applied": True,
                 "exit_code": 0,
                 "clients": client_res,
+                "warnings": client_res.get("warnings", []),
+                "attention_needed": client_res.get("attention_needed", []),
                 "clients_note": "已套用四個客戶端（Claude Code、Codex、Gemini CLI、Antigravity）MCP 接線與全域政策匯入",
                 "restore": restore_info,
             }, agents_home=agents_home)
@@ -737,6 +751,7 @@ def execute_apply(
         return redact_mapping({
             "ok": True,
             "mode": mode,
+            "status": "ok_with_warnings" if client_res.get("ok_with_warnings") else "applied",
             "applied": True,
             "exit_code": 0,
             "version": manifest.get("version"),
@@ -745,6 +760,8 @@ def execute_apply(
             "autostart_removed": autostart_removed,
             "health": health,
             "clients": client_res,
+            "warnings": client_res.get("warnings", []),
+            "attention_needed": client_res.get("attention_needed", []),
             "restore": restore_info,
         }, agents_home=agents_home)
     except Exception as exc:

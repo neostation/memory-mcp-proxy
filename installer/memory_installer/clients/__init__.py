@@ -505,9 +505,11 @@ def _edit_codex_toml_text(raw_text: str, *, port: int, token: str) -> Tuple[str,
 
 
 def _default_acl_runner(args: Sequence[str], *, home_dir: Optional[Path] = None) -> subprocess.CompletedProcess[str]:
+    """D59：ACL 工具需完整系統環境（如 SystemRoot/PSModulePath/PATHEXT）方能正常執行，不可套用精簡環境。"""
+    del home_dir
     return subprocess.run(
         list(args),
-        env=build_external_cli_env(home_dir=home_dir),
+        env=os.environ.copy(),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -530,19 +532,82 @@ _WIN_BROAD_SIDS = frozenset({
     "S-1-5-32-546",  # BUILTIN\Guests
     "S-1-5-7",       # Anonymous Logon
 })
+_WIN_CREATOR_OWNER_SIDS = frozenset({
+    "S-1-3-0",       # CREATOR OWNER
+    "S-1-3-1",       # CREATOR GROUP
+    "S-1-3-4",       # OWNER RIGHTS
+})
+_WIN_SERVICE_SIDS = frozenset({
+    "S-1-5-19",      # LOCAL SERVICE
+    "S-1-5-20",      # NETWORK SERVICE
+    "S-1-5-6",       # SERVICE
+})
+
+ACL_UNFIXABLE_FILENAME = "installer_acl_unfixable.json"
+
+
+def _categorize_excess_sid(sid_u: str) -> str:
+    """D62：將非擁有者／系統／管理員之授權 SID 細分為匿名安全類別，不輸出帳號名稱或個人 SID。"""
+    if sid_u in _WIN_BROAD_SIDS:
+        return "broad_group"
+    if sid_u.startswith("S-1-15-2-"):
+        return "app_package"
+    if sid_u in _WIN_CREATOR_OWNER_SIDS:
+        return "creator_owner"
+    if sid_u in _WIN_SERVICE_SIDS or sid_u.startswith("S-1-5-80-"):
+        return "service_account"
+    if sid_u.startswith("S-1-5-21-"):
+        return "other_user"
+    return "unclassified"
+
+
+def _run_acl_with_diag(
+    acl_runner: Callable[[Sequence[str]], subprocess.CompletedProcess[str]],
+    tool: str,
+    args: Sequence[str],
+) -> Tuple[Optional[subprocess.CompletedProcess[str]], Dict[str, Any]]:
+    """D59：執行單一 ACL 工具並產出不含帳號名稱或標準輸出之結構化診斷資訊。"""
+    try:
+        proc = acl_runner(args)
+        ok = proc.returncode == 0
+        return proc, {
+            "tool": tool,
+            "found": True,
+            "returncode": int(proc.returncode),
+            "status": "ok" if ok else "failed",
+        }
+    except FileNotFoundError:
+        return None, {
+            "tool": tool,
+            "found": False,
+            "returncode": None,
+            "status": "not_found",
+        }
+    except (OSError, subprocess.SubprocessError):
+        return None, {
+            "tool": tool,
+            "found": True,
+            "returncode": None,
+            "status": "failed",
+        }
+
+
+def _resolve_windows_owner_sid_with_diag(
+    acl_runner: Callable[[Sequence[str]], subprocess.CompletedProcess[str]],
+) -> Tuple[Optional[str], Dict[str, Any]]:
+    """D55/D59：取得目前使用者 SID（與語系無關）及診斷資訊。"""
+    who, diag = _run_acl_with_diag(acl_runner, "whoami", ["whoami", "/user", "/fo", "csv", "/nh"])
+    if who is not None and who.returncode == 0 and who.stdout:
+        parts = [p.strip().strip('"') for p in who.stdout.strip().splitlines()[0].split(",")]
+        if len(parts) >= 2 and parts[1].startswith("S-1-"):
+            return parts[1].upper(), diag
+    return None, diag
 
 
 def _resolve_windows_owner_sid(acl_runner: Callable[[Sequence[str]], subprocess.CompletedProcess[str]]) -> Optional[str]:
     """D55：取得目前使用者 SID（與語系無關），無法取得回 None。"""
-    try:
-        who = acl_runner(["whoami", "/user", "/fo", "csv", "/nh"])
-        if who.returncode == 0 and who.stdout:
-            parts = [p.strip().strip('"') for p in who.stdout.strip().splitlines()[0].split(",")]
-            if len(parts) >= 2 and parts[1].startswith("S-1-"):
-                return parts[1].upper()
-    except OSError:
-        pass
-    return None
+    sid, _ = _resolve_windows_owner_sid_with_diag(acl_runner)
+    return sid
 
 
 def _build_acl_sid_query_cmd(target: Path) -> List[str]:
@@ -613,12 +678,10 @@ def _classify_windows_acl_sids(
         elif sid_u in allowed_owner_sids:
             if "owner" not in allowed_cats:
                 allowed_cats.append("owner")
-        elif sid_u in _WIN_BROAD_SIDS:
-            if "broad_group" not in broad_cats:
-                broad_cats.append("broad_group")
         else:
-            if "other_principal" not in broad_cats:
-                broad_cats.append("other_principal")
+            cat = _categorize_excess_sid(sid_u)
+            if cat not in broad_cats:
+                broad_cats.append(cat)
     return allowed_cats, broad_cats, True
 
 
@@ -628,16 +691,20 @@ def _inspect_and_tighten_windows_acl(
     acl_runner: Callable[[Sequence[str]], subprocess.CompletedProcess[str]],
     owner_name: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """D46/D55：先以 SID 量測 Windows ACL，僅在非目標 SID 具讀取權時移除繼承並收緊後再驗證。"""
+    """D46/D55/D59：先以 SID 量測 Windows ACL，僅在非目標 SID 具讀取權時移除繼承並收緊後再驗證，並回報工具診斷資訊。"""
     del owner_name
-    current_user_sid = _resolve_windows_owner_sid(acl_runner)
-    try:
-        proc = acl_runner(_build_acl_sid_query_cmd(target))
-    except OSError:
+    diagnostics: List[Dict[str, Any]] = []
+    current_user_sid, who_diag = _resolve_windows_owner_sid_with_diag(acl_runner)
+    diagnostics.append(who_diag)
+
+    proc, q_diag = _run_acl_with_diag(acl_runner, "get_acl_query", _build_acl_sid_query_cmd(target))
+    diagnostics.append(q_diag)
+    if proc is None:
         return {
             "status": "unverified",
             "tightened": False,
             "categories": [],
+            "diagnostics": diagnostics,
             "warning": f"Windows 保護未能確認（無法執行存取控制工具）: {target}",
         }
     if proc.returncode != 0:
@@ -645,6 +712,7 @@ def _inspect_and_tighten_windows_acl(
             "status": "unverified",
             "tightened": False,
             "categories": [],
+            "diagnostics": diagnostics,
             "warning": f"Windows 保護未能確認（存取控制工具查詢失敗）: {target}",
         }
     allowed_cats, broad_cats, sid_ok = _classify_windows_acl_sids(proc.stdout or "", current_user_sid=current_user_sid)
@@ -653,6 +721,7 @@ def _inspect_and_tighten_windows_acl(
             "status": "unverified",
             "tightened": False,
             "categories": [],
+            "diagnostics": diagnostics,
             "warning": f"Windows 保護未能確認（無法取得安全識別碼）: {target}",
         }
     if not broad_cats:
@@ -660,28 +729,32 @@ def _inspect_and_tighten_windows_acl(
             "status": "already_private",
             "tightened": False,
             "categories": allowed_cats,
+            "diagnostics": diagnostics,
             "warning": None,
         }
 
     grant_args = ["icacls", str(target), "/inheritance:r", "/grant:r", "*S-1-5-18:F", "*S-1-5-32-544:F"]
     if current_user_sid:
         grant_args.append(f"*{current_user_sid}:F")
-    try:
-        fix_proc = acl_runner(grant_args)
-        verify_proc = acl_runner(_build_acl_sid_query_cmd(target))
-    except OSError:
+    fix_proc, fix_diag = _run_acl_with_diag(acl_runner, "icacls", grant_args)
+    diagnostics.append(fix_diag)
+    if fix_proc is None or fix_proc.returncode != 0:
         return {
             "status": "unverified",
             "tightened": False,
             "categories": allowed_cats + broad_cats,
-            "warning": f"Windows 保護未能確認（收緊存取控制清單失敗）: {target}",
+            "diagnostics": diagnostics,
+            "warning": f"Windows 保護未能確認（收緊存取控制清單失敗，請以管理員或手動確認檔案 ACL）: {target}",
         }
-    if fix_proc.returncode != 0 or verify_proc.returncode != 0:
+    verify_proc, v_diag = _run_acl_with_diag(acl_runner, "get_acl_verify", _build_acl_sid_query_cmd(target))
+    diagnostics.append(v_diag)
+    if verify_proc is None or verify_proc.returncode != 0:
         return {
             "status": "unverified",
             "tightened": False,
             "categories": allowed_cats + broad_cats,
-            "warning": f"Windows 保護未能確認（收緊後驗證失敗）: {target}",
+            "diagnostics": diagnostics,
+            "warning": f"Windows 保護未能確認（收緊後驗證失敗，請手動確認檔案 ACL）: {target}",
         }
     v_allowed, v_broad, v_sid_ok = _classify_windows_acl_sids(verify_proc.stdout or "", current_user_sid=current_user_sid)
     if not v_sid_ok or v_broad:
@@ -689,14 +762,68 @@ def _inspect_and_tighten_windows_acl(
             "status": "unverified",
             "tightened": False,
             "categories": v_allowed + v_broad,
-            "warning": f"Windows 保護未能確認（仍有非預期主體具讀取權或無法取得安全識別碼）: {target}",
+            "diagnostics": diagnostics,
+            "warning": f"Windows 保護未能確認（仍有非預期主體具讀取權或無法取得安全識別碼，請手動收緊檔案 ACL）: {target}",
         }
     return {
         "status": "tightened",
         "tightened": True,
         "categories": v_allowed,
+        "diagnostics": diagnostics,
         "warning": None,
     }
+
+
+def load_unfixable_acl_paths(agents_home: Path) -> Dict[str, Any]:
+    """D59：讀取先前已嘗試收緊但仍失敗／無法驗證之權限記錄（供避免 auto 無限 repair 迴圈）。"""
+    rec_path = agents_home / "backups" / ACL_UNFIXABLE_FILENAME
+    if not rec_path.is_file() or is_link_or_reparse(rec_path):
+        return {}
+    try:
+        data = json.loads(rec_path.read_text(encoding="utf-8"))
+        paths = data.get("paths") if isinstance(data, dict) else None
+        return dict(paths) if isinstance(paths, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _update_unfixable_acl_paths(
+    agents_home: Path,
+    failed_records: Dict[str, Dict[str, Any]],
+    cleared_paths: Sequence[str],
+) -> None:
+    """D59：更新或清除無法自動收緊之權限記錄。"""
+    if not agents_home.is_dir():
+        return
+    backups_dir = agents_home / "backups"
+    rec_path = backups_dir / ACL_UNFIXABLE_FILENAME
+    if not failed_records and not rec_path.exists():
+        return
+    current = load_unfixable_acl_paths(agents_home)
+    changed = False
+    for cp in cleared_paths:
+        if cp in current:
+            current.pop(cp, None)
+            changed = True
+    for fp, info in failed_records.items():
+        if current.get(fp) != info:
+            current[fp] = info
+            changed = True
+    if not changed:
+        return
+    if not current:
+        try:
+            rec_path.unlink()
+        except FileNotFoundError:
+            pass
+        return
+    mkdir_safe(backups_dir, anchor=agents_home, mode=0o755)
+    atomic_write_text(
+        rec_path,
+        json.dumps({"paths": current}, ensure_ascii=False, indent=2) + "\n",
+        anchor=agents_home,
+        mode=0o600,
+    )
 
 
 def save_windows_acl_sddl(
@@ -1282,8 +1409,11 @@ def apply_clients(
     touched_files: List[str] = []
     skipped_indeterminate: Dict[str, str] = {}
     tightened_permissions: List[str] = []
+    tighten_failed_paths: List[str] = []
+    failed_acl_records: Dict[str, Dict[str, Any]] = {}
+    cleared_acl_paths: List[str] = []
     warnings: List[str] = []
-    attention_needed: List[Dict[str, str]] = []
+    attention_needed: List[Dict[str, Any]] = []
     windows_acl_summary: Dict[str, Dict[str, Any]] = {}
     written_real_paths: set[Path] = set()
     backed_up_paths: set[Path] = set()
@@ -1305,6 +1435,7 @@ def apply_clients(
                         tightened_permissions.append(str(real))
                     else:
                         write_mode = orig_mode
+                    cleared_acl_paths.append(str(real))
                 else:
                     write_mode = orig_mode
             if backup_fn is not None and real not in backed_up_paths:
@@ -1320,45 +1451,76 @@ def apply_clients(
             windows_acl_summary[str(real)] = {
                 "status": acl_res["status"],
                 "categories": acl_res["categories"],
+                "diagnostics": acl_res.get("diagnostics", []),
             }
             if acl_res["tightened"]:
                 tightened_permissions.append(str(real))
+            if acl_res["status"] in ("tightened", "already_private"):
+                cleared_acl_paths.append(str(real))
+            else:
+                tighten_failed_paths.append(str(real))
+                failed_acl_records[str(real)] = {
+                    "status": acl_res["status"],
+                    "categories": acl_res["categories"],
+                    "diagnostics": acl_res.get("diagnostics", []),
+                }
             if acl_res["warning"]:
                 warnings.append(acl_res["warning"])
-                attention_needed.append({"path": str(real), "reason": acl_res["warning"]})
+                attention_needed.append({
+                    "path": str(real),
+                    "reason": acl_res["warning"],
+                    "diagnostics": acl_res.get("diagnostics", []),
+                })
         written_real_paths.add(real)
         if not existed and on_created_written is not None:
             on_created_written(real)
         touched_files.append(str(real))
 
     def _tighten_existing_token_file_if_needed(target: Path) -> str:
-        """D56：內容已一致但權限過寬時，僅收緊權限不改內容；無法確認時標示未能確認但不靜默成功。"""
+        """D56/D59：內容已一致但權限過寬時，僅收緊權限不改內容；失敗或無法確認時回傳 tighten_failed，絕不假成功。"""
         too_open, _excess, pwarn = _probe_token_file_permission(
             target, home_dir=home_dir, acl_runner=run_acl, windows_acl_mode=is_win_acl
         )
+        real = _resolve_in_home_target(target, home_dir=home_dir)
         if pwarn:
             warnings.append(pwarn)
-            attention_needed.append({"path": str(target), "reason": pwarn})
-            return "unchanged"
+            attention_needed.append({"path": str(real), "reason": pwarn, "diagnostics": []})
+            tighten_failed_paths.append(str(real))
+            failed_acl_records[str(real)] = {"status": "unverified", "categories": [], "diagnostics": []}
+            return "tighten_failed"
         if not too_open:
+            cleared_acl_paths.append(str(real))
             return "unchanged"
-        real = _resolve_in_home_target(target, home_dir=home_dir)
         if not is_win_acl:
             chmod_safe(real, 0o600, anchor=home_dir)
             tightened_permissions.append(str(real))
+            cleared_acl_paths.append(str(real))
             return "permission_tightened"
         acl_res = _inspect_and_tighten_windows_acl(real, acl_runner=run_acl)
         windows_acl_summary[str(real)] = {
             "status": acl_res["status"],
             "categories": acl_res["categories"],
+            "diagnostics": acl_res.get("diagnostics", []),
         }
-        if acl_res["tightened"]:
-            tightened_permissions.append(str(real))
-            return "permission_tightened"
+        if acl_res["tightened"] or acl_res["status"] == "already_private":
+            if acl_res["tightened"]:
+                tightened_permissions.append(str(real))
+            cleared_acl_paths.append(str(real))
+            return "permission_tightened" if acl_res["tightened"] else "unchanged"
         if acl_res["warning"]:
             warnings.append(acl_res["warning"])
-            attention_needed.append({"path": str(real), "reason": acl_res["warning"]})
-        return "unchanged"
+            attention_needed.append({
+                "path": str(real),
+                "reason": acl_res["warning"],
+                "diagnostics": acl_res.get("diagnostics", []),
+            })
+        tighten_failed_paths.append(str(real))
+        failed_acl_records[str(real)] = {
+            "status": acl_res["status"],
+            "categories": acl_res["categories"],
+            "diagnostics": acl_res.get("diagnostics", []),
+        }
+        return "tighten_failed"
 
     # 全域指令檔受管區塊（Claude、Codex、Gemini）；D45：有 .claude.json 但無 .claude 目錄時須建立目錄並寫入 CLAUDE.md
     for name, dotdir, inst_name in CLIENT_INSTRUCTION_MAP:
@@ -1542,9 +1704,14 @@ def apply_clients(
                     _write_text_with_tracking(target_ag, out_text, "clients/antigravity_mcp_config.json", contains_token=True)
                     results["antigravity_mcp"] = "wired"
 
+    _update_unfixable_acl_paths(agents_home, failed_acl_records, cleared_acl_paths)
+
     return {
         "ok": True,
         "applied": True,
+        "status": "ok_with_warnings" if tighten_failed_paths else "ok",
+        "ok_with_warnings": bool(tighten_failed_paths),
+        "tighten_failed_paths": tighten_failed_paths,
         "results": results,
         "touched_files": touched_files,
         "skipped_indeterminate": skipped_indeterminate,

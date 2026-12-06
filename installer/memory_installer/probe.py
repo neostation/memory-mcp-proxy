@@ -17,7 +17,7 @@ import urllib.error
 import urllib.request
 
 from . import DEFAULT_PROXY_PORT
-from .clients import probe_clients
+from .clients import load_unfixable_acl_paths, probe_clients
 from .fs_ops import read_file_once, resolve_checked_path
 from .redact import redact_mapping
 from .restore import list_incomplete_backups
@@ -260,6 +260,7 @@ def probe_environment(
         else:
             drift_status = "consistent"
 
+    acl_warnings: List[str] = list(clients_status.get("permission_warnings", []))
     if not has_agents_dir or not has_any_arch:
         recommended_mode = "new"
     elif not has_proxy:
@@ -287,7 +288,18 @@ def probe_environment(
         recommended_mode = "indeterminate"
         indeterminate_reasons.append(f"已安裝檔案雜湊與清冊不符（{len(file_mismatches)} 項）")
     elif clients_status.get("needs_repair"):
-        recommended_mode = "repair"
+        unfixable_paths = load_unfixable_acl_paths(ahome)
+        missing_items = clients_status.get("missing_wiring", [])
+        all_unfixable_acl = bool(missing_items) and all(
+            item.get("reason") == "permission_too_open"
+            and str(item.get("path") or "") in unfixable_paths
+            for item in missing_items
+        )
+        if all_unfixable_acl:
+            recommended_mode = "ok_with_warnings"
+            acl_warnings.append("部分設定檔權限過寬且先前自動收緊未通過驗證，請依診斷手動處理（不重複進入自動修復迴圈）")
+        else:
+            recommended_mode = "repair"
     elif clients_status.get("has_indeterminate"):
         recommended_mode = "indeterminate"
         for item in clients_status.get("indeterminate_clients", []):
@@ -345,6 +357,7 @@ def probe_environment(
         },
         "proxy_health": proxy_health,
         "recommended_mode": recommended_mode,
+        "acl_warnings": acl_warnings,
         "indeterminate_reasons": indeterminate_reasons,
     }
     # N1：預覽／探測路徑絕不讀取本機 token 檔，僅使用通用樣式遮罩

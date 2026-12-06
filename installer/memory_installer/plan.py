@@ -97,5 +97,6 @@ def build_plan(
         "service_commands": service_commands,
         "client_actions": client_actions,
         "indeterminate_reasons": list(env.get("indeterminate_reasons", [])) if effective_mode == "indeterminate" else [],
+        "warnings": list(env.get("acl_warnings", [])) if effective_mode == "ok_with_warnings" else [],
         "clients_note": "已檢查四個客戶端（Claude Code、Codex、Gemini CLI、Antigravity）MCP 接線與全域政策匯入（預覽不讀取 token）",
     }
