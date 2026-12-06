@@ -226,15 +226,12 @@ def _read_json_config(
     """回傳 (parsed_dict_or_none, indent, parse_state: 'missing'|'empty'|'invalid'|'unreadable'|'ok')。"""
     if not path.exists() and not is_link_or_reparse(path):
         return None, 2, "missing"
-    try:
-        real = _resolve_in_home_target(path, home_dir=home_dir)
-    except (OSError, PolicyViolationError):
-        return None, 2, "unreadable"
+    real = _resolve_in_home_target(path, home_dir=home_dir)
     if not real.is_file():
         return None, 2, "invalid"
     try:
         raw_bytes, _ = read_file_once(real, anchor=home_dir)
-    except (OSError, PolicyViolationError):
+    except OSError:
         return None, 2, "unreadable"
     if len(raw_bytes) == 0 or not raw_bytes.strip():
         return None, 2, "empty"
@@ -313,7 +310,7 @@ def _probe_instruction(
         return "indeterminate", real
     try:
         raw_bytes, _ = read_file_once(real, anchor=home_dir)
-    except (OSError, PolicyViolationError):
+    except OSError:
         return "indeterminate", real
     text = raw_bytes.decode("utf-8", errors="ignore")
     _, st = _upsert_policy_import_block(text, agents_home)
@@ -324,15 +321,12 @@ def _read_codex_toml(path: Path, *, home_dir: Path) -> Tuple[Optional[Dict[str, 
     """回傳 (parsed_dict_or_none, raw_text, parse_state: 'missing'|'empty'|'invalid'|'unreadable'|'ok')。"""
     if not path.exists() and not is_link_or_reparse(path):
         return None, "", "missing"
-    try:
-        real = _resolve_in_home_target(path, home_dir=home_dir)
-    except (OSError, PolicyViolationError):
-        return None, "", "unreadable"
+    real = _resolve_in_home_target(path, home_dir=home_dir)
     if not real.is_file():
         return None, "", "invalid"
     try:
         raw_bytes, _ = read_file_once(real, anchor=home_dir)
-    except (OSError, PolicyViolationError):
+    except OSError:
         return None, "", "unreadable"
     if len(raw_bytes) == 0 or not raw_bytes.strip():
         return None, "", "empty"
@@ -1376,11 +1370,11 @@ def apply_clients(
         if not cdir.is_dir() or is_link_or_reparse(cdir):
             continue
         inst_file = cdir / inst_name
+        real_inst = _resolve_in_home_target(inst_file, home_dir=home_dir)
+        existed = real_inst.is_file()
         try:
-            real_inst = _resolve_in_home_target(inst_file, home_dir=home_dir)
-            existed = real_inst.is_file()
             orig = read_file_once(real_inst, anchor=home_dir)[0].decode("utf-8") if existed else ""
-        except (OSError, PolicyViolationError):
+        except OSError:
             skipped_indeterminate[f"{name}_instruction"] = f"{name} 指令檔無法讀取，略過不覆寫"
             results[f"{name}_instruction"] = "indeterminate"
             continue

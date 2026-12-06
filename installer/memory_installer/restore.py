@@ -670,7 +670,11 @@ def restore_from_backup(
                     try:
                         _, cur_sha = read_file_once(target, anchor=resolved_home)
                         if cur_sha == expected_bak_sha:
-                            # D58：內容與備份完全相同（從未被改動）則略過，不寫入也不碰唯讀屬性
+                            # D58：內容與備份完全相同（從未被改動）則略過寫入；POSIX 若僅權限不同則只還原權限
+                            if os.name != "nt":
+                                bak_mode = bak.lstat().st_mode & 0o777
+                                if (target.lstat().st_mode & 0o777) != bak_mode:
+                                    chmod_safe(target, bak_mode, anchor=resolved_home)
                             continue
                     except (OSError, PolicyViolationError):
                         pass
