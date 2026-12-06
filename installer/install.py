@@ -114,6 +114,12 @@ def run_cli(
     uv_finder: Optional[Callable[[Path], Optional[str]]] = None,
 ) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except OSError:
+                pass
     try:
         assert_no_cli_secret_flags(raw_argv)
     except ValueError as exc:

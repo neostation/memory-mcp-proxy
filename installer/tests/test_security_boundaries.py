@@ -418,6 +418,49 @@ class TestSecurityBoundaries(unittest.TestCase):
             )
             self.assertTrue(res["ok"])
 
+    def test_windows_special_filenames_rejected_in_policy_and_manifest(self) -> None:
+        """A4：保留裝置名稱、尾隨點／空白、ADS 冒號、8.3 短檔名、受保護名稱大小寫變體皆須被策略與清冊驗證拒絕。"""
+        from memory_installer.policy import is_protected_rel_path, normalize_rel_path, validate_managed_rel_path
+
+        bad_rel_paths = [
+            "CON",
+            "scripts/NUL.py",
+            "AUX.txt",
+            "PRN",
+            "COM1.py",
+            "scripts/foo.",
+            "scripts/foo ",
+            "scripts/memory_mcp_proxy.py:zone",
+            "AGENTS~1.MD",
+            "scripts/MEM~1.PY",
+        ]
+        for bad in bad_rel_paths:
+            with self.assertRaises(PolicyViolationError, msg=bad):
+                normalize_rel_path(bad)
+            with self.assertRaises(PolicyViolationError, msg=bad):
+                validate_managed_rel_path(bad)
+
+        protected_case_variants = [
+            "AGENTS.MD",
+            "agents.md",
+            "MEMORY/MEMORY.DB",
+            "CONF/home.KEY",
+            "SECURITY/MCP_PROXY.TOKEN",
+        ]
+        for prot in protected_case_variants:
+            self.assertTrue(is_protected_rel_path(prot), prot)
+            with self.assertRaises(PolicyViolationError, msg=prot):
+                validate_managed_rel_path(prot)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = Path(tmp) / "payload"
+            (pdir / "scripts").mkdir(parents=True)
+            for bad in ("scripts/NUL.py", "scripts/foo.", "scripts/a:ads.py", "scripts/MEM~1.PY", "MEMORY/MEMORY.DB"):
+                manifest = {"version": "1.3.0", "files": {bad: {"sha256": "0" * 64, "mode": "0755"}}}
+                (pdir / "payload_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                with self.assertRaises(PayloadVerificationError, msg=bad):
+                    load_and_verify_manifest(pdir)
+
 
 if __name__ == "__main__":
     unittest.main()

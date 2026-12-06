@@ -59,6 +59,44 @@ class TestStage3ReparseLinks(unittest.TestCase):
                     offenders.append(f"{py}:S_ISLNK")
         self.assertEqual(offenders, [], f"發現未統一使用 is_link_or_reparse / is_stat_link_or_reparse 的檔案: {offenders}")
 
+    def test_resolve_skills_targets_inside_vs_outside_reparse_point(self) -> None:
+        """A3：家目錄內的重解析點 skills 目標應解析並去重；家目錄外者應一致被排除。"""
+        from memory_installer.clients import resolve_skills_targets
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            agents_skills = home / ".agents" / "skills"
+            agents_skills.mkdir(parents=True)
+            outside_skills = root / "outside_skills"
+            outside_skills.mkdir()
+
+            claude_skills = home / ".claude" / "skills"
+            codex_skills = home / ".codex" / "skills"
+            gemini_skills = home / ".gemini" / "skills"
+            for d in (claude_skills.parent, codex_skills.parent, gemini_skills.parent):
+                d.mkdir(parents=True, exist_ok=True)
+
+            claude_skills.mkdir()
+            codex_skills.mkdir()
+            gemini_skills.mkdir()
+
+            def fake_is_reparse(p: Path) -> bool:
+                return p in (claude_skills, codex_skills, gemini_skills)
+
+            orig_resolve = Path.resolve
+
+            def fake_resolve(self: Path, strict: bool = False) -> Path:
+                if self == claude_skills or self == codex_skills:
+                    return orig_resolve(agents_skills, strict=strict)
+                if self == gemini_skills:
+                    return orig_resolve(outside_skills, strict=strict)
+                return orig_resolve(self, strict=strict)
+
+            with mock.patch("memory_installer.clients.is_link_or_reparse", side_effect=fake_is_reparse), mock.patch.object(Path, "resolve", fake_resolve):
+                targets = resolve_skills_targets(home)
+            self.assertEqual(targets, [orig_resolve(agents_skills)])
+
 
 if __name__ == "__main__":
     unittest.main()

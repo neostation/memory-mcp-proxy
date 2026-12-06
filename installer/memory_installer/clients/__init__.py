@@ -498,7 +498,12 @@ def _edit_codex_toml_text(raw_text: str, *, port: int, token: str) -> Tuple[str,
 def _default_claude_runner(args: Sequence[str], *, home_dir: Optional[Path] = None) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     if home_dir is not None:
-        env["HOME"] = str(home_dir)
+        home_str = str(home_dir)
+        env["HOME"] = home_str
+        # Windows 上 Node/Claude CLI 優先讀取 USERPROFILE 與 AppData，必須一併隔離
+        env["USERPROFILE"] = home_str
+        env["APPDATA"] = str(home_dir / "AppData" / "Roaming")
+        env["LOCALAPPDATA"] = str(home_dir / "AppData" / "Local")
     return subprocess.run(
         list(args),
         env=env,
@@ -506,6 +511,8 @@ def _default_claude_runner(args: Sequence[str], *, home_dir: Optional[Path] = No
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=5.0,
         check=False,
     )
@@ -957,7 +964,11 @@ def apply_clients(
             else:
                 snap = _read_claude_entry_snapshot(home_dir)
                 if get_proc.returncode == 0 and not snap.get("had_entry"):
-                    snap["had_entry"] = True
+                    # 若 CLI 查得舊項目但 .claude.json 未含 URL，嘗試從輸出擷取 URL 供補償使用
+                    m_url = re.search(r"(?im)^\s*URL:\s*(\S+)", get_proc.stdout or "")
+                    if m_url:
+                        snap["had_entry"] = True
+                        snap["url"] = m_url.group(1).strip()
                 snap["changed"] = True
                 if backup_dir is not None:
                     atomic_write_bytes(

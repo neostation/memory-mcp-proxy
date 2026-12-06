@@ -251,6 +251,69 @@ class TestR5GroupA(unittest.TestCase):
             self.assertEqual(r2["exit_code"], 3)
             self.assertTrue(claude_md.is_file())
 
+    def test_restore_does_not_compensate_claude_when_claude_not_touched_and_runner_isolates_userprofile(self) -> None:
+        """A1 回歸：未動到 Claude 的交易還原時不得進入補償路徑；且 _default_claude_runner 隔離 USERPROFILE/AppData。"""
+        from unittest import mock
+        from memory_installer.clients import _default_claude_runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            agents = home / ".agents"
+            (home / ".codex").mkdir(parents=True)
+            payload = _make_payload(root)
+            fake_uv = root / "uv"
+            fake_uv.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_uv.chmod(0o755)
+
+            def runner_ok(action: str, _opts: Dict[str, Any]) -> Dict[str, Any]:
+                if action == "ensure-token":
+                    sec = agents / "security"
+                    sec.mkdir(parents=True, exist_ok=True)
+                    (sec / "mcp_proxy.token").write_text(("ef" * 32) + "\n", encoding="utf-8")
+                return {"ok": True, "action": action}
+
+            manifest = load_and_verify_manifest(payload)
+            probe = probe_environment(home_dir=home, payload_version="1.3.0", manifest=manifest, health_checker=lambda _: {"ok": True}, uv_finder=lambda _: str(fake_uv))
+            plan = build_plan(probe, mode="new", payload_root=payload, manifest=manifest, selected_clients=["codex"])
+            res = execute_apply(
+                plan,
+                home_dir=home,
+                agents_home=agents,
+                payload_root=payload,
+                selected_clients=["codex"],
+                service_runner=runner_ok,
+                health_checker=lambda _p: {"ok": True},
+                apply=True,
+            )
+            self.assertTrue(res["ok"])
+            bdir = Path(res["restore"]["manifest"]).parent
+            self.assertFalse((bdir / "claude_mcp_snapshot.json").exists())
+
+            # 若還原誤觸發 Claude 補償，將因 claude_runner 拋錯或失敗而顯現
+            r_ok = restore_from_backup(
+                bdir,
+                agents_home=agents,
+                home_dir=home,
+                apply=True,
+                service_runner=lambda a, _o: {"ok": True, "action": a},
+                health_checker=lambda _p: {"ok": True},
+                claude_cli_finder=lambda: "/nonexistent/claude",
+            )
+            self.assertTrue(r_ok["ok"], r_ok)
+            self.assertEqual(r_ok.get("failed_steps", []), [])
+
+            # 驗證 _default_claude_runner 會一併隔離 USERPROFILE / APPDATA / LOCALAPPDATA
+            captured_env: Dict[str, str] = {}
+            with mock.patch("memory_installer.clients.subprocess.run") as mrun:
+                mrun.return_value = mock.Mock(returncode=0, stdout="", stderr="")
+                _default_claude_runner(["claude", "mcp", "get", "x"], home_dir=home)
+                captured_env = mrun.call_args.kwargs["env"]
+            self.assertEqual(captured_env["HOME"], str(home))
+            self.assertEqual(captured_env["USERPROFILE"], str(home))
+            self.assertEqual(captured_env["APPDATA"], str(home / "AppData" / "Roaming"))
+            self.assertEqual(captured_env["LOCALAPPDATA"], str(home / "AppData" / "Local"))
+
 
 if __name__ == "__main__":
     unittest.main()

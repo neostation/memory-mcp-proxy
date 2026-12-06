@@ -154,6 +154,8 @@ def normalize_rel_path(raw_path: str) -> str:
         stem = seg.split(".", 1)[0].upper()
         if stem in WINDOWS_RESERVED_NAMES:
             raise PolicyViolationError(f"路徑含 Windows 保留裝置名稱: {raw_path!r}")
+        if re.search(r"~\d+(?:\.|$)", seg):
+            raise PolicyViolationError(f"路徑含 Windows 8.3 短檔名形式: {raw_path!r}")
 
     return "/".join(parts)
 
