@@ -133,6 +133,7 @@ def write_restore_artifacts(
     created_expected_hashes: Optional[Dict[Path, str]] = None,
     created_dirs: Sequence[Path] = (),
     dir_modes: Optional[Sequence[Tuple[Path, int]]] = None,
+    file_perm_restores: Optional[Sequence[Tuple[Path, Optional[int], Optional[str]]]] = None,
     agents_home: Path,
     home_dir: Optional[Path] = None,
     service_was_installed: bool = False,
@@ -185,6 +186,11 @@ def write_restore_artifacts(
         scope, target_rel = _resolve_scope_rel(dpath, agents_home=agents_home, home_dir=resolved_home)
         dir_mode_entries.append({"scope": scope, "target": target_rel, "mode": dmode})
 
+    file_perm_entries: List[Dict[str, Any]] = []
+    for fpath, fmode, fsddl in (file_perm_restores or ()):
+        scope, target_rel = _resolve_scope_rel(fpath, agents_home=agents_home, home_dir=resolved_home)
+        file_perm_entries.append({"scope": scope, "target": target_rel, "mode": fmode, "sddl": fsddl})
+
     manifest_data: Dict[str, Any] = {
         "version": 4,
         "tx_kind": tx_kind,
@@ -198,6 +204,7 @@ def write_restore_artifacts(
         "created_files": created_entries,
         "created_dirs": created_dir_entries,
         "dir_modes": dir_mode_entries,
+        "file_perm_restores": file_perm_entries,
     }
     manifest_sha = _sha256_bytes(_canonical_manifest_bytes(manifest_data))
     manifest_data["self_sha256"] = manifest_sha
@@ -532,6 +539,24 @@ def load_and_validate_backup_manifest(
         )
         validated_dir_modes.append((target, int(item["mode"])))
 
+    validated_file_perm_restores: List[Tuple[Path, Optional[int], Optional[str]]] = []
+    for item in manifest.get("file_perm_restores", []):
+        if not isinstance(item, dict):
+            raise BackupManifestError("備份清冊 file_perm_restores 項目格式錯誤")
+        fmode = item.get("mode")
+        fsddl = item.get("sddl")
+        if fmode is not None and not isinstance(fmode, int):
+            raise BackupManifestError("備份清冊 file_perm_restores.mode 格式錯誤")
+        if fsddl is not None and not isinstance(fsddl, str):
+            raise BackupManifestError("備份清冊 file_perm_restores.sddl 格式錯誤")
+        target, _ = _validate_manifest_entry_target(
+            str(item.get("scope", "")),
+            str(item.get("target", "")),
+            agents_home=agents_home,
+            home_dir=home_dir,
+        )
+        validated_file_perm_restores.append((target, int(fmode) if fmode is not None else None, fsddl))
+
     raw_tx_started_at_ns = manifest.get("tx_started_at_ns")
     if isinstance(raw_tx_started_at_ns, int):
         tx_started_at_ns: Optional[int] = raw_tx_started_at_ns
@@ -547,6 +572,7 @@ def load_and_validate_backup_manifest(
         "created_files": validated_created_files,
         "created_dirs": validated_created_dirs,
         "dir_modes": validated_dir_modes,
+        "file_perm_restores": validated_file_perm_restores,
     }
 
 
@@ -562,6 +588,7 @@ def restore_from_backup(
     port: int = 49210,
     claude_cli_finder: Optional[Callable[[], Optional[str]]] = None,
     claude_runner: Optional[Callable[[Sequence[str]], Any]] = None,
+    acl_runner: Optional[Callable[[Sequence[str]], Any]] = None,
 ) -> Dict[str, Any]:
     """D14/D15/D20/D23：單一還原實作（完全依不可變快照還原檔案、服務原狀、新建檔與目錄權限）。"""
     resolved_home = home_dir or agents_home.parent
@@ -570,6 +597,7 @@ def restore_from_backup(
     created_files: List[Tuple[Path, Optional[str]]] = validated["created_files"]
     created_dirs: List[Path] = validated["created_dirs"]
     dir_modes: List[Tuple[Path, int]] = validated["dir_modes"]
+    file_perm_restores: List[Tuple[Path, Optional[int], Optional[str]]] = validated.get("file_perm_restores", [])
     service_was_installed: bool = validated["service_was_installed"]
     service_was_running: bool = validated["service_was_running"]
     tx_started_at_ns: Optional[int] = validated.get("tx_started_at_ns")
@@ -702,7 +730,21 @@ def restore_from_backup(
                         except Exception:
                             pass
 
-        # 5. 還原目錄權限與移除本次新建的空目錄
+        # 5. 還原目錄與檔案權限及移除本次新建的空目錄
+        if file_perm_restores:
+            from .clients import _default_acl_runner, restore_windows_acl_sddl
+
+            run_acl = acl_runner or _default_acl_runner
+            for fpath, fmode, fsddl in file_perm_restores:
+                try:
+                    if fsddl is not None:
+                        if not restore_windows_acl_sddl(fpath, fsddl, acl_runner=run_acl):
+                            failed_steps.append(f"restore_file_acl({fpath}): 還原 Windows ACL 失敗")
+                    elif fmode is not None and os.name != "nt":
+                        chmod_safe(fpath, fmode, anchor=resolved_home)
+                except Exception as exc:
+                    failed_steps.append(f"restore_file_perm({fpath}): {exc}")
+
         for dpath, dmode in dir_modes:
             try:
                 chmod_safe(dpath, dmode, anchor=resolved_home)

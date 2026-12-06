@@ -12,7 +12,7 @@ import subprocess
 import tomllib
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from ..fs_ops import atomic_write_bytes, atomic_write_text, mkdir_safe, read_file_once, resolve_checked_path
+from ..fs_ops import atomic_write_bytes, atomic_write_text, chmod_safe, mkdir_safe, read_file_once, resolve_checked_path
 from ..policy import PolicyViolationError, assert_no_symlink_components, build_external_cli_env, is_link_or_reparse
 
 KNOWN_CLIENTS = ("claude", "codex", "gemini", "antigravity")
@@ -705,6 +705,133 @@ def _inspect_and_tighten_windows_acl(
     }
 
 
+def save_windows_acl_sddl(
+    target: Path,
+    *,
+    acl_runner: Callable[[Sequence[str]], subprocess.CompletedProcess[str]],
+) -> Optional[str]:
+    """D56：讀取並保存目標檔既有 Windows ACL 之 SDDL 字串供回滾還原。"""
+    ps_bin = "pwsh" if shutil.which("pwsh") else "powershell"
+    escaped = str(target).replace("'", "''")
+    try:
+        proc = acl_runner([ps_bin, "-NoProfile", "-Command", f"(Get-Acl -LiteralPath '{escaped}').Sddl"])
+    except OSError:
+        return None
+    if proc.returncode != 0 or not (proc.stdout or "").strip():
+        return None
+    return proc.stdout.strip().splitlines()[-1].strip()
+
+
+def restore_windows_acl_sddl(
+    target: Path,
+    sddl: str,
+    *,
+    acl_runner: Callable[[Sequence[str]], subprocess.CompletedProcess[str]],
+) -> bool:
+    """D56：還原目標檔原 Windows ACL 之 SDDL 字串。"""
+    ps_bin = "pwsh" if shutil.which("pwsh") else "powershell"
+    escaped = str(target).replace("'", "''")
+    escaped_sddl = sddl.replace("'", "''")
+    script = (
+        f"$acl = Get-Acl -LiteralPath '{escaped}'; "
+        f"$acl.SetSecurityDescriptorSddlForm('{escaped_sddl}'); "
+        f"Set-Acl -LiteralPath '{escaped}' -AclObject $acl"
+    )
+    try:
+        proc = acl_runner([ps_bin, "-NoProfile", "-Command", script])
+        return proc.returncode == 0
+    except OSError:
+        return False
+
+
+def _probe_token_file_permission(
+    target: Path,
+    *,
+    home_dir: Path,
+    acl_runner: Optional[Callable[[Sequence[str]], subprocess.CompletedProcess[str]]] = None,
+    windows_acl_mode: Optional[bool] = None,
+) -> Tuple[bool, List[str], Optional[str]]:
+    """D56：唯讀量測含 token 設定檔權限是否比 D40/D46 寬鬆，回傳 (is_too_open, excess_categories, warning)。"""
+    try:
+        real = _resolve_in_home_target(target, home_dir=home_dir)
+    except (OSError, PolicyViolationError):
+        return False, [], None
+    if not real.is_file():
+        return False, [], None
+
+    is_win_acl = (os.name == "nt") if windows_acl_mode is None else bool(windows_acl_mode)
+    if not is_win_acl:
+        try:
+            mode = real.lstat().st_mode & 0o777
+        except OSError:
+            return False, [], None
+        if mode & 0o077:
+            return True, ["group_or_other"], None
+        return False, [], None
+
+    run_acl = acl_runner or _default_acl_runner
+    current_user_sid = _resolve_windows_owner_sid(run_acl)
+    try:
+        proc = run_acl(_build_acl_sid_query_cmd(real))
+    except OSError:
+        return False, [], f"Windows 保護未能確認（無法執行存取控制工具）: {real}"
+    if proc.returncode != 0:
+        return False, [], f"Windows 保護未能確認（存取控制工具查詢失敗）: {real}"
+    _allowed, broad_cats, sid_ok = _classify_windows_acl_sids(proc.stdout or "", current_user_sid=current_user_sid)
+    if not sid_ok:
+        return False, [], f"Windows 保護未能確認（無法取得安全識別碼）: {real}"
+    if broad_cats:
+        return True, broad_cats, None
+    return False, [], None
+
+
+def collect_permission_restore_snapshots(
+    home_dir: Path,
+    *,
+    selected_clients: Optional[Sequence[str]] = None,
+    acl_runner: Optional[Callable[[Sequence[str]], subprocess.CompletedProcess[str]]] = None,
+    windows_acl_mode: Optional[bool] = None,
+) -> List[Tuple[Path, Optional[int], Optional[str]]]:
+    """D56：交易前記錄可能收緊權限之既有含 token 客戶端設定檔原權限（POSIX mode 或 Windows SDDL）。"""
+    home_dir = resolve_checked_path(home_dir)
+    selected = set(selected_clients) if selected_clients else set(KNOWN_CLIENTS)
+    is_win_acl = (os.name == "nt") if windows_acl_mode is None else bool(windows_acl_mode)
+    run_acl = acl_runner or _default_acl_runner
+    candidates: List[Path] = []
+    if "claude" in selected:
+        candidates.append(home_dir / ".claude.json")
+    if "codex" in selected:
+        candidates.append(home_dir / ".codex" / "config.toml")
+    if "gemini" in selected:
+        candidates.append(home_dir / ".gemini" / "settings.json")
+    if "antigravity" in selected:
+        gdir = home_dir / ".gemini"
+        p1 = gdir / "config" / "mcp_config.json"
+        p2 = gdir / "antigravity" / "mcp_config.json"
+        candidates.append(p1 if (p1.exists() or not p2.exists()) else p2)
+
+    snaps: List[Tuple[Path, Optional[int], Optional[str]]] = []
+    seen: set[Path] = set()
+    for cand in candidates:
+        try:
+            real = _resolve_in_home_target(cand, home_dir=home_dir)
+        except (OSError, PolicyViolationError):
+            continue
+        if real in seen or not real.is_file():
+            continue
+        seen.add(real)
+        if not is_win_acl:
+            try:
+                snaps.append((real, real.lstat().st_mode & 0o777, None))
+            except OSError:
+                pass
+        else:
+            sddl = save_windows_acl_sddl(real, acl_runner=run_acl)
+            if sddl:
+                snaps.append((real, None, sddl))
+    return snaps
+
+
 def _default_claude_runner(args: Sequence[str], *, home_dir: Optional[Path] = None) -> subprocess.CompletedProcess[str]:
     env = build_external_cli_env(home_dir=home_dir)
     return subprocess.run(
@@ -742,6 +869,8 @@ def _combine_client_status(mcp_status: str, inst_status: str) -> str:
         return "mismatch"
     if mcp_status == "missing" or inst_status == "missing":
         return "missing"
+    if mcp_status == "permission_too_open":
+        return "permission_too_open"
     if mcp_status == "wired" and inst_status == "wired":
         return "wired"
     return "indeterminate"
@@ -755,8 +884,10 @@ def probe_clients(
     port: int = 49210,
     claude_cli_finder: Optional[Callable[[], Optional[str]]] = None,
     claude_runner: Optional[Callable[[Sequence[str]], subprocess.CompletedProcess[str]]] = None,
+    acl_runner: Optional[Callable[[Sequence[str]], subprocess.CompletedProcess[str]]] = None,
+    windows_acl_mode: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """D37/D39：唯讀偵測四個客戶端接線與全域政策匯入狀態（絕不讀取 token 檔）。"""
+    """D37/D39/D56：唯讀偵測四個客戶端接線、全域政策匯入與含 token 設定檔權限（絕不讀取 token 檔）。"""
     home_dir = resolve_checked_path(home_dir)
     agents_home = resolve_checked_path(agents_home)
     selected = set(selected_clients) if selected_clients else set(KNOWN_CLIENTS)
@@ -764,8 +895,10 @@ def probe_clients(
     run_claude = claude_runner or (lambda cmd: _default_claude_runner(cmd, home_dir=home_dir))
 
     detected: List[str] = []
-    missing_wiring: List[Dict[str, str]] = []
+    missing_wiring: List[Dict[str, Any]] = []
     indeterminate_clients: List[Dict[str, str]] = []
+    permission_issues: List[Dict[str, Any]] = []
+    permission_warnings: List[str] = []
     details: Dict[str, Dict[str, Any]] = {}
 
     # 1. Claude Code
@@ -796,6 +929,15 @@ def probe_clients(
                     if mcp_status in ("missing", "mismatch"):
                         # D39：沒有 claude CLI 時不直接改寫 .claude.json，標示需手動接線
                         mcp_status = "indeterminate"
+            if mcp_status == "wired" and cjson.is_file():
+                too_open, excess_cats, pwarn = _probe_token_file_permission(
+                    cjson, home_dir=home_dir, acl_runner=acl_runner, windows_acl_mode=windows_acl_mode
+                )
+                if pwarn:
+                    permission_warnings.append(pwarn)
+                if too_open:
+                    mcp_status = "permission_too_open"
+                    permission_issues.append({"client": "claude", "path": str(cjson), "excess_categories": excess_cats})
             overall = _combine_client_status(mcp_status, inst_status)
             details["claude"] = {
                 "installed": True,
@@ -818,6 +960,15 @@ def probe_clients(
             inst_status, _ = _probe_instruction(cdir / "AGENTS.md", home_dir=home_dir, agents_home=agents_home)
             data, _, pstate = _read_codex_toml(cdir / "config.toml", home_dir=home_dir)
             mcp_status = _probe_codex_mcp(data, pstate, port=port, token=None)
+            if mcp_status == "wired":
+                too_open, excess_cats, pwarn = _probe_token_file_permission(
+                    cdir / "config.toml", home_dir=home_dir, acl_runner=acl_runner, windows_acl_mode=windows_acl_mode
+                )
+                if pwarn:
+                    permission_warnings.append(pwarn)
+                if too_open:
+                    mcp_status = "permission_too_open"
+                    permission_issues.append({"client": "codex", "path": str(cdir / "config.toml"), "excess_categories": excess_cats})
             overall = _combine_client_status(mcp_status, inst_status)
             details["codex"] = {
                 "installed": True,
@@ -839,6 +990,15 @@ def probe_clients(
             inst_status, _ = _probe_instruction(gdir / "GEMINI.md", home_dir=home_dir, agents_home=agents_home)
             data, _, pstate = _read_json_config(gs, home_dir=home_dir)
             mcp_status = _probe_json_mcp_entry(data, pstate, url_key="httpUrl", port=port, token=None)
+            if mcp_status == "wired":
+                too_open, excess_cats, pwarn = _probe_token_file_permission(
+                    gs, home_dir=home_dir, acl_runner=acl_runner, windows_acl_mode=windows_acl_mode
+                )
+                if pwarn:
+                    permission_warnings.append(pwarn)
+                if too_open:
+                    mcp_status = "permission_too_open"
+                    permission_issues.append({"client": "gemini", "path": str(gs), "excess_categories": excess_cats})
             overall = _combine_client_status(mcp_status, inst_status)
             details["gemini"] = {
                 "installed": True,
@@ -873,6 +1033,15 @@ def probe_clients(
             try:
                 data, _, pstate = _read_json_config(target_cfg, home_dir=home_dir)
                 mcp_status = _probe_json_mcp_entry(data, pstate, url_key="url", port=port, token=None)
+                if mcp_status == "wired":
+                    too_open, excess_cats, pwarn = _probe_token_file_permission(
+                        target_cfg, home_dir=home_dir, acl_runner=acl_runner, windows_acl_mode=windows_acl_mode
+                    )
+                    if pwarn:
+                        permission_warnings.append(pwarn)
+                    if too_open:
+                        mcp_status = "permission_too_open"
+                        permission_issues.append({"client": "antigravity", "path": str(target_cfg), "excess_categories": excess_cats})
             except PolicyViolationError:
                 mcp_status = "indeterminate"
                 notes.append("Antigravity 設定檔連結指向家目錄外，判為無法判定")
@@ -888,8 +1057,13 @@ def probe_clients(
         if not info or not info.get("installed"):
             continue
         st = info["status"]
-        if st in ("missing", "mismatch"):
-            missing_wiring.append({"client": name, "reason": st})
+        if st in ("missing", "mismatch", "permission_too_open"):
+            entry: Dict[str, Any] = {"client": name, "reason": st}
+            for pi in permission_issues:
+                if pi["client"] == name:
+                    entry["path"] = pi["path"]
+                    entry["excess_categories"] = pi["excess_categories"]
+            missing_wiring.append(entry)
         elif st == "indeterminate":
             indeterminate_clients.append({"client": name, "reason": "indeterminate"})
 
@@ -897,6 +1071,8 @@ def probe_clients(
         "detected": detected,
         "missing_wiring": missing_wiring,
         "indeterminate_clients": indeterminate_clients,
+        "permission_issues": permission_issues,
+        "permission_warnings": permission_warnings,
         "needs_repair": len(missing_wiring) > 0,
         "has_indeterminate": len(indeterminate_clients) > 0,
         "skills_targets": [str(p) for p in resolve_skills_targets(home_dir)],
@@ -911,16 +1087,21 @@ def plan_clients(
     *,
     selected_clients: Optional[Sequence[str]] = None,
     port: int = 49210,
-) -> List[Dict[str, str]]:
+) -> List[Dict[str, Any]]:
     """產生客戶端修復／接線計畫清單。"""
     status = probe_clients(home_dir, agents_home, selected_clients=selected_clients, port=port)
-    actions: List[Dict[str, str]] = []
+    actions: List[Dict[str, Any]] = []
     for item in status["missing_wiring"]:
-        actions.append({
+        act: Dict[str, Any] = {
             "client": item["client"],
-            "action": "repair_client_wiring",
+            "action": "repair_permission_only" if item["reason"] == "permission_too_open" else "repair_client_wiring",
             "reason": item["reason"],
-        })
+        }
+        if "path" in item:
+            act["path"] = item["path"]
+        if "excess_categories" in item:
+            act["excess_categories"] = item["excess_categories"]
+        actions.append(act)
     return actions
 
 
@@ -1156,6 +1337,35 @@ def apply_clients(
             on_created_written(real)
         touched_files.append(str(real))
 
+    def _tighten_existing_token_file_if_needed(target: Path) -> str:
+        """D56：內容已一致但權限過寬時，僅收緊權限不改內容；無法確認時標示未能確認但不靜默成功。"""
+        too_open, _excess, pwarn = _probe_token_file_permission(
+            target, home_dir=home_dir, acl_runner=run_acl, windows_acl_mode=is_win_acl
+        )
+        if pwarn:
+            warnings.append(pwarn)
+            attention_needed.append({"path": str(target), "reason": pwarn})
+            return "unchanged"
+        if not too_open:
+            return "unchanged"
+        real = _resolve_in_home_target(target, home_dir=home_dir)
+        if not is_win_acl:
+            chmod_safe(real, 0o600, anchor=home_dir)
+            tightened_permissions.append(str(real))
+            return "permission_tightened"
+        acl_res = _inspect_and_tighten_windows_acl(real, acl_runner=run_acl)
+        windows_acl_summary[str(real)] = {
+            "status": acl_res["status"],
+            "categories": acl_res["categories"],
+        }
+        if acl_res["tightened"]:
+            tightened_permissions.append(str(real))
+            return "permission_tightened"
+        if acl_res["warning"]:
+            warnings.append(acl_res["warning"])
+            attention_needed.append({"path": str(real), "reason": acl_res["warning"]})
+        return "unchanged"
+
     # 全域指令檔受管區塊（Claude、Codex、Gemini）；D45：有 .claude.json 但無 .claude 目錄時須建立目錄並寫入 CLAUDE.md
     for name, dotdir, inst_name in CLIENT_INSTRUCTION_MAP:
         if name not in selected:
@@ -1186,7 +1396,8 @@ def apply_clients(
             get_proc = run_claude([claude_bin, "mcp", "get", MCP_SERVER_NAME])
             already_ok = get_proc.returncode == 0 and _expected_url(port) in (get_proc.stdout or "")
             if already_ok and (not token or f"Bearer {token}" in (get_proc.stdout or "")):
-                results["claude_mcp"] = "unchanged"
+                cjson = home_dir / ".claude.json"
+                results["claude_mcp"] = _tighten_existing_token_file_if_needed(cjson) if cjson.is_file() else "unchanged"
             else:
                 snap = _read_claude_entry_snapshot(home_dir)
                 if get_proc.returncode == 0 and (
@@ -1264,7 +1475,7 @@ def apply_clients(
         else:
             st = _probe_codex_mcp(data, pstate, port=port, token=token or None)
             if st == "wired":
-                results["codex_mcp"] = "unchanged"
+                results["codex_mcp"] = _tighten_existing_token_file_if_needed(cfg_toml)
             elif st == "indeterminate":
                 skipped_indeterminate["codex_mcp"] = "Codex config.toml 格式無法安全判定，略過"
                 results["codex_mcp"] = "indeterminate"
@@ -1289,7 +1500,7 @@ def apply_clients(
         else:
             st = _probe_json_mcp_entry(data, pstate, url_key="httpUrl", port=port, token=token or None)
             if st == "wired":
-                results["gemini_mcp"] = "unchanged"
+                results["gemini_mcp"] = _tighten_existing_token_file_if_needed(gs)
             elif st == "indeterminate":
                 skipped_indeterminate["gemini_mcp"] = "Gemini mcpServers 結構非物件，略過"
                 results["gemini_mcp"] = "indeterminate"
@@ -1321,7 +1532,7 @@ def apply_clients(
             else:
                 st = _probe_json_mcp_entry(data, pstate, url_key="url", port=port, token=token or None)
                 if st == "wired":
-                    results["antigravity_mcp"] = "unchanged"
+                    results["antigravity_mcp"] = _tighten_existing_token_file_if_needed(target_ag)
                 elif st == "indeterminate":
                     skipped_indeterminate["antigravity_mcp"] = "Antigravity mcpServers 結構非物件，略過"
                     results["antigravity_mcp"] = "indeterminate"

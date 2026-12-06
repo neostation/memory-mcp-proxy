@@ -12,7 +12,14 @@ import sys
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from .clients import CLIENT_INSTRUCTION_MAP, KNOWN_CLIENTS, apply_clients, collect_client_write_targets, validate_local_token
+from .clients import (
+    CLIENT_INSTRUCTION_MAP,
+    KNOWN_CLIENTS,
+    apply_clients,
+    collect_client_write_targets,
+    collect_permission_restore_snapshots,
+    validate_local_token,
+)
 from .fs_ops import (
     atomic_write_bytes,
     chmod_safe,
@@ -421,11 +428,15 @@ def execute_apply(
                 elif not target_p.exists() and not is_link_or_reparse(target_p):
                     created_files.append(target_p)
 
+            file_perm_restores = collect_permission_restore_snapshots(
+                home_dir, selected_clients=selected_clients
+            )
             restore_info = write_restore_artifacts(
                 backup_dir,
                 backup_pairs=backup_pairs,
                 created_files=created_files,
                 created_dirs=created_dirs,
+                file_perm_restores=file_perm_restores,
                 agents_home=agents_home,
                 home_dir=home_dir,
                 tx_started_at_ns=tx_started_at_ns,

@@ -156,6 +156,10 @@ class TestStage3Clients(unittest.TestCase):
                 json.dumps({"mcpServers": {"memory-mcp-proxy": {"url": "http://127.0.0.1:49210/mcp", "headers": {"Authorization": f"Bearer {tok}"}}}}),
                 encoding="utf-8",
             )
+            if os.name != "nt":
+                (home / ".codex" / "config.toml").chmod(0o600)
+                (home / ".gemini" / "settings.json").chmod(0o600)
+                (home / ".gemini" / "config" / "mcp_config.json").chmod(0o600)
 
             # 模擬三個 skills 目錄為 Windows Junction (FILE_ATTRIBUTE_REPARSE_POINT=0x0400)
             juncs = [home / ".claude" / "skills", home / ".codex" / "skills", home / ".gemini" / "skills"]
@@ -591,6 +595,8 @@ class TestStage3Clients(unittest.TestCase):
                 if sub == "add":
                     servers[cmd[7]] = {"url": cmd[8], "headers": {"Authorization": f"Bearer {tok}"}}
                     cjson.write_text(json.dumps(data), encoding="utf-8")
+                    if os.name != "nt":
+                        cjson.chmod(0o600)
                     return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
                 if sub == "remove":
                     servers.pop(cmd[-1], None)
@@ -1079,6 +1085,122 @@ class TestStage3Clients(unittest.TestCase):
             self.assertFalse(rb2["ok"])
             self.assertTrue(rb2["rollback_incomplete"])
             self.assertEqual(rb2["exit_code"], 3)
+
+    def test_d56_existing_wired_config_too_open_posix_and_windows_stub(self) -> None:
+        """D56：已接線且內容一致但權限過寬之含 token 設定檔須判為需修復，套用只收緊權限不改內容，失敗可還原原權限。"""
+        from unittest import mock
+        from memory_installer import clients as clients_mod
+
+        tok = "c3" * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            agents = home / ".agents"
+            (agents / "security").mkdir(parents=True)
+            (agents / "security" / "mcp_proxy.token").write_text(tok + "\n", encoding="utf-8")
+            (home / ".gemini").mkdir()
+            gem_cfg = home / ".gemini" / "settings.json"
+            gem_md = home / ".gemini" / "GEMINI.md"
+            orig_cfg_bytes = json.dumps({
+                "mcpServers": {
+                    "memory-mcp-proxy": {
+                        "httpUrl": "http://127.0.0.1:49210/mcp",
+                        "headers": {"Authorization": f"Bearer {tok}"},
+                    }
+                }
+            }).encode("utf-8")
+            gem_cfg.write_bytes(orig_cfg_bytes)
+            gem_inst_text, _ = clients_mod._upsert_policy_import_block("", agents)
+            gem_md.write_text(gem_inst_text, encoding="utf-8")
+
+            if os.name != "nt":
+                gem_cfg.chmod(0o644)
+                gem_md.chmod(0o644)
+                env = probe_environment(home_dir=home, agents_home=agents, payload_version="1.3.0", selected_clients=["gemini"])
+                self.assertTrue(env["clients_status"]["needs_repair"])
+                self.assertEqual(env["clients_status"]["details"]["gemini"]["status"], "permission_too_open")
+                self.assertEqual(env["clients_status"]["permission_issues"][0]["excess_categories"], ["group_or_other"])
+                plan = build_plan(env, mode="repair", home_dir=home, agents_home=agents, selected_clients=["gemini"])
+                self.assertEqual(plan["client_actions"][0]["action"], "repair_permission_only")
+
+                # 套用 repair：只收緊權限不改內容，GEMINI.md 保持 0644
+                res = execute_apply(plan, home_dir=home, agents_home=agents, payload_root=None, apply=True, selected_clients=["gemini"])
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(res["clients"]["results"]["gemini_mcp"], "permission_tightened")
+                self.assertEqual(gem_cfg.lstat().st_mode & 0o777, 0o600)
+                self.assertEqual(gem_cfg.read_bytes(), orig_cfg_bytes)
+                self.assertEqual(gem_md.lstat().st_mode & 0o777, 0o644)
+
+                # 第二次無變更
+                res2 = execute_apply(plan, home_dir=home, agents_home=agents, payload_root=None, apply=True, selected_clients=["gemini"])
+                self.assertTrue(res2["ok"], res2)
+                self.assertEqual(res2["clients"]["results"]["gemini_mcp"], "unchanged")
+
+                # 後續失敗回滾：權限還原回 0644
+                gem_cfg.chmod(0o644)
+                plan_rb = build_plan(
+                    probe_environment(home_dir=home, agents_home=agents, payload_version="1.3.0", selected_clients=["gemini"]),
+                    mode="repair", home_dir=home, agents_home=agents, selected_clients=["gemini"],
+                )
+                rb = execute_apply(
+                    plan_rb, home_dir=home, agents_home=agents, payload_root=None, apply=True,
+                    selected_clients=["gemini"],
+                    fault_hook=lambda _s: (_ for _ in ()).throw(RuntimeError("fail after perm tighten")),
+                )
+                self.assertFalse(rb["ok"])
+                self.assertTrue(rb["rolled_back"], rb)
+                self.assertEqual(gem_cfg.lstat().st_mode & 0o777, 0o644)
+                self.assertEqual(gem_cfg.read_bytes(), orig_cfg_bytes)
+
+            # Windows 替身測試（模擬報告 5(c) 僅多出 other_principal 之情境）
+            tightened_flag = {"done": False}
+
+            def win_acl_other_principal(args):
+                if args[0] == "whoami":
+                    return subprocess.CompletedProcess(args, 0, '"HOST\\u","S-1-5-21-1000"\n', "")
+                if "/inheritance:r" in args:
+                    tightened_flag["done"] = True
+                    return subprocess.CompletedProcess(args, 0, "ok\n", "")
+                if tightened_flag["done"]:
+                    return subprocess.CompletedProcess(
+                        args, 0,
+                        json.dumps({
+                            "OwnerSid": "S-1-5-21-1000",
+                            "Entries": [
+                                {"Sid": "S-1-5-18", "Type": "Allow", "Rights": "FullControl"},
+                                {"Sid": "S-1-5-21-1000", "Type": "Allow", "Rights": "FullControl"},
+                            ],
+                        }),
+                        "",
+                    )
+                return subprocess.CompletedProcess(
+                    args, 0,
+                    json.dumps({
+                        "OwnerSid": "S-1-5-21-1000",
+                        "Entries": [
+                            {"Sid": "S-1-5-18", "Type": "Allow", "Rights": "FullControl"},
+                            {"Sid": "S-1-5-21-1000", "Type": "Allow", "Rights": "FullControl"},
+                            {"Sid": "S-1-5-21-9999", "Type": "Allow", "Rights": "Read"},
+                        ],
+                    }),
+                    "",
+                )
+
+            p_win = clients_mod.probe_clients(
+                home, agents, selected_clients=["gemini"], port=49210,
+                acl_runner=win_acl_other_principal, windows_acl_mode=True,
+            )
+            self.assertTrue(p_win["needs_repair"])
+            self.assertEqual(p_win["details"]["gemini"]["status"], "permission_too_open")
+            self.assertEqual(p_win["permission_issues"][0]["excess_categories"], ["other_principal"])
+
+            a_win = apply_clients(
+                home, agents, apply=True, selected_clients=["gemini"], port=49210,
+                acl_runner=win_acl_other_principal, windows_acl_mode=True,
+            )
+            self.assertTrue(a_win["ok"])
+            self.assertEqual(a_win["results"]["gemini_mcp"], "permission_tightened")
+            self.assertIn(str(gem_cfg), a_win["tightened_permissions"])
 
 
 if __name__ == "__main__":
