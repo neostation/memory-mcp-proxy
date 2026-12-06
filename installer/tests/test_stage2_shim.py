@@ -67,12 +67,25 @@ class TestStage2Shim(unittest.TestCase):
             self.assertFalse((home / ".local" / "bin" / "memory-installer").exists())
 
             # 2) 目錄不存在時套用建立，並回傳 PATH 建議
+            sub_env = {
+                k: v for k, v in os.environ.items()
+                if k.upper() in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP")
+            }
+            sub_env.update({
+                "HOME": str(home),
+                "USERPROFILE": str(home),
+                "PATH": "" if os.name == "nt" else "/usr/bin:/bin",
+                "PYTHONUTF8": "1",
+                "INST01_DISABLE_CLAUDE_CLI": "1",
+            })
             create = subprocess.run(
                 [sys.executable, str(INSTALLER_DIR / "install.py"), "shim", "--apply", "--home-dir", str(home), "--platform", "posix"],
-                env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+                env=sub_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(create.returncode, 0, create.stderr)

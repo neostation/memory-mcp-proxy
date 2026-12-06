@@ -207,6 +207,7 @@ class TestR5GroupA(unittest.TestCase):
                 payload_root=payload,
                 service_runner=runner_ok,
                 health_checker=lambda _p: {"ok": True},
+                claude_cli_finder=lambda: None,
                 apply=True,
             )
             self.assertTrue(res["ok"])
@@ -230,6 +231,7 @@ class TestR5GroupA(unittest.TestCase):
                 apply=True,
                 service_runner=lambda a, _o: {"ok": True, "action": a},
                 health_checker=lambda _p: {"ok": True},
+                claude_cli_finder=lambda: None,
             )
             self.assertTrue(r1["ok"], r1)
             self.assertFalse(claude_md.exists())
@@ -245,6 +247,7 @@ class TestR5GroupA(unittest.TestCase):
                 apply=True,
                 service_runner=lambda a, _o: {"ok": True, "action": a},
                 health_checker=lambda _p: {"ok": True},
+                claude_cli_finder=lambda: None,
             )
             self.assertFalse(r2["ok"])
             self.assertTrue(r2["rollback_incomplete"])

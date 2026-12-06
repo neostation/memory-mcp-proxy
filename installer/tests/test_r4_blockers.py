@@ -59,8 +59,8 @@ class TestR4Blockers(unittest.TestCase):
                 plist = home / "Library" / "LaunchAgents" / "com.agents.memory-mcp-proxy.plist"
                 plist.write_bytes(custom_plist_bytes)
                 old_proxy = 'PROXY_VERSION = "1.2.0"\n'
-                (agents / "scripts" / "memory_mcp_proxy.py").write_text(old_proxy, encoding="utf-8")
-                (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text("# old\n", encoding="utf-8")
+                (agents / "scripts" / "memory_mcp_proxy.py").write_bytes(old_proxy.encode("utf-8"))
+                (agents / "scripts" / "manage_memory_mcp_proxy.py").write_bytes(b"# old\n")
                 payload = _make_payload(root, version="1.3.0", mgr_script="# mgr\n")
                 manifest = load_and_verify_manifest(payload)
 

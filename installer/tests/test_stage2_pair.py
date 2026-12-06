@@ -74,13 +74,35 @@ class TestStage2Pair(unittest.TestCase):
                 "    print(json.dumps({'ok': True, 'peer': peer, 'status': 'approved'}))\n"
             )
             (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text(mgr_stub, encoding="utf-8")
-            fake_uv = root / "uv"
-            fake_uv.write_text("#!/bin/sh\nshift 2\nexec python3 \"$@\"\n", encoding="utf-8")
-            fake_uv.chmod(0o755)
             bin_dir = root / "bin"
             bin_dir.mkdir()
-            (bin_dir / "uv").symlink_to(fake_uv)
-            (bin_dir / "python3").symlink_to(sys.executable)
+            if os.name == "nt":
+                (bin_dir / "uv.cmd").write_text(
+                    f'@echo off\r\n"{sys.executable}" %3 %4 %5 %6 %7 %8 %9\r\n',
+                    encoding="utf-8",
+                )
+                path_val = f"{bin_dir};{os.environ.get('PATH', '')}"
+            else:
+                fake_uv = root / "uv"
+                fake_uv.write_text("#!/bin/sh\nshift 2\nexec python3 \"$@\"\n", encoding="utf-8")
+                fake_uv.chmod(0o755)
+                (bin_dir / "uv").symlink_to(fake_uv)
+                (bin_dir / "python3").symlink_to(sys.executable)
+                path_val = f"{bin_dir}:/usr/bin:/bin"
+
+            sub_env = {
+                k: v for k, v in os.environ.items()
+                if k.upper() in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP")
+            }
+            sub_env.update({
+                "HOME": str(home),
+                "USERPROFILE": str(home),
+                "APPDATA": str(home / "AppData" / "Roaming"),
+                "LOCALAPPDATA": str(home / "AppData" / "Local"),
+                "PATH": path_val,
+                "PYTHONUTF8": "1",
+                "INST01_DISABLE_CLAUDE_CLI": "1",
+            })
 
             ok_proc = subprocess.run(
                 [
@@ -99,10 +121,12 @@ class TestStage2Pair(unittest.TestCase):
                     "--home-dir",
                     str(home),
                 ],
-                env={"HOME": str(home), "PATH": f"{bin_dir}:/usr/bin:/bin"},
+                env=sub_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
@@ -147,6 +171,7 @@ class TestStage2Pair(unittest.TestCase):
             kc_spec = importlib.util.spec_from_file_location("mesh_key_conf_direct", REPO_ROOT / "mesh" / "key_conf.py")
             assert kc_spec is not None and kc_spec.loader is not None
             kc_mod = importlib.util.module_from_spec(kc_spec)
+            sys.modules[kc_spec.name] = kc_mod
             kc_spec.loader.exec_module(kc_mod)
             groups = kc_mod.load_key_groups(agents / "conf", only_group="lab01")
             self.assertEqual(len(groups), 1)

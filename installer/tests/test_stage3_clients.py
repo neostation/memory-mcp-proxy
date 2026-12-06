@@ -339,12 +339,16 @@ class TestStage3Clients(unittest.TestCase):
 
             res = apply_clients(home, agents, apply=True, port=49210, selected_clients=["codex", "gemini", "antigravity"])
             self.assertTrue(res["ok"], res)
-            self.assertIn(str(gemini_json), res["tightened_permissions"])
             if os.name != "nt":
+                self.assertIn(str(gemini_json), res["tightened_permissions"])
                 self.assertEqual(codex_toml.lstat().st_mode & 0o777, 0o600)
                 self.assertEqual(gemini_json.lstat().st_mode & 0o777, 0o600)
                 self.assertEqual((home / ".gemini" / "config" / "mcp_config.json").lstat().st_mode & 0o777, 0o600)
                 self.assertEqual(codex_inst.lstat().st_mode & 0o777, 0o640)
+            else:
+                # Windows 依 D46 驗證 ACL 分類摘要（already_private / tightened / unverified 皆可接受且不洩漏帳號）
+                self.assertIn(str(gemini_json), res["windows_acl_summary"])
+                self.assertIn(res["windows_acl_summary"][str(gemini_json)]["status"], ("already_private", "tightened", "unverified"))
 
     def test_d42_codex_six_toml_variants_and_unlocatable_does_not_duplicate(self) -> None:
         """D42：涵蓋標準表、行尾註解、引號鍵、行內表、點號鍵、含自加鍵六種寫法，及無法安全定位時不附加重複且不阻擋其他客戶端。"""

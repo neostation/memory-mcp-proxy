@@ -125,7 +125,13 @@ class TestRedactAndFsync(unittest.TestCase):
             self.assertEqual(target.read_text(encoding="utf-8"), "hello\n")
             rep_idx = order.index("replace")
             self.assertGreater(rep_idx, 0)
-            self.assertIn("fsync", order[rep_idx + 1:])
+            if os.name == "nt":
+                # Windows 不支援目錄 fsync：replace 前已對檔案 fsync，replace 後不嘗試目錄 fsync 且不丟錯
+                self.assertIn("fsync", order[:rep_idx])
+                self.assertNotIn("fsync", order[rep_idx + 1:])
+                fs_ops.fsync_directory(target.parent)
+            else:
+                self.assertIn("fsync", order[rep_idx + 1:])
 
     def test_d10_channel_isolated_secret_leaks_all_redacted(self) -> None:
         from memory_installer.apply import execute_apply

@@ -6,6 +6,7 @@ import ast
 import hashlib
 import http.server
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -104,23 +105,43 @@ class TestStage3HealthContract(unittest.TestCase):
 
                 bdir = root / "bin"
                 bdir.mkdir()
-                uv_w = bdir / "uv"
-                uv_w.write_text("#!/bin/sh\nshift 2\nexec python3 \"$@\"\n", encoding="utf-8")
-                uv_w.chmod(0o755)
-                (bdir / "python3").symlink_to(sys.executable)
-                env = {"HOME": str(home), "PATH": f"{bdir}:/usr/bin:/bin"}
+                if os.name == "nt":
+                    (bdir / "uv.cmd").write_text(
+                        f'@echo off\r\n"{sys.executable}" %3 %4 %5 %6 %7 %8 %9\r\n',
+                        encoding="utf-8",
+                    )
+                    path_val = f"{bdir};{os.environ.get('PATH', '')}"
+                else:
+                    uv_w = bdir / "uv"
+                    uv_w.write_text("#!/bin/sh\nshift 2\nexec python3 \"$@\"\n", encoding="utf-8")
+                    uv_w.chmod(0o755)
+                    (bdir / "python3").symlink_to(sys.executable)
+                    path_val = f"{bdir}:/usr/bin:/bin"
+                env = {
+                    k: v for k, v in os.environ.items()
+                    if k.upper() in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP")
+                }
+                env.update({
+                    "HOME": str(home),
+                    "USERPROFILE": str(home),
+                    "APPDATA": str(home / "AppData" / "Roaming"),
+                    "LOCALAPPDATA": str(home / "AppData" / "Local"),
+                    "PATH": path_val,
+                    "PYTHONUTF8": "1",
+                    "INST01_DISABLE_CLAUDE_CLI": "1",
+                })
 
                 # 1) degraded -> status 不判為 ok，且 update --apply 必須失敗並回滾回 1.2.0
                 st_deg = subprocess.run(
                     [sys.executable, str(INSTALLER_DIR / "install.py"), "status", "--home-dir", str(home), "--payload", str(payload), "--port", str(port)],
-                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", check=False,
                 )
                 self.assertEqual(st_deg.returncode, 0, st_deg.stderr)
                 self.assertFalse(json.loads(st_deg.stdout)["environment"]["proxy_health"]["ok"])
 
                 upd_deg = subprocess.run(
                     [sys.executable, str(INSTALLER_DIR / "install.py"), "update", "--apply", "--wait-health", "0.2", "--home-dir", str(home), "--payload", str(payload), "--port", str(port)],
-                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", check=False,
                 )
                 self.assertEqual(upd_deg.returncode, 1, upd_deg.stdout + upd_deg.stderr)
                 upd_json = json.loads(upd_deg.stdout or upd_deg.stderr)
