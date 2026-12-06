@@ -210,6 +210,37 @@ class TestStage2Shim(unittest.TestCase):
             self.assertIn("memory_install.py", text)
             self.assertIn("uv run --script", text)
             self.assertIn("%USERPROFILE%", text)
+            self.assertIn("找不到 uv", text)
+            self.assertIn("exit /b 2", text)
+            self.assertNotIn("py -3", text)
+
+    def test_d61_posix_shim_missing_uv_prints_hint_and_exits_2(self) -> None:
+        """D61：POSIX 墊片在未偵測到 uv 時於 stderr 輸出安裝 uv 提示並以結束碼 2 退出。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            (home / ".agents" / "scripts").mkdir(parents=True)
+            (home / ".agents" / "scripts" / "memory_install.py").write_text("print('ok')\n", encoding="utf-8")
+            create = subprocess.run(
+                [sys.executable, str(INSTALLER_DIR / "install.py"), "shim", "--apply", "--home-dir", str(home), "--platform", "posix"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+            )
+            self.assertEqual(create.returncode, 0, create.stderr)
+            shim_file = home / ".local" / "bin" / "memory-installer"
+            text = shim_file.read_text(encoding="utf-8")
+            self.assertIn("找不到 uv", text)
+            self.assertIn("exit 2", text)
+            if os.name != "nt":
+                empty_bin = root / "empty_bin"
+                empty_bin.mkdir()
+                proc = subprocess.run(
+                    ["/bin/sh", str(shim_file)],
+                    env={"HOME": str(home), "PATH": str(empty_bin)},
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+                )
+                self.assertEqual(proc.returncode, 2)
+                self.assertIn("uv", proc.stderr)
+                self.assertIn("找不到 uv", proc.stderr)
 
     def test_i11_deployed_installer_files_are_portable_for_mesh_sync(self) -> None:
         """I11：以 mesh/daemon.py 的 _is_portable_rel_path 斷言所有部署到 scripts/ 的安裝器檔案皆可被同步。"""

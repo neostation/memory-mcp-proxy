@@ -28,12 +28,8 @@ POSIX_SHIM_CONTENT = (
     "if command -v uv >/dev/null 2>&1; then\n"
     "  exec uv run --script \"$ENTRY\" \"$@\"\n"
     "fi\n"
-    "PY_BIN=\"$(command -v python3 || command -v python || true)\"\n"
-    "if [ -z \"$PY_BIN\" ]; then\n"
-    "  echo \"找不到 uv 或 python3/python\" >&2\n"
-    "  exit 2\n"
-    "fi\n"
-    "exec \"$PY_BIN\" \"$ENTRY\" \"$@\"\n"
+    "echo \"找不到 uv，請先安裝 uv（例如：curl -LsSf https://astral.sh/uv/install.sh | sh 或參閱 https://docs.astral.sh/uv/getting-started/installation/）後再執行。\" >&2\n"
+    "exit 2\n"
 )
 
 WINDOWS_SHIM_CONTENT = (
@@ -49,13 +45,8 @@ WINDOWS_SHIM_CONTENT = (
     "  uv run --script \"%ENTRY%\" %*\r\n"
     "  exit /b %errorlevel%\r\n"
     ")\r\n"
-    "where py >nul 2>&1\r\n"
-    "if %errorlevel%==0 (\r\n"
-    "  py -3 \"%ENTRY%\" %*\r\n"
-    "  exit /b %errorlevel%\r\n"
-    ")\r\n"
-    "python \"%ENTRY%\" %*\r\n"
-    "exit /b %errorlevel%\r\n"
+    "echo 找不到 uv，請先安裝 uv（例如執行 winget install astral-sh.uv 或參閱 https://docs.astral.sh/uv/getting-started/installation/）後再執行。 1>&2\r\n"
+    "exit /b 2\r\n"
 )
 
 
