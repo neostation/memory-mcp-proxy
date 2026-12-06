@@ -13,3 +13,4 @@ __pycache__/
 docs/handoff.md
 installer/payload/
 installer/release/
+.installer-tmp/
