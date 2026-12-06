@@ -18,6 +18,7 @@ from .clients import (
     apply_clients,
     collect_client_write_targets,
     collect_permission_restore_snapshots,
+    probe_clients,
     validate_local_token,
 )
 from .fs_ops import (
@@ -430,8 +431,19 @@ def execute_apply(
         created_dirs: List[Path] = []
         if "claude" in selected and not (home_dir / ".claude").exists() and (home_dir / ".claude.json").is_file():
             created_dirs.append(home_dir / ".claude")
+        destructive_started = False
         try:
-            for target_p, rel_bak in collect_client_write_targets(home_dir, agents_home, selected_clients=selected_clients):
+            c_probe = probe_clients(
+                home_dir,
+                agents_home,
+                selected_clients=selected_clients,
+                port=port,
+                claude_cli_finder=claude_cli_finder,
+                claude_runner=claude_runner,
+            )
+            for target_p, rel_bak in collect_client_write_targets(
+                home_dir, agents_home, selected_clients=selected_clients, probe_status=c_probe
+            ):
                 if target_p.is_file() and not is_link_or_reparse(target_p):
                     bak = backup_dir / rel_bak
                     copy_file_atomic(target_p, bak, src_anchor=home_dir, dst_anchor=backup_dir)
@@ -453,6 +465,7 @@ def execute_apply(
                 tx_started_at_ns=tx_started_at_ns,
             )
             _write_tx_state(agents_home, backup_dir, state="prepared", mode="repair")
+            destructive_started = True
             _write_tx_state(agents_home, backup_dir, state="applying_clients", mode="repair")
             client_res = apply_clients(
                 home_dir,
@@ -484,6 +497,18 @@ def execute_apply(
                 "restore": restore_info,
             }, agents_home=agents_home)
         except Exception as exc:
+            if not destructive_started:
+                shutil.rmtree(backup_dir, ignore_errors=True)
+                return redact_mapping({
+                    "ok": False,
+                    "mode": "repair",
+                    "applied": False,
+                    "rolled_back": False,
+                    "rollback_incomplete": False,
+                    "no_changes": True,
+                    "exit_code": 1,
+                    "error": redact_text(f"事前備份失敗（未做任何變更）: {exc}", agents_home=agents_home),
+                }, agents_home=agents_home)
             try:
                 rb = restore_from_backup(
                     backup_dir,
@@ -567,6 +592,7 @@ def execute_apply(
     if python_exe is not None:
         svc_opts["python_exe"] = str(python_exe)
 
+    destructive_started = False
     # D12/D13：擷取安裝前狀態快照並建立備份與還原腳本，全部同步到磁碟後才寫第一筆交易日誌
     try:
         service_was_installed, plist_path = _detect_service_registered(home_dir, agents_home, svc_opts, runner)
@@ -624,7 +650,17 @@ def execute_apply(
             if ap.is_file() and not is_link_or_reparse(ap):
                 _backup_if_exists(ap, f"autostart/{ap.name}")
 
-        for target_p, rel_bak in collect_client_write_targets(home_dir, agents_home, selected_clients=selected_clients):
+        c_probe = probe_clients(
+            home_dir,
+            agents_home,
+            selected_clients=selected_clients,
+            port=port,
+            claude_cli_finder=claude_cli_finder,
+            claude_runner=claude_runner,
+        )
+        for target_p, rel_bak in collect_client_write_targets(
+            home_dir, agents_home, selected_clients=selected_clients, probe_status=c_probe
+        ):
             if target_p.is_file() and not is_link_or_reparse(target_p):
                 _backup_if_exists(target_p, rel_bak)
             elif not target_p.exists() and not is_link_or_reparse(target_p):
@@ -647,6 +683,7 @@ def execute_apply(
             tx_started_at_ns=tx_started_at_ns,
         )
         _write_tx_state(agents_home, backup_dir, state="prepared", mode=mode)
+        destructive_started = True
 
         # 全部副作用皆在交易日誌之後執行：建目錄、改權限、停服務、套用、服務、健康檢查、客戶端
         # 注意：快照（backup_manifest.json 與 SNAPSHOT_COMPLETE）一旦寫入即保持不可變，避免中途更新造成不一致
@@ -765,6 +802,18 @@ def execute_apply(
             "restore": restore_info,
         }, agents_home=agents_home)
     except Exception as exc:
+        if not destructive_started:
+            shutil.rmtree(backup_dir, ignore_errors=True)
+            return redact_mapping({
+                "ok": False,
+                "mode": mode,
+                "applied": False,
+                "rolled_back": False,
+                "rollback_incomplete": False,
+                "no_changes": True,
+                "exit_code": 1,
+                "error": redact_text(f"事前備份失敗（未做任何變更）: {exc}", agents_home=agents_home),
+            }, agents_home=agents_home)
         try:
             rollback_res = restore_from_backup(
                 backup_dir,

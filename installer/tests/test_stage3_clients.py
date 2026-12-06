@@ -1405,6 +1405,80 @@ class TestStage3Clients(unittest.TestCase):
             )
             self.assertEqual(env_fixed["recommended_mode"], "ok")
 
+    def test_d60_indeterminate_excluded_from_backup_and_pre_destructive_failure_no_exit_3(self) -> None:
+        """D60：預覽判為 indeterminate（含不可讀／佔用）之客戶端不阻擋同批健康客戶端；第一筆破壞性寫入前失敗絕不回報 exit_code=3。"""
+        from unittest import mock
+        from memory_installer.apply import execute_apply
+        from memory_installer.plan import build_plan
+        from memory_installer.probe import probe_environment
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            agents = home / ".agents"
+            (agents / "security").mkdir(parents=True)
+            tok = "b" * 64
+            (agents / "security" / "mcp_proxy.token").write_text(tok + "\n", encoding="utf-8")
+            (agents / "scripts").mkdir(parents=True)
+            (agents / "scripts" / "memory_mcp_proxy.py").write_text('PROXY_VERSION = "1.3.0"\n', encoding="utf-8")
+            (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text("# manage\n", encoding="utf-8")
+            (agents / "conf").mkdir(parents=True)
+            (agents / "memory").mkdir(parents=True)
+            (agents / "rules").mkdir(parents=True)
+            (agents / "AGENTS.md").write_text("# agents\n", encoding="utf-8")
+
+            import hashlib as _hl
+            h = _hl.sha256((agents / "scripts" / "memory_mcp_proxy.py").read_bytes()).hexdigest()
+            manifest = {"version": "1.3.0", "files": {"scripts/memory_mcp_proxy.py": {"sha256": h}}}
+
+            # Codex config.toml 不可讀（indeterminate），Gemini 正常缺失（需修復）
+            (home / ".codex").mkdir(parents=True)
+            codex_cfg = home / ".codex" / "config.toml"
+            codex_cfg.write_text("[mcp_servers.other]\ncommand = 'x'\n", encoding="utf-8")
+            (home / ".gemini").mkdir(parents=True)
+            gem_cfg = home / ".gemini" / "settings.json"
+            gem_cfg.write_text('{"theme":"dark"}\n', encoding="utf-8")
+
+            codex_cfg.chmod(0o000)
+            try:
+                env = probe_environment(
+                    home_dir=home,
+                    agents_home=agents,
+                    manifest=manifest,
+                    selected_clients=["codex", "gemini"],
+                    port=49210,
+                    health_checker=lambda _p: {"ok": True, "version": "1.3.0"},
+                )
+                self.assertEqual(env["recommended_mode"], "repair")
+                plan = build_plan(env, mode="repair", agents_home=agents, home_dir=home, selected_clients=["codex", "gemini"], port=49210)
+                res = execute_apply(plan, home_dir=home, agents_home=agents, payload_root=None, apply=True, selected_clients=["codex", "gemini"], port=49210)
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(res["exit_code"], 0)
+                self.assertEqual(res["clients"]["results"]["codex_mcp"], "indeterminate")
+                self.assertEqual(res["clients"]["results"]["gemini_mcp"], "wired")
+            finally:
+                codex_cfg.chmod(0o644)
+
+            # 事前備份階段失敗（第一筆破壞性寫入前）-> 必回 exit_code=1，絕不回 exit_code=3
+            (home / ".gemini" / "settings.json").write_text('{"theme":"dark"}\n', encoding="utf-8")
+            env2 = probe_environment(
+                home_dir=home,
+                agents_home=agents,
+                manifest=manifest,
+                selected_clients=["gemini"],
+                port=49210,
+                health_checker=lambda _p: {"ok": True, "version": "1.3.0"},
+            )
+            plan2 = build_plan(env2, mode="repair", agents_home=agents, home_dir=home, selected_clients=["gemini"], port=49210)
+            with mock.patch("memory_installer.apply.copy_file_atomic", side_effect=PermissionError("模擬鎖定")):
+                fail_res = execute_apply(plan2, home_dir=home, agents_home=agents, payload_root=None, apply=True, selected_clients=["gemini"], port=49210)
+            self.assertFalse(fail_res["ok"])
+            self.assertEqual(fail_res["exit_code"], 1)
+            self.assertTrue(fail_res.get("no_changes"))
+            self.assertFalse(fail_res.get("rolled_back"))
+            self.assertFalse(fail_res.get("rollback_incomplete"))
+            self.assertIn("未做任何變更", fail_res["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

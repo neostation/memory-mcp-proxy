@@ -1308,30 +1308,47 @@ def collect_client_write_targets(
     agents_home: Path,
     *,
     selected_clients: Optional[Sequence[str]] = None,
+    probe_status: Optional[Dict[str, Any]] = None,
 ) -> List[Tuple[Path, str]]:
-    """收集可能寫入的既有或新建客戶端檔案（已解析家目錄內連結並去重），供事前備份與快照使用。"""
+    """收集可能寫入的既有或新建客戶端檔案（已解析家目錄內連結並去重；D60 排除預覽判為 indeterminate 者），供事前備份與快照使用。"""
     home_dir = resolve_checked_path(home_dir)
+    agents_home = resolve_checked_path(agents_home)
     selected = set(selected_clients) if selected_clients else set(KNOWN_CLIENTS)
+    details = (
+        probe_status.get("details", {})
+        if isinstance(probe_status, dict)
+        else probe_clients(home_dir, agents_home, selected_clients=selected_clients).get("details", {})
+    )
     candidates: List[Tuple[Path, str]] = []
     if "claude" in selected and ((home_dir / ".claude").is_dir() or (home_dir / ".claude.json").is_file()):
-        candidates.append((home_dir / ".claude" / "CLAUDE.md", "clients/claude_CLAUDE.md"))
-        if (home_dir / ".claude.json").is_file():
+        c_det = details.get("claude", {})
+        if c_det.get("inst_status") != "indeterminate":
+            candidates.append((home_dir / ".claude" / "CLAUDE.md", "clients/claude_CLAUDE.md"))
+        if (home_dir / ".claude.json").is_file() and c_det.get("mcp_status") != "indeterminate":
             candidates.append((home_dir / ".claude.json", "clients/claude.json"))
     if "codex" in selected and (home_dir / ".codex").is_dir():
-        candidates.append((home_dir / ".codex" / "AGENTS.md", "clients/codex_AGENTS.md"))
-        candidates.append((home_dir / ".codex" / "config.toml", "clients/codex_config.toml"))
+        x_det = details.get("codex", {})
+        if x_det.get("inst_status") != "indeterminate":
+            candidates.append((home_dir / ".codex" / "AGENTS.md", "clients/codex_AGENTS.md"))
+        if x_det.get("mcp_status") != "indeterminate":
+            candidates.append((home_dir / ".codex" / "config.toml", "clients/codex_config.toml"))
     if "gemini" in selected and ((home_dir / ".gemini").is_dir() or (home_dir / ".gemini" / "settings.json").is_file()):
-        candidates.append((home_dir / ".gemini" / "GEMINI.md", "clients/gemini_GEMINI.md"))
-        candidates.append((home_dir / ".gemini" / "settings.json", "clients/gemini_settings.json"))
+        g_det = details.get("gemini", {})
+        if g_det.get("inst_status") != "indeterminate":
+            candidates.append((home_dir / ".gemini" / "GEMINI.md", "clients/gemini_GEMINI.md"))
+        if g_det.get("mcp_status") != "indeterminate":
+            candidates.append((home_dir / ".gemini" / "settings.json", "clients/gemini_settings.json"))
     if "antigravity" in selected:
-        gdir = home_dir / ".gemini"
-        if (gdir / "config").is_dir() or (gdir / "antigravity").is_dir():
-            cfg = gdir / "config" / "mcp_config.json"
-            fb = gdir / "antigravity" / "mcp_config.json"
-            if cfg.exists() or not fb.exists():
-                candidates.append((cfg, "clients/antigravity_mcp_config.json"))
-            else:
-                candidates.append((fb, "clients/antigravity_mcp_config.json"))
+        a_det = details.get("antigravity", {})
+        if a_det.get("mcp_status") != "indeterminate":
+            gdir = home_dir / ".gemini"
+            if (gdir / "config").is_dir() or (gdir / "antigravity").is_dir():
+                cfg = gdir / "config" / "mcp_config.json"
+                fb = gdir / "antigravity" / "mcp_config.json"
+                if cfg.exists() or not fb.exists():
+                    candidates.append((cfg, "clients/antigravity_mcp_config.json"))
+                else:
+                    candidates.append((fb, "clients/antigravity_mcp_config.json"))
 
     seen: set[Path] = set()
     resolved_list: List[Tuple[Path, str]] = []
