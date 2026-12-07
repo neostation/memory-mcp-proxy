@@ -266,19 +266,25 @@ class TestFeat05FixesR2(unittest.TestCase):
 
             orig_a_enc = daemon_a.transport.encrypt_payload
             orig_b_enc = daemon_b.transport.encrypt_payload
+            intercepted_reqs: list[dict] = []
+            intercepted_resps: list[dict] = []
 
             def legacy_only_a_enc(fp, payload):
-                if isinstance(payload, dict) and payload.get("type") == "sync_request":
+                if isinstance(payload, dict):
                     payload = dict(payload)
                     payload.pop("portable_manifest", None)
                     payload.pop("portable_packages", None)
+                    if payload.get("type") in ("watermark_query", "sync_request", "sync_push"):
+                        intercepted_reqs.append(dict(payload))
                 return orig_a_enc(fp, payload)
 
             def legacy_only_b_enc(fp, payload):
-                if isinstance(payload, dict) and payload.get("type") == "sync_response":
+                if isinstance(payload, dict):
                     payload = dict(payload)
                     payload.pop("portable_manifest", None)
                     payload.pop("portable_packages", None)
+                    if payload.get("type") in ("sync_response", "sync_push"):
+                        intercepted_resps.append(dict(payload))
                 return orig_b_enc(fp, payload)
 
             with patch.object(daemon_a.transport, "encrypt_payload", side_effect=legacy_only_a_enc), \
@@ -293,7 +299,7 @@ class TestFeat05FixesR2(unittest.TestCase):
                 clock_a.advance(130.0)
                 for _ in range(2):
                     self.assertTrue(_run_sync_round(daemon_b, daemon_a, "AAAA1111"))
-                    self.assertFalse((a_home / "skills" / "legacy-s").exists())
+                    self.assertFalse((a_home / "skills" / "legacy-s").exists(), "legacy channel pulled back tombstoned skill")
                     self.assertTrue((b_home / "skills" / "legacy-s" / "SKILL.md").is_file())
 
                 # 3. A 重新安裝並再跑 2 輪（第 4、5 輪）-> 解除標記
@@ -301,6 +307,14 @@ class TestFeat05FixesR2(unittest.TestCase):
                 for _ in range(2):
                     self.assertTrue(_run_sync_round(daemon_a, daemon_b, "BBBB2222"))
                 self.assertFalse(daemon_a.sync_exclude.is_skill_excluded("legacy-s"))
+
+                # D85：自證每一輪請求與回應皆不含可攜清單欄位
+                self.assertGreaterEqual(len(intercepted_reqs), 5)
+                self.assertGreaterEqual(len(intercepted_resps), 5)
+                portable_in_reqs = sum(1 for p in intercepted_reqs if "portable_manifest" in p or "portable_packages" in p)
+                portable_in_resps = sum(1 for p in intercepted_resps if "portable_manifest" in p or "portable_packages" in p)
+                self.assertEqual(portable_in_reqs, 0)
+                self.assertEqual(portable_in_resps, 0)
 
     def test_peer_updates_tombstoned_skill_concurrently_without_pullback_or_conflict(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -1955,6 +1955,25 @@ class MeshDaemon:
         # 整份封包無法解碼時不能給出成功 ACK。
         raw_zip = base64.b64decode(b64_pkg, validate=True)
         with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+            applying_skill_names = [
+                s for s in (self._skill_name_from_rel(Path(m.filename).as_posix()) for m in zf.infolist() if not m.is_dir()) if s
+            ]
+            with self._mark_skills_applying(applying_skill_names):
+                return self._unpack_portable_files_server_inner(
+                    zf, report, timestamp, backup_dir, updated_vcs, return_details, expected_manifest
+                )
+
+    def _unpack_portable_files_server_inner(
+        self,
+        zf: zipfile.ZipFile,
+        report: dict[str, Any],
+        timestamp: str,
+        backup_dir: Path,
+        updated_vcs: Optional[Mapping[str, Mapping[str, int]]],
+        return_details: bool,
+        expected_manifest: Any,
+    ) -> Any:
+        if True:
             for member in zf.infolist():
                 if member.is_dir():
                     continue
