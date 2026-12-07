@@ -114,10 +114,14 @@ def _atomic_write_json(path: Path, payload: Dict[str, Any], *, retries: int = 5,
     return False
 
 
-def _backup_corrupt_file(path: Path, ts: float) -> None:
-    """保留損毀或版本不符的設定檔為 .corrupt 副本。"""
+def _backup_corrupt_file(path: Path, ts: float) -> bool:
+    """保留損毀或版本不符的設定檔為 .corrupt 副本，並驗證副本位元組與原檔一致。"""
     if not path.exists():
-        return
+        return True
+    try:
+        orig_bytes = path.read_bytes()
+    except OSError:
+        return False
     stamp = dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     corrupt_path = path.with_name(f"{path.name}.corrupt.{stamp}")
     if corrupt_path.exists():
@@ -126,8 +130,11 @@ def _backup_corrupt_file(path: Path, ts: float) -> None:
         os.replace(path, corrupt_path)
         if os.name != "nt":
             os.chmod(corrupt_path, 0o600)
+        if not corrupt_path.is_file() or corrupt_path.read_bytes() != orig_bytes:
+            return False
+        return True
     except OSError:
-        pass
+        return False
 
 
 def _compute_skill_hash_prefix(skill_dir: Path) -> Optional[str]:
@@ -215,9 +222,11 @@ class SyncExcludeManager:
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             self.last_config_error = f"{path.name}: corrupt: {exc}"
             if backup_on_corrupt:
-                _backup_corrupt_file(path, self._clock())
+                if not _backup_corrupt_file(path, self._clock()):
+                    self.last_config_error = f"{path.name}: corrupt_backup_failed"
+                    return (dict(prev_data) if prev_data is not None else empty_factory()), True
                 return empty_factory(), False
-            return empty_factory(), True
+            return (dict(prev_data) if prev_data is not None else empty_factory()), True
 
     def reload_if_changed(self) -> None:
         """依檔案 mtime_ns 與 size 快取重載設定檔；損毀時安全失敗，啟動即遇暫時性讀取錯誤則暫停技能同步（D81）。"""
@@ -519,6 +528,10 @@ class SyncExcludeManager:
                     target_file, expected_ver, empty_factory, None, backup_on_corrupt=True
                 )
                 if transient:
+                    if "corrupt_backup_failed" in self.last_config_error:
+                        self.last_warning = f"{kind}_corrupt_backup_failed"
+                        self._skills_paused = True
+                        return "corrupt_backup_failed", None
                     self.last_warning = "因暫時性讀取錯誤，本輪暫停技能同步"
                     self._skills_paused = True
                     return "read_error_paused", None
