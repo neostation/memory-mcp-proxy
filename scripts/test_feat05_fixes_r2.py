@@ -268,9 +268,15 @@ class TestFeat05FixesR2(unittest.TestCase):
             orig_b_enc = daemon_b.transport.encrypt_payload
             intercepted_reqs: list[dict] = []
             intercepted_resps: list[dict] = []
+            pre_strip_portable_reqs = 0
+            pre_strip_portable_resps = 0
 
             def legacy_only_a_enc(fp, payload):
+                nonlocal pre_strip_portable_reqs
                 if isinstance(payload, dict):
+                    if payload.get("type") in ("watermark_query", "sync_request", "sync_push"):
+                        if "portable_manifest" in payload or "portable_packages" in payload:
+                            pre_strip_portable_reqs += 1
                     payload = dict(payload)
                     payload.pop("portable_manifest", None)
                     payload.pop("portable_packages", None)
@@ -279,7 +285,11 @@ class TestFeat05FixesR2(unittest.TestCase):
                 return orig_a_enc(fp, payload)
 
             def legacy_only_b_enc(fp, payload):
+                nonlocal pre_strip_portable_resps
                 if isinstance(payload, dict):
+                    if payload.get("type") in ("sync_response", "sync_push"):
+                        if "portable_manifest" in payload or "portable_packages" in payload:
+                            pre_strip_portable_resps += 1
                     payload = dict(payload)
                     payload.pop("portable_manifest", None)
                     payload.pop("portable_packages", None)
@@ -308,7 +318,9 @@ class TestFeat05FixesR2(unittest.TestCase):
                     self.assertTrue(_run_sync_round(daemon_a, daemon_b, "BBBB2222"))
                 self.assertFalse(daemon_a.sync_exclude.is_skill_excluded("legacy-s"))
 
-                # D85：自證每一輪請求與回應皆不含可攜清單欄位
+                # F5-2：先證明移除前確實含可攜欄位，再證明移除後每一輪請求與回應皆不含可攜清單欄位
+                self.assertGreater(pre_strip_portable_reqs, 0)
+                self.assertGreater(pre_strip_portable_resps, 0)
                 self.assertGreaterEqual(len(intercepted_reqs), 2)
                 self.assertGreaterEqual(len(intercepted_resps), 2)
                 self.assertGreaterEqual(len(intercepted_reqs) + len(intercepted_resps), 4)

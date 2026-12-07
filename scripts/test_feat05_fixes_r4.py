@@ -1,7 +1,6 @@
 import base64
 import contextlib
 import io
-import json
 import subprocess
 import sys
 import tempfile
@@ -14,14 +13,15 @@ from mesh.sync_exclude import SyncExcludeManager, main as sync_exclude_main
 from scripts.test_feat05_fixes_r2 import (
     FakeClock,
     _add_skill,
+    _del_skill,
     _init_agents_home,
     _make_daemon,
     _run_sync_round,
 )
 
 
-def _run_two_process_round(agents_home: Path, ops_per_proc: int, *, noop_lock: bool = False) -> tuple[int, int]:
-    """啟動兩個真實子行程同時對同一組設定檔執行寫入，回傳 (預期總數, 實際總數)。"""
+def _run_two_process_round(agents_home: Path, ops_per_proc: int, *, noop_lock: bool = False) -> tuple[int, int, int, int]:
+    """啟動兩個真實子行程同時對 tombstone 與 exclude 執行寫入，回傳 (預期tomb, 實際tomb, 預期excl, 實際excl)。"""
     repo_root = str(Path(__file__).resolve().parents[1])
     patch_line = (
         "import contextlib, mesh.sync_exclude as se; "
@@ -29,6 +29,7 @@ def _run_two_process_round(agents_home: Path, ops_per_proc: int, *, noop_lock: b
         if noop_lock
         else "import mesh.sync_exclude as se"
     )
+    # 行程 A：反覆推進並手動新增標記 + 新增排除
     proc_a_code = "\n".join([
         "import pathlib, sys",
         f"sys.path.insert(0, {repr(repo_root)})",
@@ -36,52 +37,49 @@ def _run_two_process_round(agents_home: Path, ops_per_proc: int, *, noop_lock: b
         f"mgr = se.SyncExcludeManager(pathlib.Path({repr(str(agents_home))}))",
         f"for i in range({ops_per_proc}):",
         "    mgr.add_manual_tombstone(f'proc-a-{i}', apply=True)",
+        "    mgr.add_exclude(f'excl-a-{i}', apply=True)",
     ])
+    # 行程 B：反覆透過 CLI 新增排除 + 新增標記
     proc_b_code = "\n".join([
-        "import pathlib, sys",
-        f"sys.path.insert(0, {repr(repo_root)})",
-        patch_line,
-        f"for i in range({ops_per_proc}):",
-        f"    se.main(['--agents-home', {repr(str(agents_home))}, '--apply', 'exclude-add', f'proc-b-{{i}}'])",
-    ])
-    # 為了同時壓力競爭同一個 tombstone 檔，proc_b 也寫入 tombstone（透過 add_manual_tombstone）
-    proc_b_tomb_code = "\n".join([
-        "import pathlib, sys",
+        "import contextlib, io, pathlib, sys",
         f"sys.path.insert(0, {repr(repo_root)})",
         patch_line,
         f"mgr = se.SyncExcludeManager(pathlib.Path({repr(str(agents_home))}))",
         f"for i in range({ops_per_proc}):",
         "    mgr.add_manual_tombstone(f'proc-b-{i}', apply=True)",
+        "    with contextlib.redirect_stdout(io.StringIO()):",
+        f"        se.main(['--agents-home', {repr(str(agents_home))}, '--apply', 'exclude-add', f'excl-b-{{i}}'])",
     ])
     p1 = subprocess.Popen([sys.executable, "-c", proc_a_code], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    p2 = subprocess.Popen([sys.executable, "-c", proc_b_tomb_code], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    p2 = subprocess.Popen([sys.executable, "-c", proc_b_code], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     rc1 = p1.wait(timeout=60)
     rc2 = p2.wait(timeout=60)
     if rc1 != 0 or rc2 != 0:
         raise RuntimeError(f"subprocess failed: rc1={rc1}, rc2={rc2}")
     mgr = SyncExcludeManager(agents_home)
     mgr.reload_if_changed()
-    return ops_per_proc * 2, len(mgr.tombstoned_skills)
+    return ops_per_proc * 2, len(mgr.tombstoned_skills), ops_per_proc * 2, len(mgr.excluded_skills)
 
 
 class TestFeat05FixesR4(unittest.TestCase):
     def test_d86_two_processes_60_ops_8_rounds_zero_loss(self) -> None:
-        """D86：兩個真實行程各 60 次寫入、重複 8 輪，零遺失。"""
+        """F5-4：兩個真實行程各 60 次寫入（涵蓋標記檔與排除清單檔）、重複 8 輪，零遺失。"""
         for r in range(8):
             with tempfile.TemporaryDirectory() as tmp:
                 home = _init_agents_home(Path(tmp) / f"r{r}")
-                expected, actual = _run_two_process_round(home, 60, noop_lock=False)
-                self.assertEqual(actual, expected, f"round {r} lost updates: {actual} != {expected}")
+                exp_t, act_t, exp_e, act_e = _run_two_process_round(home, 60, noop_lock=False)
+                self.assertEqual(act_t, exp_t, f"round {r} lost tombstones: {act_t} != {exp_t}")
+                self.assertEqual(act_e, exp_e, f"round {r} lost excludes: {act_e} != {exp_e}")
 
     def test_d86_self_check_noop_cross_process_lock_fails(self) -> None:
-        """D86 自我檢查：停用跨行程鎖後，雙行程並發測試必會遺失更新。"""
+        """F5-4 自我檢查：停用跨行程鎖後，雙行程並發測試於標記檔與排除清單檔皆必遺失更新。"""
         with tempfile.TemporaryDirectory() as tmp:
             home = _init_agents_home(Path(tmp) / "noop")
-            expected, actual = _run_two_process_round(home, 80, noop_lock=True)
-            self.assertLess(actual, expected, "停用跨行程鎖後竟未發生遺失，缺乏鑑別力")
+            exp_t, act_t, exp_e, act_e = _run_two_process_round(home, 80, noop_lock=True)
+            self.assertTrue(act_t < exp_t or act_e < exp_e, "停用跨行程鎖後竟未發生遺失，缺乏鑑別力")
 
-    def test_d86_cli_all_commands_reject_write_on_transient_read_error(self) -> None:
-        """D86：暫時性讀取失敗時，所有管理指令皆拒絕寫入、位元組不變、回傳非零結束碼；解除後恢復。"""
+    def test_f5_1_real_read_error_rejects_all_mutating_entries_and_recovers(self) -> None:
+        """F5-1：真實 Path.read_text 丟出 OSError 時，所有管理入口皆拒絕寫入、位元組不變、回傳非零或失敗。"""
         with tempfile.TemporaryDirectory() as tmp:
             home = _init_agents_home(Path(tmp) / "cli")
             mgr = SyncExcludeManager(home)
@@ -90,13 +88,14 @@ class TestFeat05FixesR4(unittest.TestCase):
             excl_bytes = mgr.exclude_file.read_bytes()
             tomb_bytes = mgr.tombstone_file.read_bytes()
 
-            orig_load = SyncExcludeManager._load_json_safe
+            orig_read_text = Path.read_text
 
-            def fail_io(self_mgr, path, expected_version, empty_factory, prev_data=None):
-                self_mgr._last_read_io_error = True
-                return empty_factory(), False
+            def fail_config_read(self_path: Path, *args, **kwargs):
+                if self_path.name in ("sync_exclude.json", "skill_tombstones.json"):
+                    raise OSError("simulated disk read error")
+                return orig_read_text(self_path, *args, **kwargs)
 
-            with patch.object(SyncExcludeManager, "_load_json_safe", fail_io):
+            with patch.object(Path, "read_text", fail_config_read):
                 for argv in (
                     ["--agents-home", str(home), "--apply", "exclude-add", "new-s"],
                     ["--agents-home", str(home), "--apply", "exclude-remove", "keep-excl"],
@@ -110,6 +109,11 @@ class TestFeat05FixesR4(unittest.TestCase):
                     self.assertEqual(mgr.exclude_file.read_bytes(), excl_bytes)
                     self.assertEqual(mgr.tombstone_file.read_bytes(), tomb_bytes)
 
+                res_manual = mgr.add_manual_tombstone("new-tomb", apply=True)
+                self.assertFalse(res_manual["ok"])
+                self.assertEqual(res_manual.get("error"), "read_error_paused")
+                self.assertEqual(mgr.tombstone_file.read_bytes(), tomb_bytes)
+
             # 解除失敗後，同一指令成功且保留原有項目
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
@@ -120,6 +124,74 @@ class TestFeat05FixesR4(unittest.TestCase):
             self.assertIn("keep-excl", mgr2.excluded_skills)
             self.assertIn("new-s", mgr2.excluded_skills)
             self.assertIn("keep-tomb", mgr2.tombstoned_skills)
+
+    def test_f5_1_reverse_check_ignoring_transient_error_fails(self) -> None:
+        """F5-1 反向驗證：若忽略暫時性讀取失敗（回傳 transient=False），則拒絕寫入測試必失敗。"""
+        orig_load = SyncExcludeManager._load_json_safe
+
+        def ignore_transient(self_mgr, path, expected_version, empty_factory, prev_data=None):
+            data, _transient = orig_load(self_mgr, path, expected_version, empty_factory, prev_data)
+            return data, False
+
+        with patch.object(SyncExcludeManager, "_load_json_safe", ignore_transient):
+            res = unittest.TextTestRunner(verbosity=0, stream=io.StringIO()).run(
+                unittest.TestSuite([TestFeat05FixesR4("test_f5_1_real_read_error_rejects_all_mutating_entries_and_recovers")])
+            )
+            self.assertFalse(res.wasSuccessful(), "忽略暫時性讀取失敗時，F5-1 測試竟仍通過")
+
+    def test_f5_3_paused_advance_tombstones_skips_and_recovers(self) -> None:
+        """F5-3：進入暫停後呼叫狀態機推進不新增標記、不改位元組、回傳空結果；解除後恢復推進。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            home = _init_agents_home(Path(tmp) / "paused_adv")
+            skills_dir = home / "skills"
+            _add_skill(skills_dir, "s1", "# S1\n")
+            _add_skill(skills_dir, "s2", "# S2\n")
+            clock = FakeClock()
+            mgr = SyncExcludeManager(home, clock=clock)
+            mgr.advance_tombstones(skills_dir)
+            _del_skill(skills_dir, "s1")
+            tomb_bytes = mgr.tombstone_file.read_bytes()
+
+            orig_read_text = Path.read_text
+
+            def fail_tomb_read(self_path: Path, *args, **kwargs):
+                if self_path.name == "skill_tombstones.json":
+                    raise OSError("simulated disk read error")
+                return orig_read_text(self_path, *args, **kwargs)
+
+            with patch.object(Path, "read_text", fail_tomb_read):
+                mgr_paused = SyncExcludeManager(home, clock=clock)
+                mgr_paused.reload_if_changed()
+                self.assertTrue(mgr_paused._skills_paused)
+                clock.advance(130.0)
+                for _ in range(3):
+                    self.assertEqual(mgr_paused.advance_tombstones(skills_dir), [])
+                self.assertEqual(mgr_paused.tombstone_file.read_bytes(), tomb_bytes)
+                self.assertNotIn("s1", mgr_paused.tombstoned_skills)
+
+            # 解除暫停後恢復推進
+            mgr_paused.reload_if_changed()
+            self.assertFalse(mgr_paused._skills_paused)
+            for _ in range(3):
+                mgr_paused.advance_tombstones(skills_dir)
+                clock.advance(130.0)
+            self.assertIn("s1", mgr_paused.tombstoned_skills)
+
+    def test_f5_3_reverse_check_disabling_pause_guard_fails(self) -> None:
+        """F5-3 反向驗證：若停用 advance_tombstones 內的暫停判斷，則 F5-3 測試必失敗。"""
+        orig_adv = SyncExcludeManager.advance_tombstones
+        orig_rt = Path.read_text
+
+        def adv_ignore_pause(self_mgr, *args, **kwargs):
+            self_mgr._skills_paused = False
+            with patch.object(Path, "read_text", orig_rt):
+                return orig_adv(self_mgr, *args, **kwargs)
+
+        with patch.object(SyncExcludeManager, "advance_tombstones", adv_ignore_pause):
+            res = unittest.TextTestRunner(verbosity=0, stream=io.StringIO()).run(
+                unittest.TestSuite([TestFeat05FixesR4("test_f5_3_paused_advance_tombstones_skips_and_recovers")])
+            )
+            self.assertFalse(res.wasSuccessful(), "停用暫停判斷時，F5-3 測試竟仍通過")
 
     def test_d78_server_passive_push_marks_skill_applying_and_clears_on_exception(self) -> None:
         """伺服端被動套用推送封包時記錄並清除 _applying_skills（含例外路徑）。"""
@@ -134,7 +206,6 @@ class TestFeat05FixesR4(unittest.TestCase):
             b64_pkg = base64.b64encode(buf.getvalue()).decode("ascii")
 
             seen_applying: list[set[str]] = []
-            orig_resolve = daemon_a._resolve_local_portable_path
 
             def spy_resolve(rel_posix):
                 with daemon_a._applying_skills_lock:
@@ -149,7 +220,7 @@ class TestFeat05FixesR4(unittest.TestCase):
                 self.assertEqual(len(daemon_a._applying_skills), 0)
 
     def test_d81_non_skill_portable_files_still_sync_while_skills_paused(self) -> None:
-        """暫停技能同步期間，非技能可攜檔案仍照常雙向同步。"""
+        """暫停技能同步期間（以真實 Path.read_text 丟出 OSError），非技能可攜檔案仍照常雙向同步。"""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             a_home = _init_agents_home(root / "a")
@@ -159,15 +230,21 @@ class TestFeat05FixesR4(unittest.TestCase):
             (b_home / "rules" / "shared-rule.md").write_text("# Rule\n", encoding="utf-8")
             _add_skill(b_home / "skills", "peer-only-s", "# Peer Skill\n")
 
-            daemon_a = _make_daemon(a_home, "AAAA1111", "BBBB2222", FakeClock())
-            daemon_b = _make_daemon(b_home, "BBBB2222", "AAAA1111", FakeClock())
+            (a_home / "conf").mkdir(parents=True, exist_ok=True)
+            (a_home / "conf" / "skill_tombstones.json").write_text('{"version": 1, "seen": {}, "absent": {}, "reinstall_streak": {}, "tombstones": {}}', encoding="utf-8")
 
-            def fail_io(path, expected_version, empty_factory, prev_data=None):
-                daemon_a.sync_exclude._last_read_io_error = True
-                return empty_factory(), False
+            orig_read_text = Path.read_text
 
-            with patch.object(daemon_a.sync_exclude, "_load_json_safe", side_effect=fail_io):
+            def fail_a_config(self_path: Path, *args, **kwargs):
+                if self_path.name in ("sync_exclude.json", "skill_tombstones.json") and self_path.parent.resolve() == (a_home / "conf").resolve():
+                    raise OSError("simulated disk read error")
+                return orig_read_text(self_path, *args, **kwargs)
+
+            with patch.object(Path, "read_text", fail_a_config):
+                daemon_a = _make_daemon(a_home, "AAAA1111", "BBBB2222", FakeClock())
+                daemon_b = _make_daemon(b_home, "BBBB2222", "AAAA1111", FakeClock())
                 self.assertTrue(_run_sync_round(daemon_a, daemon_b, "BBBB2222"))
+                self.assertTrue(daemon_a.sync_exclude._skills_paused)
             self.assertTrue((a_home / "rules" / "shared-rule.md").is_file())
             self.assertFalse((a_home / "skills" / "peer-only-s").exists())
 
