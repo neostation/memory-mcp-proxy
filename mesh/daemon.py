@@ -1215,6 +1215,10 @@ class MeshDaemon:
 
     def _clear_skill_sync_state(self, skill_name: str) -> None:
         """D74：標記技能時先備份至 conf 同層 backups/，再以既有有鎖機制清除向量時鐘與合併基準。"""
+        with self.sync_exclude._lock:
+            self.sync_exclude.reload_if_changed()
+            if skill_name not in self.sync_exclude.tombstoned_skills or (self.skills_root / skill_name).is_dir():
+                return
         prefix = f"skills/{skill_name}/"
         exact = f"skills/{skill_name}"
         ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -1245,7 +1249,8 @@ class MeshDaemon:
             try:
                 shutil.copytree(skill_base_dir, dest_base, dirs_exist_ok=True)
             except OSError:
-                pass
+                self.sync_exclude.last_warning = f"tombstone_base_backup_failed:{skill_name}"
+                return
             shutil.rmtree(skill_base_dir, ignore_errors=True)
 
     @staticmethod
@@ -1301,7 +1306,7 @@ class MeshDaemon:
             try:
                 self._clear_skill_sync_state(s_name)
             except Exception:
-                pass
+                self.sync_exclude.last_warning = f"tombstone_cleanup_failed:{s_name}"
         self.last_sync_stats["excluded_skills"] = len(self.sync_exclude.excluded_skills)
         self.last_sync_stats["tombstoned_skills"] = len(self.sync_exclude.tombstoned_skills)
         self.last_sync_stats["exclude_config_error"] = self.sync_exclude.last_config_error
