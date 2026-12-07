@@ -507,9 +507,8 @@ class SyncExcludeManager:
         empty_factory = self._empty_exclude if kind == "exclude" else self._empty_tombstones
         try:
             with _cross_process_lock(self._lock_file):
-                self._last_read_io_error = False
-                fresh_data, _corrupt = self._load_json_safe(target_file, expected_ver, empty_factory, None)
-                if self._last_read_io_error:
+                fresh_data, transient = self._load_json_safe(target_file, expected_ver, empty_factory, None)
+                if transient:
                     self.last_warning = "因暫時性讀取錯誤，本輪暫停技能同步"
                     self._skills_paused = True
                     return "read_error_paused", None
