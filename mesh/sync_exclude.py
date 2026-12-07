@@ -440,23 +440,19 @@ class SyncExcludeManager:
                         f_seen[k] = v
                         f_dirty = True
 
-                for s_name in present_set:
+                for s_name, h_pref in present_hashes.items():
                     if s_name in f_absent:
                         f_absent.pop(s_name, None)
                         f_dirty = True
                     if s_name in f_tombs:
-                        h_pref = skill_hashes.get(s_name)
                         if h_pref is not None:
-                            rec = f_streak.get(s_name)
-                            if isinstance(rec, dict) and rec.get("hash") == h_pref:
-                                cnt = int(rec.get("count", 0)) + 1
-                            else:
-                                cnt = 1
+                            rec = f_streak.get(s_name, 0)
+                            cnt = (int(rec.get("count", 0)) if isinstance(rec, dict) else int(rec)) + 1
                             if cnt >= DEFAULT_REINSTALL_ROUNDS:
                                 f_tombs.pop(s_name, None)
                                 f_streak.pop(s_name, None)
                             else:
-                                f_streak[s_name] = {"hash": h_pref, "count": cnt}
+                                f_streak[s_name] = cnt
                             f_dirty = True
                     elif s_name in f_streak:
                         f_streak.pop(s_name, None)
@@ -464,7 +460,7 @@ class SyncExcludeManager:
 
                 for s_name in absent_candidates:
                     # 鎖內再確認目錄是否真的不存在（避免鎖外計算雜湊期間被重建或刪除）
-                    if (skills_dir / s_name).is_dir():
+                    if (skills_root / s_name).is_dir():
                         continue
                     rec = f_absent.get(s_name)
                     if not isinstance(rec, dict):
@@ -507,17 +503,16 @@ class SyncExcludeManager:
     ) -> Tuple[Optional[str], Any]:
         """D84：所有設定檔修改的單一「鎖內重新讀取再修改」通道。"""
         target_file = self.exclude_file if kind == "exclude" else self.tombstone_file
+        expected_ver = EXCLUDE_VERSION if kind == "exclude" else TOMBSTONE_VERSION
+        empty_factory = self._empty_exclude if kind == "exclude" else self._empty_tombstones
         try:
             with _cross_process_lock(self._lock_file):
-                fresh_data, status, err_msg = self._load_json_safe(target_file, kind=kind)
-                if status == "io_error":
+                self._last_read_io_error = False
+                fresh_data, _corrupt = self._load_json_safe(target_file, expected_ver, empty_factory, None)
+                if self._last_read_io_error:
                     self.last_warning = "因暫時性讀取錯誤，本輪暫停技能同步"
-                    self.config_error = err_msg or "io_error"
                     self._skills_paused = True
                     return "read_error_paused", None
-                if status == "corrupt":
-                    _backup_corrupt_file(target_file, self._clock())
-                    self.config_error = err_msg or "corrupt_json"
                 new_data, result = mutator(fresh_data)
                 if new_data is None:
                     return None, result

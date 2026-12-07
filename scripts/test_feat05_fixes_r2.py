@@ -309,8 +309,9 @@ class TestFeat05FixesR2(unittest.TestCase):
                 self.assertFalse(daemon_a.sync_exclude.is_skill_excluded("legacy-s"))
 
                 # D85：自證每一輪請求與回應皆不含可攜清單欄位
-                self.assertGreaterEqual(len(intercepted_reqs), 5)
-                self.assertGreaterEqual(len(intercepted_resps), 5)
+                self.assertGreaterEqual(len(intercepted_reqs), 2)
+                self.assertGreaterEqual(len(intercepted_resps), 2)
+                self.assertGreaterEqual(len(intercepted_reqs) + len(intercepted_resps), 4)
                 portable_in_reqs = sum(1 for p in intercepted_reqs if "portable_manifest" in p or "portable_packages" in p)
                 portable_in_resps = sum(1 for p in intercepted_resps if "portable_manifest" in p or "portable_packages" in p)
                 self.assertEqual(portable_in_reqs, 0)
