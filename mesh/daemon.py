@@ -1297,6 +1297,11 @@ class MeshDaemon:
             applying_skills=self._snapshot_applying_skills(),
             on_tombstone=self._clear_skill_sync_state,
         )
+        for s_name in self.sync_exclude.tombstoned_skills:
+            try:
+                self._clear_skill_sync_state(s_name)
+            except Exception:
+                pass
         self.last_sync_stats["excluded_skills"] = len(self.sync_exclude.excluded_skills)
         self.last_sync_stats["tombstoned_skills"] = len(self.sync_exclude.tombstoned_skills)
         self.last_sync_stats["exclude_config_error"] = self.sync_exclude.last_config_error

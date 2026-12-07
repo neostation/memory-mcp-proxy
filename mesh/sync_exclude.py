@@ -475,8 +475,6 @@ class SyncExcludeManager:
                             f_streak.pop(s_name, None)
                             f_newly.append(s_name)
                             f_dirty = True
-                            if on_tombstone is not None:
-                                on_tombstone(s_name)
                         else:
                             f_absent[s_name] = {"first_absent_ts": first_ts, "first_absent_at": rec.get("first_absent_at", now_iso), "count": count}
                             f_dirty = True
@@ -494,6 +492,12 @@ class SyncExcludeManager:
             err, f_newly = self._mutate_config_locked("tombstone", _apply_advance)
             if err:
                 return []
+            if on_tombstone is not None and f_newly:
+                for s_name in f_newly:
+                    try:
+                        on_tombstone(s_name)
+                    except Exception:
+                        self.last_warning = f"tombstone_cleanup_failed:{s_name}"
             return f_newly or []
 
     def _mutate_config_locked(
