@@ -110,18 +110,23 @@ class TestFeat05SyncExclude(unittest.TestCase):
             self.assertFalse(_is_portable_rel_path("conf/skill_tombstones.json", include_skills=True))
             self.assertTrue(_is_portable_rel_path("agentignore", include_skills=True))
 
-            # 2. 損毀 JSON -> 保留 .corrupt 副本、回報錯誤、視為空設定
+            # 2. 損毀 JSON -> 鎖外重載只暫停不改名，經單一通道寫入才保留 .corrupt 副本
             mgr.exclude_file.write_text("{bad json", encoding="utf-8")
             mgr.reload_if_changed()
             self.assertIn("sync_exclude.json", mgr.last_config_error)
+            self.assertTrue(mgr._skills_paused)
             self.assertEqual(mgr.excluded_skills, set())
+            self.assertFalse(any(p.name.startswith("sync_exclude.json.corrupt.") for p in mgr.conf_dir.iterdir()))
+            mgr.add_exclude("after-corrupt", apply=True)
             self.assertTrue(any(p.name.startswith("sync_exclude.json.corrupt.") for p in mgr.conf_dir.iterdir()))
 
-            # 3. 版本不認得 -> 同樣安全失敗
+            # 3. 版本不認得 -> 同樣鎖外唯讀暫停、鎖內寫入時才備份
             mgr.tombstone_file.write_text(json.dumps({"version": 999}), encoding="utf-8")
             mgr.reload_if_changed()
             self.assertIn("skill_tombstones.json", mgr.last_config_error)
             self.assertEqual(mgr.tombstoned_skills, set())
+            self.assertFalse(any(p.name.startswith("skill_tombstones.json.corrupt.") for p in mgr.conf_dir.iterdir()))
+            mgr.add_manual_tombstone("after-corrupt", apply=True)
             self.assertTrue(any(p.name.startswith("skill_tombstones.json.corrupt.") for p in mgr.conf_dir.iterdir()))
 
     def test_d75_cli_dry_run_and_apply(self) -> None:
