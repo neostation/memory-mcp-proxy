@@ -444,7 +444,7 @@ class SyncExcludeManager:
                     if s_name in f_absent:
                         f_absent.pop(s_name, None)
                         f_dirty = True
-                    if s_name in f_tombs:
+                    if s_name in f_tombs and isinstance(f_tombs[s_name], dict) and f_tombs[s_name].get("reason") != "manual":
                         if h_pref is not None:
                             rec = f_streak.get(s_name, 0)
                             cnt = (int(rec.get("count", 0)) if isinstance(rec, dict) else int(rec)) + 1
