@@ -197,6 +197,8 @@ class SyncExcludeManager:
         expected_version: int,
         empty_factory: Callable[[], Dict[str, Any]],
         prev_data: Optional[Dict[str, Any]] = None,
+        *,
+        backup_on_corrupt: bool = False,
     ) -> Tuple[Dict[str, Any], bool]:
         """載入 JSON 設定檔；區分暫時性 OSError（保留上一次成功設定不改名）與內容損毀（備份 .corrupt）。"""
         if not path.exists():
@@ -211,9 +213,11 @@ class SyncExcludeManager:
             self.last_config_error = f"{path.name}: transient_read_error: {exc}"
             return (dict(prev_data) if prev_data is not None else empty_factory()), True
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-            self.last_config_error = f"{path.name}: {exc}"
-            _backup_corrupt_file(path, self._clock())
-            return empty_factory(), False
+            self.last_config_error = f"{path.name}: corrupt: {exc}"
+            if backup_on_corrupt:
+                _backup_corrupt_file(path, self._clock())
+                return empty_factory(), False
+            return empty_factory(), True
 
     def reload_if_changed(self) -> None:
         """依檔案 mtime_ns 與 size 快取重載設定檔；損毀時安全失敗，啟動即遇暫時性讀取錯誤則暫停技能同步（D81）。"""
@@ -511,7 +515,9 @@ class SyncExcludeManager:
         empty_factory = self._empty_exclude if kind == "exclude" else self._empty_tombstones
         try:
             with _cross_process_lock(self._lock_file):
-                fresh_data, transient = self._load_json_safe(target_file, expected_ver, empty_factory, None)
+                fresh_data, transient = self._load_json_safe(
+                    target_file, expected_ver, empty_factory, None, backup_on_corrupt=True
+                )
                 if transient:
                     self.last_warning = "因暫時性讀取錯誤，本輪暫停技能同步"
                     self._skills_paused = True
