@@ -29,26 +29,38 @@ def _run_two_process_round(agents_home: Path, ops_per_proc: int, *, noop_lock: b
         if noop_lock
         else "import mesh.sync_exclude as se"
     )
-    # 行程 A：反覆推進並手動新增標記 + 新增排除
+    # 行程 A：反覆推進並手動新增標記 + 新增排除（遇 lock_busy 最多重試 50 次）
     proc_a_code = "\n".join([
-        "import pathlib, sys",
+        "import pathlib, sys, time",
         f"sys.path.insert(0, {repr(repo_root)})",
         patch_line,
         f"mgr = se.SyncExcludeManager(pathlib.Path({repr(str(agents_home))}))",
         f"for i in range({ops_per_proc}):",
-        "    mgr.add_manual_tombstone(f'proc-a-{i}', apply=True)",
-        "    mgr.add_exclude(f'excl-a-{i}', apply=True)",
+        "    for _ in range(50):",
+        "        r1 = mgr.add_manual_tombstone(f'proc-a-{i}', apply=True)",
+        "        if r1.get('error') != 'lock_busy': break",
+        "        time.sleep(0.01)",
+        "    for _ in range(50):",
+        "        r2 = mgr.add_exclude(f'excl-a-{i}', apply=True)",
+        "        if r2.get('error') != 'lock_busy': break",
+        "        time.sleep(0.01)",
     ])
-    # 行程 B：反覆透過 CLI 新增排除 + 新增標記
+    # 行程 B：反覆透過 CLI 新增排除 + 新增標記（遇 lock_busy 最多重試 50 次）
     proc_b_code = "\n".join([
-        "import contextlib, io, pathlib, sys",
+        "import contextlib, io, pathlib, sys, time",
         f"sys.path.insert(0, {repr(repo_root)})",
         patch_line,
         f"mgr = se.SyncExcludeManager(pathlib.Path({repr(str(agents_home))}))",
         f"for i in range({ops_per_proc}):",
-        "    mgr.add_manual_tombstone(f'proc-b-{i}', apply=True)",
-        "    with contextlib.redirect_stdout(io.StringIO()):",
-        f"        se.main(['--agents-home', {repr(str(agents_home))}, '--apply', 'exclude-add', f'excl-b-{{i}}'])",
+        "    for _ in range(50):",
+        "        r1 = mgr.add_manual_tombstone(f'proc-b-{i}', apply=True)",
+        "        if r1.get('error') != 'lock_busy': break",
+        "        time.sleep(0.01)",
+        "    for _ in range(50):",
+        "        with contextlib.redirect_stdout(io.StringIO()):",
+        f"            rc = se.main(['--agents-home', {repr(str(agents_home))}, '--apply', 'exclude-add', f'excl-b-{{i}}'])",
+        "        if rc == 0: break",
+        "        time.sleep(0.01)",
     ])
     p1 = subprocess.Popen([sys.executable, "-c", proc_a_code], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     p2 = subprocess.Popen([sys.executable, "-c", proc_b_code], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

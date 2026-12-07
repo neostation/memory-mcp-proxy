@@ -42,7 +42,7 @@ class _CrossProcessLockTimeout(OSError):
 
 
 @contextlib.contextmanager
-def _cross_process_lock(lock_path: Path, *, retries: int = 20, delay: float = 0.025) -> Iterator[None]:
+def _cross_process_lock(lock_path: Path, *, retries: int = 80, delay: float = 0.025) -> Iterator[None]:
     """跨平台（POSIX fcntl / Windows msvcrt）有限重試非阻塞檔案鎖。"""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600 if os.name != "nt" else 0o666)
