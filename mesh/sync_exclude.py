@@ -414,149 +414,198 @@ class SyncExcludeManager:
             ):
                 self.last_warning = f"mass_absence_guard_triggered:{len(absent_candidates)}/{len(seen)}"
                 if dirty:
-                    self._tombstone_data = {
-                        "version": TOMBSTONE_VERSION,
-                        "seen": seen,
-                        "absent": absent,
-                        "reinstall_streak": reinstall_streak,
-                        "tombstones": tombstones,
-                    }
-                    _atomic_write_json(self.tombstone_file, self._tombstone_data)
+                    def _update_seen_only(fresh: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], None]:
+                        f_seen = dict(fresh.get("seen", {}))
+                        f_seen.update(seen)
+                        return {
+                            "version": TOMBSTONE_VERSION,
+                            "seen": f_seen,
+                            "absent": dict(fresh.get("absent", {})),
+                            "reinstall_streak": dict(fresh.get("reinstall_streak", {})),
+                            "tombstones": dict(fresh.get("tombstones", {})),
+                        }, None
+                    self._mutate_config_locked("tombstone", _update_seen_only)
                 return []
 
-            for s_name in absent_candidates:
-                rec = absent.get(s_name)
-                if not isinstance(rec, dict):
-                    absent[s_name] = {"first_absent_ts": now, "first_absent_at": now_iso, "count": 1}
-                    dirty = True
-                else:
-                    first_ts = float(rec.get("first_absent_ts", now))
-                    count = int(rec.get("count", 0)) + 1
-                    if count >= DEFAULT_ABSENCE_ROUNDS and (now - first_ts) >= DEFAULT_ABSENCE_SECONDS:
-                        tombstones[s_name] = {"deleted_at": now_iso, "reason": "auto"}
-                        absent.pop(s_name, None)
-                        reinstall_streak.pop(s_name, None)
-                        newly_tombstoned.append(s_name)
-                        dirty = True
-                        if on_tombstone is not None:
-                            on_tombstone(s_name)
+            def _apply_advance(fresh: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+                f_seen = dict(fresh.get("seen", {}))
+                f_absent = dict(fresh.get("absent", {}))
+                f_streak = dict(fresh.get("reinstall_streak", {}))
+                f_tombs = dict(fresh.get("tombstones", {}))
+                f_dirty = False
+                f_newly: List[str] = []
+
+                for k, v in seen.items():
+                    if f_seen.get(k) != v:
+                        f_seen[k] = v
+                        f_dirty = True
+
+                for s_name in present_set:
+                    if s_name in f_absent:
+                        f_absent.pop(s_name, None)
+                        f_dirty = True
+                    if s_name in f_tombs:
+                        h_pref = skill_hashes.get(s_name)
+                        if h_pref is not None:
+                            rec = f_streak.get(s_name)
+                            if isinstance(rec, dict) and rec.get("hash") == h_pref:
+                                cnt = int(rec.get("count", 0)) + 1
+                            else:
+                                cnt = 1
+                            if cnt >= DEFAULT_REINSTALL_ROUNDS:
+                                f_tombs.pop(s_name, None)
+                                f_streak.pop(s_name, None)
+                            else:
+                                f_streak[s_name] = {"hash": h_pref, "count": cnt}
+                            f_dirty = True
+                    elif s_name in f_streak:
+                        f_streak.pop(s_name, None)
+                        f_dirty = True
+
+                for s_name in absent_candidates:
+                    # 鎖內再確認目錄是否真的不存在（避免鎖外計算雜湊期間被重建或刪除）
+                    if (skills_dir / s_name).is_dir():
+                        continue
+                    rec = f_absent.get(s_name)
+                    if not isinstance(rec, dict):
+                        f_absent[s_name] = {"first_absent_ts": now, "first_absent_at": now_iso, "count": 1}
+                        f_dirty = True
                     else:
-                        absent[s_name] = {"first_absent_ts": first_ts, "first_absent_at": rec.get("first_absent_at", now_iso), "count": count}
-                        dirty = True
+                        first_ts = float(rec.get("first_absent_ts", now))
+                        count = int(rec.get("count", 0)) + 1
+                        if count >= DEFAULT_ABSENCE_ROUNDS and (now - first_ts) >= DEFAULT_ABSENCE_SECONDS:
+                            f_tombs[s_name] = {"deleted_at": now_iso, "reason": "auto"}
+                            f_absent.pop(s_name, None)
+                            f_streak.pop(s_name, None)
+                            f_newly.append(s_name)
+                            f_dirty = True
+                            if on_tombstone is not None:
+                                on_tombstone(s_name)
+                        else:
+                            f_absent[s_name] = {"first_absent_ts": first_ts, "first_absent_at": rec.get("first_absent_at", now_iso), "count": count}
+                            f_dirty = True
 
-            if dirty:
-                new_tomb_data = {
+                if not f_dirty:
+                    return None, []
+                return {
                     "version": TOMBSTONE_VERSION,
-                    "seen": seen,
-                    "absent": absent,
-                    "reinstall_streak": reinstall_streak,
-                    "tombstones": tombstones,
-                }
-                try:
-                    with _cross_process_lock(self._lock_file):
-                        if not _atomic_write_json(self.tombstone_file, new_tomb_data):
-                            self.last_warning = "tombstone_write_busy_skipped"
-                            return []
-                except _CrossProcessLockTimeout:
-                    self.last_warning = "tombstone_lock_busy_skipped"
-                    return []
-                self._tombstone_data = new_tomb_data
-                try:
-                    st = self.tombstone_file.stat()
-                    self._tombstone_cache_key = (st.st_mtime_ns, st.st_size)
-                except OSError:
-                    self._tombstone_cache_key = None
+                    "seen": f_seen,
+                    "absent": f_absent,
+                    "reinstall_streak": f_streak,
+                    "tombstones": f_tombs,
+                }, f_newly
 
-            return newly_tombstoned
+            err, f_newly = self._mutate_config_locked("tombstone", _apply_advance)
+            if err:
+                return []
+            return f_newly or []
 
-    def _write_exclude_locked(self, data: Dict[str, Any]) -> Optional[str]:
+    def _mutate_config_locked(
+        self,
+        kind: str,
+        mutator: Callable[[Dict[str, Any]], Tuple[Optional[Dict[str, Any]], Any]],
+    ) -> Tuple[Optional[str], Any]:
+        """D84：所有設定檔修改的單一「鎖內重新讀取再修改」通道。"""
+        target_file = self.exclude_file if kind == "exclude" else self.tombstone_file
         try:
             with _cross_process_lock(self._lock_file):
-                if not _atomic_write_json(self.exclude_file, data):
-                    self.last_warning = "exclude_write_busy_skipped"
-                    return "write_busy"
-                self._exclude_data = data
-                self._has_loaded_exclude = True
+                fresh_data, status, err_msg = self._load_json_safe(target_file, kind=kind)
+                if status == "io_error":
+                    self.last_warning = "因暫時性讀取錯誤，本輪暫停技能同步"
+                    self.config_error = err_msg or "io_error"
+                    self._skills_paused = True
+                    return "read_error_paused", None
+                if status == "corrupt":
+                    _backup_corrupt_file(target_file, self._clock())
+                    self.config_error = err_msg or "corrupt_json"
+                new_data, result = mutator(fresh_data)
+                if new_data is None:
+                    return None, result
+                if not _atomic_write_json(target_file, new_data):
+                    self.last_warning = f"{kind}_write_busy_skipped"
+                    return "write_busy", None
                 try:
-                    st = self.exclude_file.stat()
-                    self._exclude_cache_key = (st.st_mtime_ns, st.st_size)
+                    st = target_file.stat()
+                    cache_key: Optional[Tuple[int, int]] = (st.st_mtime_ns, st.st_size)
                 except OSError:
-                    self._exclude_cache_key = None
-                return None
+                    cache_key = None
+                if kind == "exclude":
+                    self._exclude_data = new_data
+                    self._has_loaded_exclude = True
+                    self._exclude_cache_key = cache_key
+                else:
+                    self._tombstone_data = new_data
+                    self._has_loaded_tombstone = True
+                    self._tombstone_cache_key = cache_key
+                return None, result
         except _CrossProcessLockTimeout:
-            self.last_warning = "exclude_lock_busy_skipped"
-            return "lock_busy"
-
-    def _write_tombstone_locked(self, data: Dict[str, Any]) -> Optional[str]:
-        try:
-            with _cross_process_lock(self._lock_file):
-                if not _atomic_write_json(self.tombstone_file, data):
-                    self.last_warning = "tombstone_write_busy_skipped"
-                    return "write_busy"
-                self._tombstone_data = data
-                self._has_loaded_tombstone = True
-                try:
-                    st = self.tombstone_file.stat()
-                    self._tombstone_cache_key = (st.st_mtime_ns, st.st_size)
-                except OSError:
-                    self._tombstone_cache_key = None
-                return None
-        except _CrossProcessLockTimeout:
-            self.last_warning = "tombstone_lock_busy_skipped"
-            return "lock_busy"
+            self.last_warning = f"{kind}_lock_busy_skipped"
+            return "lock_busy", None
 
     def add_exclude(self, item: str, *, is_path: bool = False, apply: bool = False) -> Dict[str, Any]:
         with self._lock:
-            self.reload_if_changed()
-            data = {"version": EXCLUDE_VERSION, "skills": list(self._exclude_data["skills"]), "paths": list(self._exclude_data["paths"])}
             key = "paths" if is_path else "skills"
-            changed = item not in data[key]
-            if changed and apply:
-                data[key].append(item)
-                err = self._write_exclude_locked(data)
-                if err:
-                    return {"ok": False, "action": "exclude-add", "target": item, "kind": key, "changed": False, "applied": False, "error": err}
-            return {"ok": True, "action": "exclude-add", "target": item, "kind": key, "changed": changed, "applied": apply}
+
+            def _mut(fresh: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], bool]:
+                data = {"version": EXCLUDE_VERSION, "skills": list(fresh["skills"]), "paths": list(fresh["paths"])}
+                changed = item not in data[key]
+                if changed and apply:
+                    data[key].append(item)
+                    return data, True
+                return None, changed
+
+            err, changed = self._mutate_config_locked("exclude", _mut)
+            if err:
+                return {"ok": False, "action": "exclude-add", "target": item, "kind": key, "changed": False, "applied": False, "error": err}
+            return {"ok": True, "action": "exclude-add", "target": item, "kind": key, "changed": bool(changed), "applied": apply}
 
     def remove_exclude(self, item: str, *, is_path: bool = False, apply: bool = False) -> Dict[str, Any]:
         with self._lock:
-            self.reload_if_changed()
-            data = {"version": EXCLUDE_VERSION, "skills": list(self._exclude_data["skills"]), "paths": list(self._exclude_data["paths"])}
             key = "paths" if is_path else "skills"
-            changed = item in data[key]
-            if changed and apply:
-                data[key] = [x for x in data[key] if x != item]
-                err = self._write_exclude_locked(data)
-                if err:
-                    return {"ok": False, "action": "exclude-remove", "target": item, "kind": key, "changed": False, "applied": False, "error": err}
-            return {"ok": True, "action": "exclude-remove", "target": item, "kind": key, "changed": changed, "applied": apply}
+
+            def _mut(fresh: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], bool]:
+                data = {"version": EXCLUDE_VERSION, "skills": list(fresh["skills"]), "paths": list(fresh["paths"])}
+                changed = item in data[key]
+                if changed and apply:
+                    data[key] = [x for x in data[key] if x != item]
+                    return data, True
+                return None, changed
+
+            err, changed = self._mutate_config_locked("exclude", _mut)
+            if err:
+                return {"ok": False, "action": "exclude-remove", "target": item, "kind": key, "changed": False, "applied": False, "error": err}
+            return {"ok": True, "action": "exclude-remove", "target": item, "kind": key, "changed": bool(changed), "applied": apply}
 
     def add_manual_tombstone(self, skill_name: str, *, apply: bool = False) -> Dict[str, Any]:
         with self._lock:
-            self.reload_if_changed()
-            data = dict(self._tombstone_data)
-            tombstones = dict(data.get("tombstones", {}))
-            tombstones[skill_name] = {"deleted_at": _iso_from_ts(self._clock()), "reason": "manual"}
-            data["tombstones"] = tombstones
-            if apply:
-                err = self._write_tombstone_locked(data)
-                if err:
-                    return {"ok": False, "action": "tombstone-add", "skill": skill_name, "applied": False, "error": err}
+            def _mut(fresh: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], None]:
+                data = dict(fresh)
+                tombstones = dict(data.get("tombstones", {}))
+                tombstones[skill_name] = {"deleted_at": _iso_from_ts(self._clock()), "reason": "manual"}
+                data["tombstones"] = tombstones
+                return (data if apply else None), None
+
+            err, _ = self._mutate_config_locked("tombstone", _mut)
+            if err:
+                return {"ok": False, "action": "tombstone-add", "skill": skill_name, "applied": False, "error": err}
             return {"ok": True, "action": "tombstone-add", "skill": skill_name, "applied": apply}
 
     def clear_tombstone(self, skill_name: str, *, apply: bool = False) -> Dict[str, Any]:
         with self._lock:
-            self.reload_if_changed()
-            data = dict(self._tombstone_data)
-            tombstones = dict(data.get("tombstones", {}))
-            changed = skill_name in tombstones
-            if changed and apply:
-                del tombstones[skill_name]
-                data["tombstones"] = tombstones
-                err = self._write_tombstone_locked(data)
-                if err:
-                    return {"ok": False, "action": "tombstone-clear", "skill": skill_name, "changed": False, "applied": False, "error": err}
-            return {"ok": True, "action": "tombstone-clear", "skill": skill_name, "changed": changed, "applied": apply}
+            def _mut(fresh: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], bool]:
+                data = dict(fresh)
+                tombstones = dict(data.get("tombstones", {}))
+                changed = skill_name in tombstones
+                if changed and apply:
+                    del tombstones[skill_name]
+                    data["tombstones"] = tombstones
+                    return data, True
+                return None, changed
+
+            err, changed = self._mutate_config_locked("tombstone", _mut)
+            if err:
+                return {"ok": False, "action": "tombstone-clear", "skill": skill_name, "changed": False, "applied": False, "error": err}
+            return {"ok": True, "action": "tombstone-clear", "skill": skill_name, "changed": bool(changed), "applied": apply}
 
     def get_status(self) -> Dict[str, Any]:
         with self._lock:
@@ -610,7 +659,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         out = mgr.get_status()
     print(json.dumps(out, ensure_ascii=False, indent=2))
-    return 0
+    return 0 if out.get("ok", True) else 1
 
 
 if __name__ == "__main__":
