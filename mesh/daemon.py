@@ -1217,6 +1217,8 @@ class MeshDaemon:
         """D74：標記技能時先備份至 conf 同層 backups/，再以既有有鎖機制清除向量時鐘與合併基準。"""
         with self.sync_exclude._lock:
             self.sync_exclude.reload_if_changed()
+            if self.sync_exclude._skills_paused:
+                return
             if skill_name not in self.sync_exclude.tombstoned_skills or (self.skills_root / skill_name).is_dir():
                 return
         prefix = f"skills/{skill_name}/"
@@ -1302,11 +1304,12 @@ class MeshDaemon:
             applying_skills=self._snapshot_applying_skills(),
             on_tombstone=self._clear_skill_sync_state,
         )
-        for s_name in self.sync_exclude.tombstoned_skills:
-            try:
-                self._clear_skill_sync_state(s_name)
-            except Exception:
-                self.sync_exclude.last_warning = f"tombstone_cleanup_failed:{s_name}"
+        if not self.sync_exclude._skills_paused:
+            for s_name in self.sync_exclude.tombstoned_skills:
+                try:
+                    self._clear_skill_sync_state(s_name)
+                except Exception:
+                    self.sync_exclude.last_warning = f"tombstone_cleanup_failed:{s_name}"
         self.last_sync_stats["excluded_skills"] = len(self.sync_exclude.excluded_skills)
         self.last_sync_stats["tombstoned_skills"] = len(self.sync_exclude.tombstoned_skills)
         self.last_sync_stats["exclude_config_error"] = self.sync_exclude.last_config_error
