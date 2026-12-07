@@ -81,7 +81,10 @@ def _atomic_write_json(path: Path, payload: Dict[str, Any], *, retries: int = 5,
     """原子寫入 JSON 設定檔（遇 Windows 獨佔鎖定時有限重試，失敗回傳 False 且不留暫存檔）。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    except OSError:
+        return False
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as fh:
@@ -248,7 +251,7 @@ class SyncExcludeManager:
                     data, transient = self._load_json_safe(
                         self.exclude_file, EXCLUDE_VERSION, self._empty_exclude, self._exclude_data
                     )
-                    if transient and not self._has_loaded_exclude:
+                    if transient:
                         paused = True
                     else:
                         skills = [str(s) for s in data.get("skills", []) if isinstance(s, str) and s.strip()]
@@ -273,7 +276,7 @@ class SyncExcludeManager:
                     data, transient = self._load_json_safe(
                         self.tombstone_file, TOMBSTONE_VERSION, self._empty_tombstones, self._tombstone_data
                     )
-                    if transient and not self._has_loaded_tombstone:
+                    if transient:
                         paused = True
                     else:
                         self._tombstone_data = {

@@ -1245,8 +1245,8 @@ class MeshDaemon:
         skill_base_dir = self.sync_base_dir / "skills" / skill_name
         if skill_base_dir.exists():
             dest_base = backup_dir / "sync_base" / "skills" / skill_name
-            dest_base.parent.mkdir(parents=True, exist_ok=True)
             try:
+                dest_base.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copytree(skill_base_dir, dest_base, dirs_exist_ok=True)
             except OSError:
                 self.sync_exclude.last_warning = f"tombstone_base_backup_failed:{skill_name}"
