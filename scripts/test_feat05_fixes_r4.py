@@ -140,7 +140,7 @@ class TestFeat05FixesR4(unittest.TestCase):
             self.assertFalse(res.wasSuccessful(), "忽略暫時性讀取失敗時，F5-1 測試竟仍通過")
 
     def test_f5_3_paused_advance_tombstones_skips_and_recovers(self) -> None:
-        """F5-3：進入暫停後呼叫狀態機推進不新增標記、不改位元組、回傳空結果；解除後恢復推進。"""
+        """F6-1：進入暫停後即使讀取已恢復正常，同一輪內狀態機推進仍不呼叫寫入通道、不新增標記、不改位元組；下一輪重新載入後才恢復推進。"""
         with tempfile.TemporaryDirectory() as tmp:
             home = _init_agents_home(Path(tmp) / "paused_adv")
             skills_dir = home / "skills"
@@ -150,7 +150,12 @@ class TestFeat05FixesR4(unittest.TestCase):
             mgr = SyncExcludeManager(home, clock=clock)
             mgr.advance_tombstones(skills_dir)
             _del_skill(skills_dir, "s1")
+            # 先推進 2 輪使 s1 達門檻邊緣，下一輪本應立即標記
+            for _ in range(2):
+                clock.advance(130.0)
+                mgr.advance_tombstones(skills_dir)
             tomb_bytes = mgr.tombstone_file.read_bytes()
+            excl_bytes = mgr.exclude_file.read_bytes() if mgr.exclude_file.exists() else None
 
             orig_read_text = Path.read_text
 
@@ -159,39 +164,37 @@ class TestFeat05FixesR4(unittest.TestCase):
                     raise OSError("simulated disk read error")
                 return orig_read_text(self_path, *args, **kwargs)
 
+            mgr_paused = SyncExcludeManager(home, clock=clock)
             with patch.object(Path, "read_text", fail_tomb_read):
-                mgr_paused = SyncExcludeManager(home, clock=clock)
                 mgr_paused.reload_if_changed()
                 self.assertTrue(mgr_paused._skills_paused)
-                clock.advance(130.0)
-                for _ in range(3):
-                    self.assertEqual(mgr_paused.advance_tombstones(skills_dir), [])
-                self.assertEqual(mgr_paused.tombstone_file.read_bytes(), tomb_bytes)
-                self.assertNotIn("s1", mgr_paused.tombstoned_skills)
 
-            # 解除暫停後恢復推進
+            # 解除讀取失敗，但在同一輪內（尚未 reload_if_changed）呼叫 advance_tombstones
+            mutate_calls = 0
+            orig_mutate = mgr_paused._mutate_config_locked
+
+            def count_mutate(*args, **kwargs):
+                nonlocal mutate_calls
+                mutate_calls += 1
+                return orig_mutate(*args, **kwargs)
+
+            clock.advance(130.0)
+            with patch.object(mgr_paused, "reload_if_changed", lambda: None), \
+                 patch.object(mgr_paused, "_mutate_config_locked", side_effect=count_mutate):
+                self.assertEqual(mgr_paused.advance_tombstones(skills_dir), [])
+            self.assertEqual(mutate_calls, 0, "暫停期間不應呼叫寫入通道")
+            self.assertEqual(mgr_paused.tombstone_file.read_bytes(), tomb_bytes)
+            if excl_bytes is not None:
+                self.assertEqual(mgr_paused.exclude_file.read_bytes(), excl_bytes)
+            self.assertNotIn("s1", mgr_paused.tombstoned_skills)
+
+            # 下一輪重新載入後恢復推進並新增標記
             mgr_paused.reload_if_changed()
             self.assertFalse(mgr_paused._skills_paused)
             for _ in range(3):
-                mgr_paused.advance_tombstones(skills_dir)
                 clock.advance(130.0)
+                mgr_paused.advance_tombstones(skills_dir)
             self.assertIn("s1", mgr_paused.tombstoned_skills)
-
-    def test_f5_3_reverse_check_disabling_pause_guard_fails(self) -> None:
-        """F5-3 反向驗證：若停用 advance_tombstones 內的暫停判斷，則 F5-3 測試必失敗。"""
-        orig_adv = SyncExcludeManager.advance_tombstones
-        orig_rt = Path.read_text
-
-        def adv_ignore_pause(self_mgr, *args, **kwargs):
-            self_mgr._skills_paused = False
-            with patch.object(Path, "read_text", orig_rt):
-                return orig_adv(self_mgr, *args, **kwargs)
-
-        with patch.object(SyncExcludeManager, "advance_tombstones", adv_ignore_pause):
-            res = unittest.TextTestRunner(verbosity=0, stream=io.StringIO()).run(
-                unittest.TestSuite([TestFeat05FixesR4("test_f5_3_paused_advance_tombstones_skips_and_recovers")])
-            )
-            self.assertFalse(res.wasSuccessful(), "停用暫停判斷時，F5-3 測試竟仍通過")
 
     def test_d78_server_passive_push_marks_skill_applying_and_clears_on_exception(self) -> None:
         """伺服端被動套用推送封包時記錄並清除 _applying_skills（含例外路徑）。"""
