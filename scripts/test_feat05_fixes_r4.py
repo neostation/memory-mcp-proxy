@@ -263,6 +263,91 @@ class TestFeat05FixesR4(unittest.TestCase):
             self.assertTrue((a_home / "rules" / "shared-rule.md").is_file())
             self.assertFalse((a_home / "skills" / "peer-only-s").exists())
 
+    def test_f7_1_write_failure_skips_cleanup_and_recovers_next_round(self) -> None:
+        """F7-1：標記檔寫入失敗時不清理同步狀態，解除後下一輪成功標記並清理；清理失敗時下一輪冪等補清。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            home = _init_agents_home(Path(tmp) / "f7_1")
+            skills_dir = home / "skills"
+            _add_skill(skills_dir, "s1", "# S1\n")
+            _add_skill(skills_dir, "s2", "# S2\n")
+            clock = FakeClock()
+            mgr = SyncExcludeManager(home, clock=clock)
+            mgr.advance_tombstones(skills_dir)
+            _del_skill(skills_dir, "s1")
+            clock.advance(130.0)
+            mgr.advance_tombstones(skills_dir)
+            tomb_bytes = mgr.tombstone_file.read_bytes()
+
+            cleaned: list[str] = []
+            import os
+            orig_replace = os.replace
+
+            def fail_tomb_replace(src, dst):
+                if Path(dst).name == "skill_tombstones.json":
+                    raise PermissionError("simulated write lock")
+                return orig_replace(src, dst)
+
+            clock.advance(130.0)
+            with patch("mesh.sync_exclude.os.replace", fail_tomb_replace):
+                res = mgr.advance_tombstones(skills_dir, on_tombstone=cleaned.append)
+            self.assertEqual(res, [])
+            self.assertEqual(cleaned, [], "寫入失敗時絕不可清理同步狀態")
+            self.assertEqual(mgr.tombstone_file.read_bytes(), tomb_bytes)
+
+            # 解除寫入失敗，但模擬清理回呼失敗 -> 標記已保存，警告有記錄
+            def fail_cleanup(_s):
+                raise RuntimeError("simulated cleanup error")
+
+            res2: list[str] = []
+            for _ in range(3):
+                clock.advance(130.0)
+                r = mgr.advance_tombstones(skills_dir, on_tombstone=fail_cleanup)
+                if r:
+                    res2.extend(r)
+                    break
+            self.assertEqual(res2, ["s1"])
+            self.assertIn("s1", mgr.tombstoned_skills)
+            self.assertIn("tombstone_cleanup_failed:s1", mgr.last_warning)
+
+    def test_f7_2_corrupt_config_pauses_without_rename_until_locked_write(self) -> None:
+        """F7-2：損毀設定檔於鎖外重載只暫停不改名；經單一通道寫入時才於鎖內備份並重建。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            home = _init_agents_home(Path(tmp) / "f7_2")
+            mgr = SyncExcludeManager(home)
+            mgr.exclude_file.parent.mkdir(parents=True, exist_ok=True)
+            corrupt_bytes = b"{bad json"
+            mgr.exclude_file.write_bytes(corrupt_bytes)
+
+            mgr.reload_if_changed()
+            self.assertTrue(mgr._skills_paused)
+            self.assertEqual(mgr.exclude_file.read_bytes(), corrupt_bytes)
+            self.assertEqual(list(mgr.conf_dir.glob("*.corrupt*")), [])
+
+            res = mgr.add_exclude("new-excl", apply=True)
+            self.assertTrue(res["ok"])
+            backups = list(mgr.conf_dir.glob("sync_exclude.json.corrupt*"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_bytes(), corrupt_bytes)
+
+    def test_f7_3_lock_busy_aborts_without_writing(self) -> None:
+        """F7-3：取不到跨行程鎖時乾淨中止並回報 lock_busy，不寫入設定檔。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            home = _init_agents_home(Path(tmp) / "f7_3")
+            mgr = SyncExcludeManager(home)
+            mgr.add_exclude("keep-s", apply=True)
+            before = mgr.exclude_file.read_bytes()
+
+            from mesh.sync_exclude import _CrossProcessLockTimeout
+
+            def busy_lock(*args, **kwargs):
+                raise _CrossProcessLockTimeout("busy")
+
+            with patch("mesh.sync_exclude._cross_process_lock", busy_lock):
+                res = mgr.add_exclude("blocked-s", apply=True)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res.get("error"), "lock_busy")
+            self.assertEqual(mgr.exclude_file.read_bytes(), before)
+
 
 if __name__ == "__main__":
     unittest.main()
