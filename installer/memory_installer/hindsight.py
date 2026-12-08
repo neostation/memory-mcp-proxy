@@ -10,7 +10,12 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
 
-from .fs_ops import atomic_write_bytes, tighten_file_permissions
+from .fs_ops import atomic_write_bytes
+
+
+def _tighten_file_permissions(path: Path) -> None:
+    if os.name != "nt":
+        os.chmod(path, 0o600)
 
 
 TEMPLATE_CONFIG: dict[str, Any] = {
@@ -139,7 +144,7 @@ def init_hindsight_config(agents_home: Path, *, apply: bool = False) -> dict[str
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(TEMPLATE_CONFIG, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
     atomic_write_bytes(cfg_path, payload)
-    tighten_file_permissions(cfg_path)
+    _tighten_file_permissions(cfg_path)
     return {
         "ok": True,
         "action": "init",
@@ -182,7 +187,7 @@ def disable_hindsight(
         atomic_write_bytes(backup_dir / "hindsight.json", cfg_path.read_bytes())
     cfg["enabled"] = False
     atomic_write_bytes(cfg_path, json.dumps(cfg, ensure_ascii=False, indent=2).encode("utf-8") + b"\n")
-    tighten_file_permissions(cfg_path)
+    _tighten_file_permissions(cfg_path)
     return {"ok": True, "action": "disable", "changed": True, "applied": True, "mode": "local_only"}
 
 
@@ -228,7 +233,7 @@ def enable_hindsight(
     cfg["enabled"] = True
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_bytes(cfg_path, json.dumps(cfg, ensure_ascii=False, indent=2).encode("utf-8") + b"\n")
-    tighten_file_permissions(cfg_path)
+    _tighten_file_permissions(cfg_path)
     out: dict[str, Any] = {"ok": True, "action": "enable", "applied": True, "mode": "remote"}
     if config_file is not None:
         out["note"] = "已套用設定；請留意來源設定檔仍保留於原處"

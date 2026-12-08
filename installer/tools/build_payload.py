@@ -147,6 +147,15 @@ def build_payload(
         manifest_path = stage_dir / "payload_manifest.json"
         manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
+        from memory_installer.leak_scanner import scan_tree
+
+        leak_findings = scan_tree(stage_dir)
+        if leak_findings:
+            first = leak_findings[0]
+            raise RuntimeError(
+                f"打包前外洩掃描失敗，共 {len(leak_findings)} 項風險（首項：{first.get('rule')} @ {first.get('path')}）"
+            )
+
         if output_dir.exists():
             shutil.rmtree(output_dir)
         stage_dir.rename(output_dir)

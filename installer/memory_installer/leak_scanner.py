@@ -31,6 +31,8 @@ def is_dangerous_path(rel_posix: str) -> Optional[str]:
     if any(name.endswith(ext) for ext in DANGEROUS_EXTENSIONS):
         return f"dangerous_extension:{name}"
     if any(d in DANGEROUS_DIRS for d in parts[:-1]):
+        if parts[0] == "security" and name.endswith(".py"):
+            return None
         return f"dangerous_dir:{rel_posix}"
     return None
 

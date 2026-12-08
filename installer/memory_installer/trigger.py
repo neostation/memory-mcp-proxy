@@ -28,6 +28,7 @@ _TRIGGER_LINES = (
     "- **變更控制**：任何含 `--apply` 或實質寫入／服務變更之操作皆屬受控變更，必須每次取得使用者明確確認，嚴禁預授權。",
     "- **macOS / Linux 呼叫**：`~/.local/bin/memory-installer <status|auto|new|upgrade|update|repair>` 或 `uv run --script ~/.agents/scripts/memory_install.py <模式>`。",
     "- **Windows 呼叫**：`%USERPROFILE%\\.local\\bin\\memory-installer.cmd <status|auto|new|upgrade|update|repair>` 或 `uv run --script %USERPROFILE%\\.agents\\scripts\\memory_install.py <模式>`。",
+    "- **Hindsight 模式切換**：可透過 `hindsight --hindsight-action <status|init|enable|disable|check>` 管理遠端同步設定。",
     TRIGGER_END,
 )
 
