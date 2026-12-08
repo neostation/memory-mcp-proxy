@@ -341,10 +341,22 @@ def run_cli(
             stream=sys.stderr,
         )
         return 1
+    if result.get("ok") and args.hindsight_policy != "keep":
+        if args.hindsight_policy == "enable":
+            hs_res = enable_hindsight(agents_home, config_file=args.config_file, apply=bool(args.apply))
+        else:
+            hs_res = disable_hindsight(agents_home, apply=bool(args.apply))
+        result["hindsight"] = hs_res
+        if not hs_res.get("ok"):
+            result["ok"] = False
+            result["exit_code"] = 2
+            result["error"] = hs_res.get("error", "hindsight 設定失敗")
+
     emit_json(
         {"warnings": warnings, "service_runtime": service_runtime, "environment": env, **result},
         agents_home=agents_home,
         load_local_token=bool(args.apply),
+        stream=sys.stdout if result.get("ok") else sys.stderr,
     )
     return int(result.get("exit_code", 0 if result.get("ok") else 1))
 
