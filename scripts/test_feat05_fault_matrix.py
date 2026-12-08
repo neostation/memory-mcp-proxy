@@ -216,11 +216,11 @@ class TestFeat05FaultMatrix(unittest.TestCase):
                     clock.advance(130.0)
                     on_tomb = daemon._clear_skill_sync_state if (daemon is not None and entry == "advance") else None
                     res = mgr.advance_tombstones(skills_dir, on_tombstone=on_tomb)
+                    if entry == "advance" and fault in ("F1", "F4", "F5", "F6"):
+                        self.assertNotIn("adv-s", mgr.tombstoned_skills)
                 elif entry == "post_cleanup" and daemon is not None:
                     daemon.sync_exclude = mgr
-                    mgr.reload_if_changed()
-                    if not mgr._skills_paused:
-                        daemon._clear_skill_sync_state("init-tomb")
+                    daemon._clear_skill_sync_state("init-tomb")
 
                 # 恢復權限以便檢查器讀取位元組
                 if mgr.conf_dir.exists():
