@@ -237,11 +237,14 @@ def _load_hindsight_support(
             break
 
     def _isolated_load_config() -> dict[str, Any]:
-        if not local_config.is_file() or local_config.is_symlink():
+        cfg_path = agents_home / "conf" / "hindsight.json"
+        if not cfg_path.is_file():
+            cfg_path = legacy_hooks_dir / "config.json"
+        if not cfg_path.is_file() or cfg_path.is_symlink():
             raise FileNotFoundError(
-                f"Hindsight config not found in isolated agents_home: {local_config}"
+                f"Hindsight config not found in isolated agents_home: {cfg_path}"
             )
-        with local_config.open("r", encoding="utf-8") as fh:
+        with cfg_path.open("r", encoding="utf-8") as fh:
             data = json.load(fh)
         if not isinstance(data, dict):
             raise ValueError("Hindsight config must be a JSON object")
@@ -2141,11 +2144,12 @@ class MemoryProxyService:
 
     def process_outbox_once(self) -> int:
         """Process currently due outbox entries once. Returns number of synced items."""
+        hs_mode, cfg_status, cfg, client = self.get_hindsight_mode()
+        if hs_mode == "local_only":
+            return 0
         due = self.outbox.fetch_due(limit=20)
         if not due:
             return 0
-
-        cfg, client, cfg_status = self._get_hindsight_client()
         synced = 0
         for row in due:
             if self._stop_event.is_set():
@@ -2478,8 +2482,10 @@ class MemoryProxyService:
                     except Exception:
                         pass
 
-            st_after = self.outbox.get_status(event_id)
-            if st_after and st_after.get("status") == "synced":
+            st_after = self.outbox.get_status(event_id) if hs_mode != "local_only" else None
+            if hs_mode == "local_only":
+                pass
+            elif st_after and st_after.get("status") == "synced":
                 op_id = st_after.get("operation_id")
                 id_info = f"操作 ID: {op_id}" if op_id else f"事件 ID: {event_id}"
                 layer2_msg = f"同步成功（範疇: {project_id}，{id_info}）"
