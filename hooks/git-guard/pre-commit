@@ -1,0 +1,10 @@
+#!/bin/sh
+# 全域 pre-commit 入口：先跑敏感資訊守門，再串接該 repo 自己的 .git/hooks/pre-commit（若有）。
+here=$(cd "$(dirname "$0")" && pwd)
+PY=$(command -v python3 || command -v python) || { echo "找不到 python，為安全起見拒絕提交" >&2; exit 1; }
+"$PY" "$here/pre_commit_guard.py" || exit 1
+repo_hook="$(git rev-parse --git-path hooks/pre-commit 2>/dev/null)"
+if [ -x "$repo_hook" ] && [ "$(cd "$(dirname "$repo_hook")" && pwd)/$(basename "$repo_hook")" != "$here/pre-commit" ]; then
+  exec "$repo_hook" "$@"
+fi
+exit 0

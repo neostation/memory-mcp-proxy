@@ -1,0 +1,92 @@
+"""git-guard 提交守門測試：全部在暫存 repo 與暫存 HOME 內執行，不碰真實 ~/.agents。"""
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+HOOK = ROOT / "hooks" / "git-guard" / "pre-commit"
+
+
+class GuardTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name) / "home"
+        (self.home / ".agents" / "security").mkdir(parents=True)
+        self.repo = Path(self.tmp.name) / "repo"
+        self.repo.mkdir()
+        self.env = {**os.environ, "HOME": str(self.home), "GIT_CONFIG_GLOBAL": os.devnull}
+        self.g("init", "-q")
+        self.g("config", "user.email", "t@example.invalid")
+        self.g("config", "user.name", "t")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def g(self, *a):
+        return subprocess.run(["git", *a], cwd=self.repo, env=self.env, capture_output=True, text=True)
+
+    def stage(self, name, content):
+        p = self.repo / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        self.g("add", "-f", name)
+
+    def run_hook(self):
+        return subprocess.run(["sh", str(HOOK)], cwd=self.repo, env=self.env, capture_output=True, text=True)
+
+    def test_clean_commit_passes(self):
+        self.stage("a.py", "print('hi')\n")
+        self.assertEqual(self.run_hook().returncode, 0)
+
+    def test_dangerous_names_blocked(self):
+        for n in [".env", "x/.env.prod", "a.pem", "logs/a.txt", "data.db", "cfg.token", "notes.bak", "secrets/k.txt"]:
+            with self.subTest(n=n):
+                self.g("reset", "-q")
+                self.stage(n, "x\n")
+                self.assertEqual(self.run_hook().returncode, 1, n)
+
+    def test_env_example_and_source_named_token_allowed(self):
+        self.stage(".env.example", "KEY=\n")
+        self.stage("test_token_flow.py", "x=1\n")
+        self.assertEqual(self.run_hook().returncode, 0)
+
+    def test_content_rules_block_and_never_echo_value(self):
+        val = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        self.stage("c.py", f"t = '{val}'\n")
+        r = self.run_hook()
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn(val, r.stdout + r.stderr)
+
+    def test_private_key_block_blocked(self):
+        body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7" * 2
+        self.stage("k.txt.py", "-----BEGIN PRIVATE " + "KEY-----\n" + body + "\n")
+        self.assertEqual(self.run_hook().returncode, 1)
+
+    def test_fake_values_and_allow_mark_pass(self):
+        self.stage("f.py", "a = 'Bearer super_secret_dummy_token_value_0123456789abc'\n"
+                           "b = 'AKIA" + "ABCDEFGHIJKLMNOP' # guard:allow\n")
+        self.assertEqual(self.run_hook().returncode, 0)
+
+    def test_local_token_value_blocked_without_echo(self):
+        val = "local-token-" + "q8w7e6r5t4y3u2i1"
+        (self.home / ".agents" / "security" / "mcp_proxy.token").write_text(val + "\n")
+        self.stage("n.py", f"x = '{val}'\n")
+        r = self.run_hook()
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn(val, r.stdout + r.stderr)
+
+    def test_chains_repo_local_hook_and_fails_closed(self):
+        local = self.repo / ".git" / "hooks" / "pre-commit"
+        local.write_text("#!/bin/sh\nexit 7\n")
+        local.chmod(0o755)
+        self.stage("a.py", "x=1\n")
+        self.assertEqual(self.run_hook().returncode, 7)
+        env = {**self.env, "PATH": "/nonexistent"}
+        r = subprocess.run(["/bin/sh", str(HOOK)], cwd=self.repo, env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

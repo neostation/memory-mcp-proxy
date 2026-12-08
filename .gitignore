@@ -14,3 +14,53 @@ docs/handoff.md
 installer/payload/
 installer/release/
 .installer-tmp/
+
+# ---- 對齊全域 agentignore 的敏感資訊與雜物規則（僅供 repo 防呆，不修改 agentignore）----
+# [SECRETS] 金鑰與憑證（範例檔 .env.example 例外放行）
+!.env.example
+*.pem
+*.p12
+*.pfx
+*id_rsa*
+*id_ed25519*
+.aws/
+.ssh/
+secrets/
+credentials/
+# 檔名含 token/secret 者；程式碼與文件（.py/.md/.json 範本除外的測試與說明）不在此限，避免誤藏原始碼
+*token*
+*secret*
+!*.py
+!*.md
+# [DB_BACKUP] 資料庫備份與傾印
+*backup*.sql
+*dump*.sql
+*.sql.gz
+*.dump
+*.sqlite
+*.sqlite3
+*.sqlite*.bak
+# [FILE_BACKUP] 通用備份與暫存
+*.old
+*.orig
+*.tmp
+*~
+# [LOGS & CACHE] 日誌與快取
+*.log
+log/
+logs/
+.cache/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+# [BUILD] 建置與環境
+node_modules/
+dist/
+build/
+.venv/
+venv/
+
+# 放在 !*.md 之後，確保交接檔仍被忽略
+docs/handoff.md
