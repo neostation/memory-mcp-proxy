@@ -65,6 +65,9 @@ class _Service(unittest.TestCase):
         patcher = mock.patch.object(svc, "_get_hindsight_client", return_value=(FAKE_CFG, client, "ok"))
         patcher.start()
         self.addCleanup(patcher.stop)
+        mode_patcher = mock.patch.object(svc, "get_hindsight_mode", return_value=("remote", "ok", FAKE_CFG, client))
+        mode_patcher.start()
+        self.addCleanup(mode_patcher.stop)
         # 先替換遠端 client 再啟動 worker（與建構子相同的啟動方式）
         svc._worker_thread = threading.Thread(target=svc._outbox_worker_loop, name="test-outbox-worker", daemon=True)
         svc._worker_thread.start()

@@ -266,6 +266,11 @@ class TestIsolatedHTTPE2E(unittest.TestCase):
         self.assertIn("memory_sync", res1.get("instructions", ""))
 
         # initialize 2024-11-05
+        (self.agents_home / "conf").mkdir(parents=True, exist_ok=True)
+        (self.agents_home / "conf" / "hindsight.json").write_text(
+            json.dumps({"enabled": True, "transport": {"api_mode": "rest", "api_base_url": "http://127.0.0.1:19999/v1"}, "banks": {"default": "shared"}}),
+            encoding="utf-8",
+        )
         s2, _, b2 = self._post_mcp(
             {"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
             token=self.token,
@@ -422,6 +427,11 @@ class TestIsolatedHTTPE2E(unittest.TestCase):
 
         # 2. Normal retain with missing/offline Hindsight -> queued in outbox, fast return
         t0 = time.monotonic()
+        (self.agents_home / "conf").mkdir(parents=True, exist_ok=True)
+        (self.agents_home / "conf" / "hindsight.json").write_text(
+            json.dumps({"enabled": True, "transport": {"api_mode": "rest", "api_base_url": "http://127.0.0.1:19999/v1"}, "banks": {"default": "shared"}}),
+            encoding="utf-8",
+        )
         s2, _, b2 = self._post_mcp(
             {
                 "jsonrpc": "2.0",
@@ -458,7 +468,7 @@ class TestIsolatedHTTPE2E(unittest.TestCase):
         st_payload = json.loads(json.loads(b_st)["result"]["content"][0]["text"])
         self.assertEqual(st_payload["local_events_count"], 2)
         self.assertEqual(st_payload["outbox_pending"], 1)
-        self.assertFalse(st_payload["hindsight_configured"])
+        self.assertTrue(st_payload["hindsight_configured"])
         self.assertNotIn(self.token, b_st.decode("utf-8"))
 
         # Project-filtered recall separates proj_local and proj_remote
@@ -516,6 +526,11 @@ class TestServiceEdgeCasesAndStdio(unittest.TestCase):
     def test_layer1_failure_returns_is_error_true_never_fakes_success(self) -> None:
         with _managed_tempdir() as td:
             home = Path(td)
+            (home / "conf").mkdir(parents=True, exist_ok=True)
+            (home / "conf" / "hindsight.json").write_text(
+                json.dumps({"enabled": True, "transport": {"api_mode": "rest", "api_base_url": "http://127.0.0.1:19999/v1"}, "banks": {"default": "shared"}}),
+                encoding="utf-8",
+            )
             svc = proxy.MemoryProxyService(home, start_worker=False)
             try:
                 with mock.patch.object(
@@ -544,6 +559,11 @@ class TestServiceEdgeCasesAndStdio(unittest.TestCase):
     def test_offline_hindsight_outbox_worker_retry_and_recovery(self) -> None:
         with _managed_tempdir() as td:
             home = Path(td)
+            (home / "conf").mkdir(parents=True, exist_ok=True)
+            (home / "conf" / "hindsight.json").write_text(
+                json.dumps({"enabled": True, "transport": {"api_mode": "rest", "api_base_url": "http://127.0.0.1:19999/v1"}, "banks": {"default": "shared"}}),
+                encoding="utf-8",
+            )
             svc = proxy.MemoryProxyService(home, start_worker=False)
             try:
                 resp = svc.handle_jsonrpc_message(
@@ -583,7 +603,8 @@ class TestServiceEdgeCasesAndStdio(unittest.TestCase):
                 online_client.call_tool_result.return_value = {
                     "result": {"content": [{"type": "text", "text": json.dumps({"success": True, "operation_id": "op_1234"})}]}
                 }
-                with mock.patch.object(svc, "_get_hindsight_client", return_value=(fake_cfg, online_client, "ok")):
+                with mock.patch.object(svc, "_get_hindsight_client", return_value=(fake_cfg, online_client, "ok")), \
+                     mock.patch.object(svc, "get_hindsight_mode", return_value=("remote", "ok", fake_cfg, online_client)):
                     synced = svc.process_outbox_once()
                     self.assertEqual(synced, 1)
                     self.assertEqual(svc.outbox.counts()["pending"], 0)
@@ -599,6 +620,11 @@ class TestServiceEdgeCasesAndStdio(unittest.TestCase):
     def test_remote_recall_and_reflect_graceful_degradation(self) -> None:
         with _managed_tempdir() as td:
             home = Path(td)
+            (home / "conf").mkdir(parents=True, exist_ok=True)
+            (home / "conf" / "hindsight.json").write_text(
+                json.dumps({"enabled": True, "transport": {"api_mode": "rest", "api_base_url": "http://127.0.0.1:19999/v1"}, "banks": {"default": "shared"}}),
+                encoding="utf-8",
+            )
             svc = proxy.MemoryProxyService(home, start_worker=False)
             try:
                 svc.handle_jsonrpc_message(
@@ -657,6 +683,11 @@ class TestServiceEdgeCasesAndStdio(unittest.TestCase):
     def test_observations_fts_search(self) -> None:
         with _managed_tempdir() as td:
             home = Path(td)
+            (home / "conf").mkdir(parents=True, exist_ok=True)
+            (home / "conf" / "hindsight.json").write_text(
+                json.dumps({"enabled": True, "transport": {"api_mode": "rest", "api_base_url": "http://127.0.0.1:19999/v1"}, "banks": {"default": "shared"}}),
+                encoding="utf-8",
+            )
             svc = proxy.MemoryProxyService(home, start_worker=False)
             try:
                 with closing(sqlite3.connect(str(home / "memory" / "memory.db"))) as conn:
@@ -732,6 +763,11 @@ class TestServiceEdgeCasesAndStdio(unittest.TestCase):
         """回歸測試：retain 事件須進入全文索引，不可因只掃最近 500 筆而遺失。"""
         with _managed_tempdir() as td:
             home = Path(td)
+            (home / "conf").mkdir(parents=True, exist_ok=True)
+            (home / "conf" / "hindsight.json").write_text(
+                json.dumps({"enabled": True, "transport": {"api_mode": "rest", "api_base_url": "http://127.0.0.1:19999/v1"}, "banks": {"default": "shared"}}),
+                encoding="utf-8",
+            )
             svc = proxy.MemoryProxyService(home, start_worker=False)
             try:
                 svc._tool_memory_retain(
