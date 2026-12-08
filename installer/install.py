@@ -47,10 +47,16 @@ from memory_installer.plan import VALID_MODES, build_plan  # noqa: E402
 from memory_installer.policy import PolicyViolationError  # noqa: E402
 from memory_installer.probe import probe_environment  # noqa: E402
 from memory_installer.redact import redact_mapping, redact_text  # noqa: E402
+from memory_installer.hindsight import (  # noqa: E402
+    disable_hindsight,
+    enable_hindsight,
+    init_hindsight_config,
+    inspect_hindsight_status,
+)
 from memory_installer.shim import execute_shim  # noqa: E402
 from memory_installer.trigger import execute_trigger  # noqa: E402
 
-MODES_WITH_STATUS = VALID_MODES + ("status", "pair", "shim", "trigger")
+MODES_WITH_STATUS = VALID_MODES + ("status", "pair", "shim", "trigger", "hindsight")
 SERVICE_MODES = frozenset({"new", "upgrade", "update"})
 
 
@@ -102,6 +108,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--remove", action="store_true", help="移除捷徑或觸發區塊")
     parser.add_argument("--replace-shim", action="store_true", help="若捷徑目標已有其他檔案，先備份原檔再取代")
     parser.add_argument("--platform", dest="platform_override", choices=("auto", "posix", "win32"), default="auto", help="指定目標平台（shim 測試用）")
+    parser.add_argument("--hindsight-action", choices=("status", "init", "enable", "disable", "check"), default="status", help="hindsight 模式子動作")
+    parser.add_argument("--config-file", type=Path, default=None, help="hindsight enable 匯入之設定檔路徑")
+    parser.add_argument("--hindsight", dest="hindsight_policy", choices=("keep", "enable", "disable"), default="keep", help="安裝/升級時 Hindsight 模式政策（預設 keep）")
     parser.add_argument("--json", action="store_true", help="以 JSON 格式輸出結果")
     return parser
 
@@ -136,6 +145,21 @@ def run_cli(
     except PolicyViolationError as exc:
         emit_json({"ok": False, "exit_code": 2, "error": str(exc)}, stream=sys.stderr)
         return 2
+    if mode == "hindsight":
+        act = args.hindsight_action
+        if act == "status":
+            hs_res = {"ok": True, "mode": "hindsight", "action": "status", **inspect_hindsight_status(agents_home)}
+        elif act == "init":
+            hs_res = {"mode": "hindsight", **init_hindsight_config(agents_home, apply=bool(args.apply))}
+        elif act == "enable":
+            hs_res = {"mode": "hindsight", **enable_hindsight(agents_home, config_file=args.config_file, apply=bool(args.apply))}
+        elif act == "disable":
+            hs_res = {"mode": "hindsight", **disable_hindsight(agents_home, apply=bool(args.apply))}
+        else:
+            st = inspect_hindsight_status(agents_home)
+            hs_res = {"ok": bool(st["valid_config"]), "mode": "hindsight", "action": "check", **st}
+        emit_json(hs_res, stream=sys.stdout if hs_res.get("ok") else sys.stderr)
+        return 0 if hs_res.get("ok") else 2
     if mode == "pair":
         try:
             pair_res = execute_pair(
