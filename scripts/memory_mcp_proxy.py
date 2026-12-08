@@ -2089,7 +2089,7 @@ class MemoryProxyService:
     def get_hindsight_mode(self) -> tuple[str, str, Optional[dict[str, Any]], Optional[Any]]:
         """FEAT-06：單一函式判斷 Hindsight 模式（remote / local_only / error），每次呼叫即時重判免重啟。"""
         if self._load_hindsight_config is None or self._hindsight_client_cls is None:
-            return "local_only", "hindsight_module_unavailable", None, None
+            return "error", "hindsight_module_unavailable", None, None
         try:
             cfg = self._load_hindsight_config()
         except FileNotFoundError:
