@@ -356,7 +356,6 @@ def run_cli(
         {"warnings": warnings, "service_runtime": service_runtime, "environment": env, **result},
         agents_home=agents_home,
         load_local_token=bool(args.apply),
-        stream=sys.stdout if result.get("ok") else sys.stderr,
     )
     return int(result.get("exit_code", 0 if result.get("ok") else 1))
 
