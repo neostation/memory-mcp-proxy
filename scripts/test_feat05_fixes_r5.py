@@ -155,6 +155,32 @@ class TestFeat05FixesR5(unittest.TestCase):
             self.assertIn("s1", daemon.sync_exclude.tombstoned_skills)
             self.assertFalse(base_dir.exists())
 
+    def test_f11_1_paused_post_cleanup_skips_in_real_daemon_sync(self) -> None:
+        """F11-1：真實 daemon 流程下，標記檔損毀使同步暫停時，補清理必須跳過（向量時鐘與合併基準位元組不變）；恢復後才補清。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            home = _init_agents_home(Path(tmp) / "f11_1")
+            clock = FakeClock()
+            daemon = _make_daemon(home, "AAAA1111", "BBBB2222", clock)
+            daemon.sync_exclude.add_manual_tombstone("init-tomb", apply=True)
+            valid_tomb = daemon.sync_exclude.tombstone_file.read_bytes()
+
+            base_dir = daemon.sync_base_dir / "skills" / "init-tomb"
+            base_dir.mkdir(parents=True, exist_ok=True)
+            (base_dir / "SKILL.md").write_text("# Base\n", encoding="utf-8")
+            vc_bytes = daemon.vector_clock_file.read_bytes() if daemon.vector_clock_file.exists() else None
+
+            # 讓標記檔損毀，直接走真實 daemon._refresh_sync_exclude_and_tombstones()
+            daemon.sync_exclude.tombstone_file.write_bytes(b"{bad json")
+            daemon._refresh_sync_exclude_and_tombstones()
+            self.assertTrue((base_dir / "SKILL.md").is_file())
+            if vc_bytes is not None:
+                self.assertEqual(daemon.vector_clock_file.read_bytes(), vc_bytes)
+
+            # 恢復有效標記檔後，下一輪才補清
+            daemon.sync_exclude.tombstone_file.write_bytes(valid_tomb)
+            daemon._refresh_sync_exclude_and_tombstones()
+            self.assertFalse(base_dir.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
