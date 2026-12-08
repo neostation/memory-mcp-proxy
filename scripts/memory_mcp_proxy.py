@@ -2083,22 +2083,33 @@ class MemoryProxyService:
         if self._worker_thread is not None and self._worker_thread.is_alive():
             self._worker_thread.join(timeout=2.0)
 
-    def _get_hindsight_client(self) -> tuple[Optional[dict[str, Any]], Optional[Any], str]:
+    def get_hindsight_mode(self) -> tuple[str, str, Optional[dict[str, Any]], Optional[Any]]:
+        """FEAT-06：單一函式判斷 Hindsight 模式（remote / local_only / error），每次呼叫即時重判免重啟。"""
         if self._load_hindsight_config is None or self._hindsight_client_cls is None:
-            return None, None, "hindsight_module_unavailable"
+            return "local_only", "hindsight_module_unavailable", None, None
         try:
             cfg = self._load_hindsight_config()
         except FileNotFoundError:
-            return None, None, "hindsight_config_missing"
+            return "local_only", "hindsight_config_missing", None, None
+        except (ValueError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            return "local_only", f"hindsight_config_invalid:{type(exc).__name__}", None, None
         except Exception as exc:
-            return None, None, f"hindsight_config_error:{type(exc).__name__}"
+            return "error", f"hindsight_config_error:{type(exc).__name__}", None, None
+        if not isinstance(cfg, dict):
+            return "local_only", "hindsight_config_invalid:not_dict", None, None
+        if cfg.get("enabled") is False:
+            return "local_only", "hindsight_disabled", cfg, None
         if not _is_valid_hindsight_config(cfg):
-            return cfg, None, "hindsight_config_placeholder_or_incomplete"
+            return "local_only", "hindsight_config_placeholder_or_incomplete", cfg, None
         try:
             client = self._hindsight_client_cls(cfg)
-            return cfg, client, "ok"
+            return "remote", "ok", cfg, client
         except Exception as exc:
-            return cfg, None, f"hindsight_client_error:{type(exc).__name__}"
+            return "error", f"hindsight_client_error:{type(exc).__name__}", cfg, None
+
+    def _get_hindsight_client(self) -> tuple[Optional[dict[str, Any]], Optional[Any], str]:
+        _mode, reason, cfg, client = self.get_hindsight_mode()
+        return cfg, client, reason
 
     def health_summary(self) -> dict[str, Any]:
         db_ready = False
@@ -2442,26 +2453,30 @@ class MemoryProxyService:
         elif self._privacy_guard.contains_secret_pattern(sanitized_text):
             layer2_msg = "已略過遠端同步（僅本機保存：第 1 層機密檢查保護）"
         else:
-            outbox_tags = list(
-                dict.fromkeys(
-                    [f"project:{project_id}", f"session:{session_id}", "source:memory_mcp_proxy", *tags]
-                )
-            )
-            self.outbox.enqueue(
-                event_id=event_id,
-                project_id=project_id,
-                session_id=session_id,
-                content=sanitized_text,
-                tags=outbox_tags,
-            )
-            self._worker_wakeup.set()
-            if self._worker_thread is not None and self._worker_thread.is_alive():
-                self._wait_for_outbox_attempt(event_id)
+            hs_mode, _hs_reason, _hs_cfg, _hs_client = self.get_hindsight_mode()
+            if hs_mode == "local_only":
+                layer2_msg = "已略過（Hindsight 未啟用，僅本機保存）"
             else:
-                try:
-                    self.process_outbox_once()
-                except Exception:
-                    pass
+                outbox_tags = list(
+                    dict.fromkeys(
+                        [f"project:{project_id}", f"session:{session_id}", "source:memory_mcp_proxy", *tags]
+                    )
+                )
+                self.outbox.enqueue(
+                    event_id=event_id,
+                    project_id=project_id,
+                    session_id=session_id,
+                    content=sanitized_text,
+                    tags=outbox_tags,
+                )
+                self._worker_wakeup.set()
+                if self._worker_thread is not None and self._worker_thread.is_alive():
+                    self._wait_for_outbox_attempt(event_id)
+                else:
+                    try:
+                        self.process_outbox_once()
+                    except Exception:
+                        pass
 
             st_after = self.outbox.get_status(event_id)
             if st_after and st_after.get("status") == "synced":
@@ -2845,7 +2860,7 @@ class MemoryProxyService:
                 db_ready = False
 
         outbox_counts = self.outbox.counts()
-        cfg, client, cfg_status = self._get_hindsight_client()
+        hs_mode, hs_reason, cfg, client = self.get_hindsight_mode()
         status_payload = {
             "version": PROXY_VERSION,
             "db_ready": db_ready,
@@ -2854,8 +2869,10 @@ class MemoryProxyService:
             "outbox_pending": outbox_counts["pending"],
             "outbox_synced": outbox_counts["synced"],
             "outbox_failed": outbox_counts["failed"],
+            "hindsight_mode": hs_mode,
+            "hindsight_reason": hs_reason,
             "hindsight_configured": client is not None and cfg is not None,
-            "hindsight_status": cfg_status,
+            "hindsight_status": hs_reason,
             "p2p_error": self.p2p.last_error if self.p2p.last_error in ("vector_clock_corrupt", "manifest_unstable") else None,
             "p2p_source_unreadable": getattr(self.p2p, "source_unreadable", {"count": 0, "files": [], "truncated": False, "last_scan_at": None}),
             "p2p_listening": self.p2p.is_listening,
