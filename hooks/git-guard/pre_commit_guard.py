@@ -77,7 +77,7 @@ def local_secret_values() -> list[str]:
         for f in d.glob("*.token"):
             try:
                 v = f.read_text(encoding="utf-8").strip()
-            except OSError:
+            except (OSError, UnicodeDecodeError):  # 非 UTF-8 的 token 檔不得讓守門崩潰
                 continue
             if len(v) >= 16:
                 vals.append(v)

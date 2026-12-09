@@ -77,6 +77,18 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertNotIn(val, r.stdout + r.stderr)
 
+    def test_non_utf8_token_file_does_not_crash_guard(self):
+        """真實事故：本機有非 UTF-8 的 token 檔時，守門不得崩潰而擋下所有提交；仍須能比對其他 token 並擋下真正的洩漏。"""
+        sec = self.home / ".agents" / "security"
+        (sec / "legacy.token").write_bytes(b"\xff\xfe\x80" + b"\xc3" * 40)
+        self.stage("a.py", "print('hi')\n")
+        r = self.run_hook()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        val = "local-token-" + "z9x8c7v6b5n4m3a2"
+        (sec / "mcp_proxy.token").write_text(val + "\n")
+        self.stage("n.py", f"x = '{val}'\n")
+        self.assertEqual(self.run_hook().returncode, 1)
+
     def test_chains_repo_local_hook_and_fails_closed(self):
         local = self.repo / ".git" / "hooks" / "pre-commit"
         local.write_text("#!/bin/sh\nexit 7\n")
