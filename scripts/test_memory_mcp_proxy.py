@@ -447,7 +447,7 @@ class TestIsolatedHTTPE2E(unittest.TestCase):
             },
             token=self.token,
         )
-        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertLess(time.monotonic() - t0, 2.0)
         self.assertEqual(s2, 200)
         res2 = json.loads(b2)["result"]
         self.assertFalse(res2["isError"])

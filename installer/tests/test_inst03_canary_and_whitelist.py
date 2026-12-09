@@ -64,7 +64,7 @@ class TestInst03CanaryAndWhitelist(unittest.TestCase):
             home = Path(tmp) / "home"
             home.mkdir()
             cfg = home / ".agents" / "conf" / "hindsight.json"
-            with mock.patch.dict(os.environ, {"HOME": str(home)}), mock.patch(
+            with mock.patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home)}), mock.patch(
                 "urllib.request.urlopen", side_effect=AssertionError("unexpected network egress")
             ), mock.patch(
                 "socket.create_connection", side_effect=AssertionError("unexpected network egress")
@@ -161,7 +161,7 @@ class TestInst03CanaryAndWhitelist(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
             home.mkdir()
-            with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            with mock.patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home)}):
                 rc = run_cli(["new", "--hindsight", "disable"])
                 self.assertEqual(rc, 0)
 
