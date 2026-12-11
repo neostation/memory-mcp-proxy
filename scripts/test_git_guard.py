@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-HOOK = ROOT / "hooks" / "git-guard" / "pre-commit"
+HOOK = ROOT / "hooks" / "git-guard" / "pre_commit.sh"
 
 
 class GuardTest(unittest.TestCase):

@@ -31,5 +31,25 @@ class T(unittest.TestCase):
             self.assertFalse((Path(h) / ".agents").exists())
 
 
+    def test_synced_layout_regenerates_hook_entry_without_repo_checkout(self):
+        """其他設備只收到同步來的 .py/.sh（無副檔名的 pre-commit 不會同步）：在 ~/.agents 內執行安裝腳本必須能產生可執行的 pre-commit。"""
+        import shutil
+        with tempfile.TemporaryDirectory() as h:
+            ag = Path(h) / ".agents"
+            (ag / "scripts").mkdir(parents=True)
+            (ag / "hooks" / "git-guard").mkdir(parents=True)
+            shutil.copy2(SCRIPT, ag / "scripts" / "install_git_guard.py")
+            src = SCRIPT.parent.parent / "hooks" / "git-guard"
+            for f in ("pre_commit.sh", "pre_commit_guard.py"):
+                shutil.copy2(src / f, ag / "hooks" / "git-guard" / f)
+            self.assertFalse((ag / "hooks" / "git-guard" / "pre-commit").exists())
+            env = {**os.environ, "HOME": h, "GIT_CONFIG_GLOBAL": str(Path(h) / ".gitconfig")}
+            r = subprocess.run([sys.executable, str(ag / "scripts" / "install_git_guard.py"), "--home", h, "--apply"], env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            hook = ag / "hooks" / "git-guard" / "pre-commit"
+            self.assertTrue(hook.exists())
+            self.assertTrue(os.access(hook, os.X_OK))
+            self.assertEqual(hook.read_bytes(), (src / "pre_commit.sh").read_bytes())
+
 if __name__ == "__main__":
     unittest.main()

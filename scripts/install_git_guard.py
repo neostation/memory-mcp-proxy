@@ -22,7 +22,9 @@ import sys
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parent.parent / "hooks" / "git-guard"
-FILES = ["pre-commit", "pre_commit_guard.py"]
+# 同步只放行有副檔名的檔案，所以來源殼層叫 pre_commit.sh；git 要求的 pre-commit 由本腳本在各設備本機產生
+FILES = ["pre_commit.sh", "pre_commit_guard.py"]
+HOOK_NAME = "pre-commit"
 
 
 def gitcfg(env: dict, *args: str) -> subprocess.CompletedProcess:
@@ -60,8 +62,11 @@ def main(argv=None) -> int:
     if a.apply:
         dest.mkdir(parents=True, exist_ok=True)
         for f in FILES:
-            shutil.copy2(SRC / f, dest / f)
+            if (SRC / f).resolve() != (dest / f).resolve():  # 在已同步的 ~/.agents 內執行時來源即目的地
+                shutil.copy2(SRC / f, dest / f)
             (dest / f).chmod(0o755)
+        shutil.copy2(dest / "pre_commit.sh", dest / HOOK_NAME)  # git 要求的入口名稱（無副檔名，不會被同步）
+        (dest / HOOK_NAME).chmod(0o755)
         if not prev.exists():
             prev.write_text(cur + "\n", encoding="utf-8")
         r = gitcfg(env, "core.hooksPath", str(dest))
