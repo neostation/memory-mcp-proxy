@@ -137,6 +137,9 @@ def run_cli(
 
     parser = _build_parser()
     args = parser.parse_args(raw_argv)
+    import os as _os
+    if args.python_exe is None and _os.environ.get("MEMORY_INSTALLER_PYTHON"):
+        args.python_exe = Path(_os.environ["MEMORY_INSTALLER_PYTHON"])
 
     mode = args.mode_flag or args.command
     try:

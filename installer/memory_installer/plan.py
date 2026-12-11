@@ -95,6 +95,12 @@ def build_plan(
         "files_to_preserve": list(PRESERVED_REL_PATHS),
         "autostart_to_disable": autostart_to_disable,
         "service_commands": service_commands,
+        "service_definition_action": "preserve" if bool(env.get("existing_state", {}).get("has_proxy")) else "create",
+        "service_definition_note": (
+            "將保留既有任務定義（不改寫執行檔或參數，避免影響防火牆放行規則）"
+            if bool(env.get("existing_state", {}).get("has_proxy"))
+            else "將建立新的服務任務定義"
+        ),
         "client_actions": client_actions,
         "indeterminate_reasons": list(env.get("indeterminate_reasons", [])) if effective_mode == "indeterminate" else [],
         "warnings": list(env.get("acl_warnings", [])) if effective_mode == "ok_with_warnings" else [],
