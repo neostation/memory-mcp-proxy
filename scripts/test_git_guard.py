@@ -120,6 +120,37 @@ class GuardTest(unittest.TestCase):
         r_leak = subprocess.run(["/bin/sh", str(HOOK)], cwd=self.repo, env=env, capture_output=True, text=True)
         self.assertEqual(r_leak.returncode, 1, r_leak.stdout + r_leak.stderr)
 
+    def test_broken_uv_falls_back_to_working_python(self):
+        """uv 存在但無法執行直譯器（例如其管理的 Python 損壞）時，必須退回可用的 python，仍須放行乾淨提交並擋下洩漏。"""
+        import sys
+        fake_bin = self.home / "fake_bin2"
+        fake_bin.mkdir()
+        bad_uv = fake_bin / "uv"
+        bad_uv.write_text("#!/bin/sh\necho 'Failed to inspect Python interpreter' >&2\nexit 2\n")
+        bad_uv.chmod(0o755)
+        good_py = fake_bin / "python3"
+        good_py.write_text(f"#!/bin/sh\nexec \"{sys.executable}\" \"$@\"\n")
+        good_py.chmod(0o755)
+        env = {**self.env, "PATH": f"{fake_bin}:/usr/bin:/bin"}
+        self.stage("clean.py", "print('ok')\n")
+        r = subprocess.run(["/bin/sh", str(HOOK)], cwd=self.repo, env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.stage(".env", "SECRET=123\n")
+        r = subprocess.run(["/bin/sh", str(HOOK)], cwd=self.repo, env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+
+    def test_broken_uv_and_no_python_fails_closed(self):
+        """uv 壞掉且沒有任何可用直譯器時，必須失敗關閉（拒絕提交），不得放行。"""
+        fake_bin = self.home / "fake_bin3"
+        fake_bin.mkdir()
+        bad_uv = fake_bin / "uv"
+        bad_uv.write_text("#!/bin/sh\nexit 2\n")
+        bad_uv.chmod(0o755)
+        env = {**self.env, "PATH": str(fake_bin)}
+        self.stage("clean.py", "print('ok')\n")
+        r = subprocess.run(["/bin/sh", str(HOOK)], cwd=self.repo, env=env, capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+
     def test_missing_uv_and_broken_python_fails_closed(self):
         """uv 不存在且 python3 為壞掉的捷徑時，應失敗關閉並說明原因。"""
         fake_bin = self.home / "broken_only"
