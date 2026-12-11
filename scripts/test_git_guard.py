@@ -139,6 +139,27 @@ class GuardTest(unittest.TestCase):
         r = subprocess.run(["/bin/sh", str(HOOK)], cwd=self.repo, env=env, capture_output=True, text=True)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
 
+    def test_broken_uv_and_python3_uses_uv_managed_python_dir(self):
+        """真實 Windows 情境：uv 與 python3 都壞，但 uv 自行安裝的直譯器在 LOCALAPPDATA/uv/python/*/ 底下可用，守門必須找得到它。"""
+        import sys
+        fake_bin = self.home / "fake_bin4"
+        fake_bin.mkdir()
+        for n, body in (("uv", "#!/bin/sh\nexit 2\n"), ("python3", "#!/bin/sh\nexit 127\n")):
+            (fake_bin / n).write_text(body)
+            (fake_bin / n).chmod(0o755)
+        la = self.home / "LocalAppData" / "uv" / "python" / "cpython-3.13-x"
+        la.mkdir(parents=True)
+        py = la / "python.exe"
+        py.write_text(f"#!/bin/sh\nexec \"{sys.executable}\" \"$@\"\n")
+        py.chmod(0o755)
+        env = {**self.env, "PATH": f"{fake_bin}:/usr/bin:/bin", "LOCALAPPDATA": str(self.home / "LocalAppData")}
+        self.stage("clean.py", "print('ok')\n")
+        r = subprocess.run(["/bin/sh", str(HOOK)], cwd=self.repo, env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.stage(".env", "SECRET=123\n")
+        r = subprocess.run(["/bin/sh", str(HOOK)], cwd=self.repo, env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+
     def test_broken_uv_and_no_python_fails_closed(self):
         """uv 壞掉且沒有任何可用直譯器時，必須失敗關閉（拒絕提交），不得放行。"""
         fake_bin = self.home / "fake_bin3"

@@ -10,9 +10,10 @@ if command -v uv >/dev/null 2>&1 && uv run --no-project --offline python -c "imp
   fi
 else
   PY=""
-  for name in python3 python; do
-    cand=$(command -v "$name" 2>/dev/null)
-    if [ -n "$cand" ] && "$cand" -c "import sys" >/dev/null 2>&1; then
+  # 候選：PATH 上的 python3／python／py，以及 uv 自行安裝的直譯器（uv 自身掃描失敗時 Windows 常見）
+  for cand in "$(command -v python3 2>/dev/null)" "$(command -v python 2>/dev/null)" "$(command -v py 2>/dev/null)" \
+      "${LOCALAPPDATA:-/nonexistent}"/uv/python/*/python.exe "${APPDATA:-/nonexistent}"/uv/python/*/python.exe; do
+    if [ -n "$cand" ] && [ -f "$cand" ] && "$cand" -c "import sys" >/dev/null 2>&1; then
       PY="$cand"
       break
     fi
