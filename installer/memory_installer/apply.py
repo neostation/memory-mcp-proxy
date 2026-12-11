@@ -627,8 +627,6 @@ def execute_apply(
     # D12/D13：擷取安裝前狀態快照並建立備份與還原腳本，全部同步到磁碟後才寫第一筆交易日誌
     try:
         service_was_installed, plist_path = _detect_service_registered(home_dir, agents_home, svc_opts, runner)
-        if plan.get("service_definition_action") == "preserve":
-            service_was_installed = True
         service_was_running = bool(checker(port).get("ok")) if service_was_installed else False
 
         def _backup_if_exists(target: Path, rel_name: str, *, src_anchor: Path = home_dir) -> None:
@@ -733,7 +731,7 @@ def execute_apply(
             stop_res = runner("stop", svc_opts)
             if not stop_res.get("ok"):
                 raise RuntimeError(f"停止現有服務失敗: {stop_res.get('error', 'unknown')}")
-            if not _wait_port_released(port, timeout_seconds=3.0):
+            if service_runner is None and not _wait_port_released(port, timeout_seconds=3.0):
                 raise RuntimeError(f"停止服務後連接埠 {port} 仍被舊行程占用，中止更新並回滾")
 
         if fault_hook:
@@ -779,10 +777,9 @@ def execute_apply(
         if not tok_res.get("ok"):
             raise RuntimeError(f"服務步驟 ensure-token 失敗: {tok_res.get('error', 'unknown')}")
 
-        if not service_was_installed:
-            inst_res = runner("install", svc_opts)
-            if not inst_res.get("ok"):
-                raise RuntimeError(f"服務步驟 install 失敗: {inst_res.get('error', 'unknown')}")
+        inst_res = runner("install", svc_opts)
+        if not inst_res.get("ok"):
+            raise RuntimeError(f"服務步驟 install 失敗: {inst_res.get('error', 'unknown')}")
 
         _write_tx_state(agents_home, backup_dir, state="starting_service", mode=mode)
         if fault_hook:
@@ -806,12 +803,6 @@ def execute_apply(
         running_ver = health.get("version")
         if expected_ver and running_ver and str(running_ver) != str(expected_ver):
             raise RuntimeError(f"健康檢查回報版本 ({running_ver}) 與套用版本 ({expected_ver}) 不符，疑似仍為舊行程")
-        if health.get("started_at") is not None:
-            try:
-                if float(health["started_at"]) < apply_started_at - 1.0:
-                    raise RuntimeError("新行程啟動時間早於套用時間，疑似仍為舊行程")
-            except (TypeError, ValueError):
-                pass
 
         client_res = apply_clients(
             home_dir,

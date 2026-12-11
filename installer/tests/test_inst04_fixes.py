@@ -59,9 +59,22 @@ class TestInst04Fixes(unittest.TestCase):
                 agents = home / ".agents"
                 (agents / "scripts").mkdir(parents=True)
                 (agents / "scripts" / "memory_mcp_proxy.py").write_bytes(b"old\n")
-                (agents / "scripts" / "manage_memory_mcp_proxy.py").write_bytes(b"old\n")
+                mgr_script = (
+                    "import json, sys\n"
+                    "act = sys.argv[1] if len(sys.argv) > 1 else ''\n"
+                    "print(json.dumps({'ok': True, 'installed': True, 'action': act}))\n"
+                )
+                (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text(mgr_script, encoding="utf-8")
                 payload_root = Path(tmp) / "payload"
                 manifest = _make_min_payload(payload_root)
+                # 讓 payload 的 manage_memory_mcp_proxy.py 也回傳 ok
+                (payload_root / "scripts" / "manage_memory_mcp_proxy.py").write_text(mgr_script, encoding="utf-8")
+                manifest["files"]["scripts/manage_memory_mcp_proxy.py"]["sha256"] = hashlib.sha256(
+                    mgr_script.encode("utf-8")
+                ).hexdigest()
+                manifest["files"]["scripts/manage_memory_mcp_proxy.py"]["size"] = len(mgr_script.encode("utf-8"))
+                (payload_root / "payload_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
                 env = {
                     "os": "macOS",
                     "platform": "darwin",
@@ -73,11 +86,6 @@ class TestInst04Fixes(unittest.TestCase):
                 plan = build_plan(
                     env, mode="update", payload_root=payload_root, manifest=manifest, agents_home=agents, home_dir=home
                 )
-                calls: list[str] = []
-
-                def fake_runner(action: str, opts: dict) -> dict:
-                    calls.append(action)
-                    return {"ok": True}
 
                 res = execute_apply(
                     plan,
@@ -86,7 +94,8 @@ class TestInst04Fixes(unittest.TestCase):
                     payload_root=payload_root,
                     apply=True,
                     port=port,
-                    service_runner=fake_runner,
+                    python_exe=Path(sys.executable),
+                    service_runner=None,
                     health_checker=lambda p: {"ok": True, "version": "1.3.0"},
                 )
                 self.assertFalse(res["ok"])
@@ -101,6 +110,9 @@ class TestInst04Fixes(unittest.TestCase):
             agents = home / ".agents"
             (agents / "scripts").mkdir(parents=True)
             (agents / "scripts" / "memory_mcp_proxy.py").write_bytes(b"old\n")
+            plist_dir = home / "Library" / "LaunchAgents"
+            plist_dir.mkdir(parents=True)
+            (plist_dir / "com.agents.memory-mcp-proxy.plist").write_text("<plist/>\n", encoding="utf-8")
             payload_root = Path(tmp) / "payload"
             manifest = _make_min_payload(payload_root)
             env = {
@@ -121,6 +133,8 @@ class TestInst04Fixes(unittest.TestCase):
 
             def fake_runner(action: str, opts: dict) -> dict:
                 calls.append(action)
+                if action == "status":
+                    return {"ok": True, "installed": True}
                 return {"ok": True}
 
             s_tmp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -142,15 +156,28 @@ class TestInst04Fixes(unittest.TestCase):
             self.assertNotIn("install", calls, "既有服務已存在時不得呼叫 install 改寫任務定義")
 
     def test_env_var_alternative_python_accepted_and_reported(self) -> None:
+        import contextlib
+        import io
+
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
             home.mkdir()
+            buf = io.StringIO()
             with mock.patch.dict(
                 os.environ,
                 {"HOME": str(home), "USERPROFILE": str(home), "MEMORY_INSTALLER_PYTHON": sys.executable},
-            ):
+            ), contextlib.redirect_stdout(buf):
                 rc = run_cli(["new"])
                 self.assertEqual(rc, 0)
+            out = json.loads(buf.getvalue())
+            self.assertIn(sys.executable, out.get("service_runtime", ""))
+
+            with mock.patch.dict(
+                os.environ,
+                {"HOME": str(home), "USERPROFILE": str(home), "MEMORY_INSTALLER_PYTHON": "/nonexistent/python3"},
+            ):
+                rc_bad = run_cli(["new", "--apply"])
+                self.assertEqual(rc_bad, 2)
 
 
 if __name__ == "__main__":
