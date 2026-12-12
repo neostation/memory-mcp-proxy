@@ -1813,7 +1813,7 @@ def apply_clients(
             cleared_acl_paths.append(str(real))
             return "unchanged"
         if not strict_permissions:
-            return "permission_warning"
+            return "unchanged"
         if not is_win_acl:
             chmod_safe(real, 0o600, anchor=home_dir)
             tightened_permissions.append(str(real))

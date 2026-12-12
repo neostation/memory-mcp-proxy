@@ -62,6 +62,7 @@ class TestSecD56BRepairDefault(unittest.TestCase):
             agents = home / ".agents"
             (agents / "scripts").mkdir(parents=True)
             (agents / "scripts" / "memory_mcp_proxy.py").write_text('__version__ = "1.3.0"\n', encoding="utf-8")
+            (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text("print('ok')\n", encoding="utf-8")
             (agents / "security").mkdir(parents=True)
             (agents / "security" / "mcp_proxy.token").write_text(("0" * 64) + "\n", encoding="utf-8")
             cfg = home / ".gemini" / "settings.json"
