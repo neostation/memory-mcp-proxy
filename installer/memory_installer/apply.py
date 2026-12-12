@@ -695,6 +695,7 @@ def execute_apply(
             port=port,
             claude_cli_finder=claude_cli_finder,
             claude_runner=claude_runner,
+            strict_permissions=strict_permissions,
         )
         for target_p, rel_bak in collect_client_write_targets(
             home_dir, agents_home, selected_clients=selected_clients, probe_status=c_probe
@@ -823,6 +824,7 @@ def execute_apply(
             selected_clients=selected_clients,
             claude_cli_finder=claude_cli_finder,
             claude_runner=claude_runner,
+            strict_permissions=strict_permissions,
         )
         if not client_res.get("ok"):
             raise RuntimeError(str(client_res.get("error") or "客戶端接線失敗"))
