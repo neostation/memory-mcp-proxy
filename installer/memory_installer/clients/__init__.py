@@ -13,6 +13,7 @@ import subprocess
 import tomllib
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from .. import DEFAULT_PROXY_PORT
 from ..fs_ops import atomic_write_bytes, atomic_write_text, chmod_safe, mkdir_safe, read_file_once, resolve_checked_path
 from ..policy import PolicyViolationError, assert_no_symlink_components, build_external_cli_env, is_link_or_reparse
 from ..script_builders import (
@@ -1272,7 +1273,7 @@ def probe_clients(
     agents_home: Path,
     *,
     selected_clients: Optional[Sequence[str]] = None,
-    port: int = 49210,
+    port: int = DEFAULT_PROXY_PORT,
     claude_cli_finder: Optional[Callable[[], Optional[str]]] = None,
     claude_runner: Optional[Callable[[Sequence[str]], subprocess.CompletedProcess[str]]] = None,
     acl_runner: Optional[Callable[[Sequence[str]], subprocess.CompletedProcess[str]]] = None,
@@ -1503,7 +1504,7 @@ def plan_clients(
     agents_home: Path,
     *,
     selected_clients: Optional[Sequence[str]] = None,
-    port: int = 49210,
+    port: int = DEFAULT_PROXY_PORT,
 ) -> List[Dict[str, Any]]:
     """產生客戶端修復／接線計畫清單。"""
     status = probe_clients(home_dir, agents_home, selected_clients=selected_clients, port=port)
@@ -1670,7 +1671,7 @@ def apply_clients(
     agents_home: Path,
     *,
     apply: bool = False,
-    port: int = 49210,
+    port: int = DEFAULT_PROXY_PORT,
     backup_dir: Optional[Path] = None,
     backup_fn: Optional[Callable[[Path, str], None]] = None,
     created_fn: Optional[Callable[[Path], None]] = None,

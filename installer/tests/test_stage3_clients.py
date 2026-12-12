@@ -16,6 +16,7 @@ from unittest import mock
 INSTALLER_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(INSTALLER_DIR))
 
+from memory_installer import DEFAULT_PROXY_PORT  # noqa: E402
 from memory_installer.apply import execute_apply  # noqa: E402
 from memory_installer.clients import apply_clients, probe_clients, resolve_skills_targets  # noqa: E402
 from memory_installer.plan import build_plan  # noqa: E402
@@ -624,7 +625,7 @@ class TestStage3Clients(unittest.TestCase):
             self.assertTrue(rep["ok"], rep)
             self.assertTrue((home / ".claude").is_dir())
             self.assertTrue((home / ".claude" / "CLAUDE.md").is_file())
-            p2 = probe_clients(home, agents, port=49210, selected_clients=["claude"], claude_cli_finder=lambda: "/bin/claude", claude_runner=_fake_claude)
+            p2 = probe_clients(home, agents, port=DEFAULT_PROXY_PORT, selected_clients=["claude"], claude_cli_finder=lambda: "/bin/claude", claude_runner=_fake_claude)
             self.assertEqual(p2["details"]["claude"]["status"], "wired")
 
     def test_d46_windows_acl_measure_tighten_and_fallback(self) -> None:
@@ -1115,7 +1116,7 @@ class TestStage3Clients(unittest.TestCase):
             orig_cfg_bytes = json.dumps({
                 "mcpServers": {
                     "memory-mcp-proxy": {
-                        "httpUrl": "http://127.0.0.1:49210/mcp",
+                        "httpUrl": f"http://127.0.0.1:{DEFAULT_PROXY_PORT}/mcp",
                         "headers": {"Authorization": f"Bearer {tok}"},
                     }
                 }
@@ -1198,7 +1199,7 @@ class TestStage3Clients(unittest.TestCase):
                 )
 
             p_win = clients_mod.probe_clients(
-                home, agents, selected_clients=["gemini"], port=49210,
+                home, agents, selected_clients=["gemini"], port=DEFAULT_PROXY_PORT,
                 acl_runner=win_acl_other_principal, windows_acl_mode=True,
             )
             self.assertTrue(p_win["needs_repair"])
@@ -1206,7 +1207,7 @@ class TestStage3Clients(unittest.TestCase):
             self.assertEqual(p_win["permission_issues"][0]["excess_categories"], ["regular_user_account"])
 
             a_win = apply_clients(
-                home, agents, apply=True, selected_clients=["gemini"], port=49210,
+                home, agents, apply=True, selected_clients=["gemini"], port=DEFAULT_PROXY_PORT,
                 acl_runner=win_acl_other_principal, windows_acl_mode=True,
              strict_permissions=True)
             self.assertTrue(a_win["ok"])
