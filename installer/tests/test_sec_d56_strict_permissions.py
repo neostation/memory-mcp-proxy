@@ -44,6 +44,8 @@ class TestSecD56StrictPermissions(unittest.TestCase):
             self.skipTest("POSIX chmod 測試僅於非 Windows 執行")
         with tempfile.TemporaryDirectory() as tmp:
             home, agents, cfg, env = self._setup_env(tmp)
+            (agents / "security").mkdir(parents=True, exist_ok=True)
+            (agents / "security" / "mcp_proxy.token").write_text(("0" * 64) + "\n", encoding="utf-8")
             plan = build_plan(env, mode="new", agents_home=agents, home_dir=home, strict_permissions=False)
             self.assertFalse(plan["strict_permissions"])
             self.assertEqual(plan["permission_tightening_plan"], [])
@@ -58,6 +60,8 @@ class TestSecD56StrictPermissions(unittest.TestCase):
             self.skipTest("POSIX chmod 測試僅於非 Windows 執行")
         with tempfile.TemporaryDirectory() as tmp:
             home, agents, cfg, env = self._setup_env(tmp)
+            (agents / "security").mkdir(parents=True, exist_ok=True)
+            (agents / "security" / "mcp_proxy.token").write_text(("0" * 64) + "\n", encoding="utf-8")
             plan = build_plan(env, mode="new", agents_home=agents, home_dir=home, strict_permissions=True)
             self.assertTrue(plan["strict_permissions"])
             self.assertEqual(len(plan["permission_tightening_plan"]), 1)
@@ -73,9 +77,11 @@ class TestSecD56StrictPermissions(unittest.TestCase):
             self.skipTest("POSIX chmod 測試僅於非 Windows 執行")
         with tempfile.TemporaryDirectory() as tmp:
             home, agents, cfg, env = self._setup_env(tmp)
+            (agents / "security").mkdir(parents=True, exist_ok=True)
+            (agents / "security" / "mcp_proxy.token").write_text(("0" * 64) + "\n", encoding="utf-8")
             bdir = agents / "backups" / "tx-strict"
             plan = build_plan(
-                env, mode="new", agents_home=agents, home_dir=home, backup_dir=bdir, strict_permissions=True
+                env, mode="repair", agents_home=agents, home_dir=home, backup_dir=bdir, strict_permissions=True
             )
             # 模擬無 payload 的 repair/apply 失敗前先確認 acl_backup.json 與 0600
             res = execute_apply(
@@ -94,6 +100,93 @@ class TestSecD56StrictPermissions(unittest.TestCase):
                 self.assertEqual(records[0]["posix_mode"], 0o644)
                 self.assertEqual(stat.S_IMODE(cfg.stat().st_mode), 0o644)
             self.assertIsNotNone(res)
+
+    def test_windows_branch_imports_and_call_order_with_rollback(self) -> None:
+        from memory_installer.script_builders import (
+            build_acl_remove_sid_script,
+            build_acl_restore_sddl_script,
+            build_acl_save_sddl_script,
+            build_acl_sid_query_script,
+        )
+        self.assertTrue(callable(build_acl_save_sddl_script))
+        self.assertTrue(callable(build_acl_sid_query_script))
+        self.assertTrue(callable(build_acl_remove_sid_script))
+        self.assertTrue(callable(build_acl_restore_sddl_script))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home, agents, cfg, env = self._setup_env(tmp)
+            (agents / "security").mkdir(parents=True, exist_ok=True)
+            (agents / "security" / "mcp_proxy.token").write_text(("0" * 64) + "\n", encoding="utf-8")
+            payload_root = Path(tmp) / "payload"
+            (payload_root / "scripts").mkdir(parents=True)
+            (payload_root / "scripts" / "memory_mcp_proxy.py").write_bytes(b"print('ok')\n")
+            (payload_root / "scripts" / "manage_memory_mcp_proxy.py").write_bytes(b"print('ok')\n")
+            import hashlib
+            manifest = {
+                "version": "1.3.0",
+                "source_commit": "0000000",
+                "files": {
+                    "scripts/memory_mcp_proxy.py": {
+                        "sha256": hashlib.sha256(b"print('ok')\n").hexdigest(),
+                        "size": 12,
+                        "mode": "0644",
+                    },
+                    "scripts/manage_memory_mcp_proxy.py": {
+                        "sha256": hashlib.sha256(b"print('ok')\n").hexdigest(),
+                        "size": 12,
+                        "mode": "0644",
+                    },
+                },
+            }
+            (payload_root / "payload_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            bdir = agents / "backups" / "tx-win-strict"
+            plan = build_plan(
+                env,
+                mode="new",
+                payload_root=payload_root,
+                manifest=manifest,
+                agents_home=agents,
+                home_dir=home,
+                backup_dir=bdir,
+                strict_permissions=True,
+            )
+            steps: list[str] = []
+
+            def fake_ps(script: str) -> tuple[int, str, str]:
+                if "RemoveAccessRule" in script or "PurgeAccessRules" in script:
+                    steps.append("remove")
+                    return 0, "", ""
+                if "SetSecurityDescriptorSddlForm" in script:
+                    steps.append("restore")
+                    return 1, "", "simulated restore failure"
+                if "Sddl" in script:
+                    steps.append("save")
+                    return 0, "O:SYG:SYD:(A;;FA;;;WD)", ""
+                if "current_user_sid" in script or "IdentityReference" in script or "sids" in script:
+                    if "remove" not in steps:
+                        steps.append("query")
+                        return 0, json.dumps({"current_user_sid": "S-1-5-21-1000", "sids": ["S-1-5-21-1000", "S-1-1-0"]}), ""
+                    steps.append("verify")
+                    return 0, json.dumps({"current_user_sid": "S-1-5-21-1000", "sids": ["S-1-5-21-1000", "S-1-1-0"]}), ""
+                return 0, "", ""
+
+            res = execute_apply(
+                plan,
+                home_dir=home,
+                agents_home=agents,
+                payload_root=payload_root,
+                apply=True,
+                backup_override=bdir,
+                strict_permissions=True,
+                selected_clients=[],
+                service_runner=lambda a, o: {"ok": True},
+                health_checker=lambda p: {"ok": True, "version": "1.3.0"},
+                powershell_runner=fake_ps,
+                win32_override=True,
+            )
+            self.assertFalse(res["ok"], res)
+            self.assertEqual(steps, ["save", "query", "remove", "verify", "restore"], res)
+            self.assertIn("acl_rollback_errors", res.get("rollback", {}))
 
 
 if __name__ == "__main__":

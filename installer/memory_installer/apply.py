@@ -257,6 +257,8 @@ def execute_apply(
     payload_root: Optional[Path],
     apply: bool = False,
     strict_permissions: bool = False,
+    powershell_runner: Optional[Callable[[str], Tuple[int, str, str]]] = None,
+    win32_override: Optional[bool] = None,
     backup_override: Optional[Path] = None,
     port: int = 49210,
     wait_health_seconds: float = 10.0,
@@ -834,7 +836,8 @@ def execute_apply(
                 tp = Path(str(raw_p))
                 if not tp.is_file() or is_link_or_reparse(tp):
                     continue
-                if os.name != "nt":
+                is_win = win32_override if win32_override is not None else (os.name == "nt")
+                if not is_win:
                     orig_mode = _stat.S_IMODE(tp.stat().st_mode)
                     acl_records.append({"path": str(tp), "posix_mode": orig_mode})
                     (backup_dir / "acl_backup.json").write_text(
@@ -844,16 +847,52 @@ def execute_apply(
                     if _stat.S_IMODE(tp.stat().st_mode) & 0o077 != 0:
                         raise RuntimeError(f"嚴格權限收緊驗證失敗: {tp}")
                 else:
-                    from .script_builders import build_windows_sddl_backup_script, build_windows_acl_tighten_script
+                    from .script_builders import (
+                        build_acl_remove_sid_script,
+                        build_acl_restore_sddl_script,
+                        build_acl_save_sddl_script,
+                        build_acl_sid_query_script,
+                    )
 
-                    acl_records.append({
-                        "path": str(tp),
-                        "sddl_backup_script": build_windows_sddl_backup_script(tp),
-                        "tighten_script": build_windows_acl_tighten_script(tp, preserve_current_user=True),
-                    })
+                    def _run_ps(script: str) -> Tuple[int, str, str]:
+                        if powershell_runner is not None:
+                            return powershell_runner(script)
+                        p = subprocess.run(
+                            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        return p.returncode, p.stdout, p.stderr
+
+                    rc_s, out_s, err_s = _run_ps(build_acl_save_sddl_script(str(tp)))
+                    if rc_s != 0 or not (out_s or "").strip():
+                        raise RuntimeError(f"保存 Windows SDDL 失敗: {err_s.strip()}")
+                    orig_sddl = out_s.strip()
+                    acl_records.append({"path": str(tp), "sddl": orig_sddl})
                     (backup_dir / "acl_backup.json").write_text(
                         json.dumps(acl_records, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
                     )
+                    rc_q, out_q, err_q = _run_ps(build_acl_sid_query_script(str(tp)))
+                    if rc_q != 0:
+                        raise RuntimeError(f"查詢 Windows ACL SID 失敗: {err_q.strip()}")
+                    q_data = json.loads((out_q or "{}").strip() or "{}")
+                    cur_sid = str(q_data.get("current_user_sid") or "")
+                    safe_sids = {"S-1-5-18", "S-1-5-32-544"}
+                    if cur_sid:
+                        safe_sids.add(cur_sid)
+                    excess_sids = [str(s) for s in q_data.get("sids", []) if str(s) and str(s) not in safe_sids]
+                    for sid in excess_sids:
+                        rc_r, _, err_r = _run_ps(build_acl_remove_sid_script(str(tp), sid))
+                        if rc_r != 0:
+                            raise RuntimeError(f"移除 Windows ACL SID ({sid}) 失敗: {err_r.strip()}")
+                    rc_v, out_v, err_v = _run_ps(build_acl_sid_query_script(str(tp)))
+                    if rc_v != 0:
+                        raise RuntimeError(f"驗證 Windows ACL 失敗: {err_v.strip()}")
+                    v_data = json.loads((out_v or "{}").strip() or "{}")
+                    rem = [str(s) for s in v_data.get("sids", []) if str(s) and str(s) not in safe_sids]
+                    if rem:
+                        raise RuntimeError(f"嚴格權限收緊驗證失敗，仍含過寬 SID: {rem}")
 
         _write_tx_state(agents_home, backup_dir, state="committed", mode=mode)
         _clear_active_tx(agents_home)
@@ -893,8 +932,27 @@ def execute_apply(
             try:
                 for rec in json.loads(acl_bk.read_text(encoding="utf-8")):
                     rp = Path(str(rec.get("path", "")))
-                    if rp.is_file() and os.name != "nt" and rec.get("posix_mode") is not None:
+                    if not rp.is_file():
+                        continue
+                    is_win_rb = win32_override if win32_override is not None else (os.name == "nt")
+                    if not is_win_rb and rec.get("posix_mode") is not None:
                         os.chmod(rp, int(rec["posix_mode"]))
+                    elif is_win_rb and rec.get("sddl"):
+                        from .script_builders import build_acl_restore_sddl_script
+
+                        rst_script = build_acl_restore_sddl_script(str(rp), str(rec["sddl"]))
+                        if powershell_runner is not None:
+                            rc_rb, _, err_rb = powershell_runner(rst_script)
+                        else:
+                            prb = subprocess.run(
+                                ["powershell", "-NoProfile", "-NonInteractive", "-Command", rst_script],
+                                capture_output=True,
+                                text=True,
+                                check=False,
+                            )
+                            rc_rb, err_rb = prb.returncode, prb.stderr
+                        if rc_rb != 0:
+                            acl_rollback_errors.append(f"Windows SDDL 還原失敗 ({rp}): {err_rb.strip()}")
             except OSError as acl_exc:
                 acl_rollback_errors.append(f"ACL 還原失敗: {acl_exc}")
         try:
@@ -910,6 +968,8 @@ def execute_apply(
                 claude_cli_finder=claude_cli_finder,
                 claude_runner=claude_runner,
             )
+            if acl_rollback_errors and isinstance(rollback_res, dict):
+                rollback_res["acl_rollback_errors"] = acl_rollback_errors
         except Exception as rb_exc:
             rollback_res = {"ok": False, "rollback_incomplete": True, "error": str(rb_exc)}
 
