@@ -240,12 +240,14 @@ def _detect_service_registered(
     if (agents_home / "scripts" / "manage_memory_mcp_proxy.py").is_file():
         try:
             st = runner("status", svc_opts)
-            if isinstance(st, dict) and bool(st.get("installed")):
-                p_raw = st.get("plist_path")
-                p_obj = Path(p_raw) if isinstance(p_raw, str) and p_raw else None
-                return True, (p_obj if p_obj and p_obj.is_file() and not is_link_or_reparse(p_obj) else None)
-        except Exception:
-            pass
+        except Exception as exc:
+            raise RuntimeError(f"服務狀態查詢失敗，無法判定是否已安裝: {exc}") from exc
+        if isinstance(st, dict) and st.get("ok") is False:
+            raise RuntimeError(f"服務狀態查詢失敗，無法判定是否已安裝: {st.get('error', 'unknown')}")
+        if isinstance(st, dict) and bool(st.get("installed")):
+            p_raw = st.get("plist_path")
+            p_obj = Path(p_raw) if isinstance(p_raw, str) and p_raw else None
+            return True, (p_obj if p_obj and p_obj.is_file() and not is_link_or_reparse(p_obj) else None)
     return False, None
 
 
