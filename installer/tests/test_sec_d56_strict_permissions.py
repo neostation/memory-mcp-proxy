@@ -15,6 +15,7 @@ if str(INSTALLER_ROOT) not in sys.path:
 
 from memory_installer.apply import execute_apply  # noqa: E402
 from memory_installer.plan import build_plan  # noqa: E402
+from memory_installer.probe import probe_environment  # noqa: E402
 
 
 class TestSecD56StrictPermissions(unittest.TestCase):
@@ -24,18 +25,18 @@ class TestSecD56StrictPermissions(unittest.TestCase):
         agents.mkdir(parents=True)
         cfg = home / ".gemini" / "settings.json"
         cfg.parent.mkdir(parents=True)
-        cfg.write_text('{"mcpServers": {}}\n', encoding="utf-8")
+        cfg.write_text(
+            '{"mcpServers": {"memory-mcp-proxy": {"httpUrl": "http://127.0.0.1:49210/mcp", "headers": {"Authorization": "Bearer test-token"}}}}\n',
+            encoding="utf-8",
+        )
         if os.name != "nt":
             os.chmod(cfg, 0o644)
-        env = {
-            "os": "macOS",
-            "platform": "darwin",
-            "uv_ok": True,
-            "existing_state": {"has_agents_dir": True, "has_proxy": False},
-            "proxy_health": {"ok": False},
-            "clients_status": {"detected": [], "details": {}},
-            "acl_warnings": [{"path": str(cfg), "excess_categories": ["group_read", "world_read"]}],
-        }
+        env = probe_environment(
+            home_dir=home,
+            agents_home=agents,
+            payload_version="1.3.0",
+            selected_clients=["gemini"],
+        )
         return home, agents, cfg, env
 
     def test_default_mode_warns_only_and_never_modifies_permissions(self) -> None:

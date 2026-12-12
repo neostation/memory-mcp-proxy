@@ -843,6 +843,17 @@ def execute_apply(
                     os.chmod(tp, 0o600)
                     if _stat.S_IMODE(tp.stat().st_mode) & 0o077 != 0:
                         raise RuntimeError(f"嚴格權限收緊驗證失敗: {tp}")
+                else:
+                    from .script_builders import build_windows_sddl_backup_script, build_windows_acl_tighten_script
+
+                    acl_records.append({
+                        "path": str(tp),
+                        "sddl_backup_script": build_windows_sddl_backup_script(tp),
+                        "tighten_script": build_windows_acl_tighten_script(tp, preserve_current_user=True),
+                    })
+                    (backup_dir / "acl_backup.json").write_text(
+                        json.dumps(acl_records, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                    )
 
         _write_tx_state(agents_home, backup_dir, state="committed", mode=mode)
         _clear_active_tx(agents_home)
@@ -876,6 +887,7 @@ def execute_apply(
                 "exit_code": 1,
                 "error": redact_text(f"事前備份失敗（未做任何變更）: {exc}", agents_home=agents_home),
             }, agents_home=agents_home)
+        acl_rollback_errors: List[str] = []
         acl_bk = backup_dir / "acl_backup.json"
         if acl_bk.is_file():
             try:
@@ -883,8 +895,8 @@ def execute_apply(
                     rp = Path(str(rec.get("path", "")))
                     if rp.is_file() and os.name != "nt" and rec.get("posix_mode") is not None:
                         os.chmod(rp, int(rec["posix_mode"]))
-            except OSError:
-                pass
+            except OSError as acl_exc:
+                acl_rollback_errors.append(f"ACL 還原失敗: {acl_exc}")
         try:
             rollback_res = restore_from_backup(
                 backup_dir,

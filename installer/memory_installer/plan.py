@@ -109,12 +109,15 @@ def build_plan(
         "permission_tightening_plan": (
             [
                 {
-                    "path": w.get("path"),
-                    "principals_to_remove": w.get("excess_categories", []),
+                    "path": item.get("path"),
+                    "principals_to_remove": item.get("excess_categories", []),
                     "target_mode": "0600",
                 }
-                for w in env.get("acl_warnings", [])
-                if isinstance(w, dict) and w.get("path")
+                for item in (
+                    list(env.get("clients_status", {}).get("permission_issues", []))
+                    + [w for w in env.get("acl_warnings", []) if isinstance(w, dict)]
+                )
+                if isinstance(item, dict) and item.get("path")
             ]
             if strict_permissions
             else []
