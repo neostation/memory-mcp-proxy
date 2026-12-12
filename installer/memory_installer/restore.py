@@ -739,9 +739,12 @@ def restore_from_backup(
         if acl_bk.is_file():
             acl_ok = True
             try:
+                # 已從備份還原內容的檔案本身就帶著交易前的原始權限；acl_backup.json 記錄的是
+                # 嚴格模式收緊當下的權限，可能已被同一交易較早的步驟改過，不得覆蓋。
+                restored_set = {str(Path(p)) for p in restored_paths}
                 for rec in json.loads(acl_bk.read_text(encoding="utf-8")):
                     rp = Path(str(rec.get("path", "")))
-                    if not rp.is_file():
+                    if not rp.is_file() or str(rp) in restored_set:
                         continue
                     if os.name != "nt" and rec.get("posix_mode") is not None:
                         os.chmod(rp, int(rec["posix_mode"]))

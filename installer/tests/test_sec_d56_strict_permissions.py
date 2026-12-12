@@ -293,6 +293,9 @@ class TestSecD56StrictPermissions(unittest.TestCase):
             self.assertFalse(res["ok"], res)
             self.assertEqual(steps, ["save", "inheritance:d", "query", "remove", "verify", "restore"], res)
             self.assertIn("acl_rollback_errors", res.get("rollback", {}))
+            # REV-X 第 3 項：ACL 還原失敗時整體回滾不得宣稱成功
+            self.assertFalse(res["rollback"].get("ok"), res)
+            self.assertTrue(res["rollback"].get("rollback_incomplete"), res)
 
 
 if __name__ == "__main__":
