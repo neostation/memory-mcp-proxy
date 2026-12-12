@@ -58,22 +58,24 @@ def validate_hindsight_config(cfg: Any) -> tuple[bool, str]:
     return True, "ok"
 
 
-def _count_outbox_pending(agents_home: Path) -> int:
+def _count_outbox_pending(agents_home: Path) -> tuple[Optional[int], Optional[str]]:
     db_path = agents_home / "memory" / "memory.db"
     if not db_path.is_file():
-        return 0
+        return 0, None
     try:
         with closing(sqlite3.connect(str(db_path), timeout=1.0)) as conn:
             row = conn.execute("SELECT COUNT(*) FROM outbox WHERE status = 'pending';").fetchone()
-            return int(row[0]) if row else 0
-    except sqlite3.Error:
-        return 0
+            return (int(row[0]) if row else 0), None
+    except sqlite3.Error as exc:
+        if "no such table" in str(exc).lower():
+            return 0, None
+        return None, str(exc)
 
 
 def inspect_hindsight_status(agents_home: Path) -> dict[str, Any]:
     """唯讀查詢 Hindsight 模式與狀態，絕不輸出任何憑證內容。"""
     cfg_path = agents_home / "conf" / "hindsight.json"
-    pending = _count_outbox_pending(agents_home)
+    pending, outbox_err = _count_outbox_pending(agents_home)
     if not cfg_path.exists():
         return {
             "mode": "local_only",
@@ -82,6 +84,7 @@ def inspect_hindsight_status(agents_home: Path) -> dict[str, Any]:
             "enabled": False,
             "valid_config": False,
             "outbox_pending": pending,
+            **({"outbox_error": outbox_err} if outbox_err else {}),
         }
     try:
         raw = cfg_path.read_text(encoding="utf-8")
@@ -94,6 +97,7 @@ def inspect_hindsight_status(agents_home: Path) -> dict[str, Any]:
             "enabled": None,
             "valid_config": False,
             "outbox_pending": pending,
+            **({"outbox_error": outbox_err} if outbox_err else {}),
         }
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         return {
@@ -103,6 +107,7 @@ def inspect_hindsight_status(agents_home: Path) -> dict[str, Any]:
             "enabled": False,
             "valid_config": False,
             "outbox_pending": pending,
+            **({"outbox_error": outbox_err} if outbox_err else {}),
         }
 
     enabled_flag = cfg.get("enabled") is not False if isinstance(cfg, dict) else False

@@ -655,7 +655,9 @@ def cmd_stop(
     if _is_windows(platform_override):
         subprocess.run(["schtasks", "/End", "/TN", WINDOWS_TASK_NAME], capture_output=True, text=True, check=False)
         if pid_val is not None:
-            subprocess.run(["taskkill", "/PID", str(pid_val), "/T", "/F"], capture_output=True, text=True, check=False)
+            tk = subprocess.run(["taskkill", "/PID", str(pid_val), "/T", "/F"], capture_output=True, text=True, check=False)
+            if tk.returncode != 0 and _is_pid_running(pid_val):
+                return {"ok": False, "action": "stop", "platform": "win32", "error": tk.stderr.strip() or "taskkill 失敗"}
         if pid_path.is_file() and not pid_path.is_symlink():
             pid_path.unlink()
         return {"ok": True, "action": "stop", "platform": "win32", "stopped_pid": pid_val}
@@ -669,8 +671,8 @@ def cmd_stop(
     if pid_val is not None and _is_pid_running(pid_val):
         try:
             os.kill(pid_val, signal.SIGTERM)
-        except OSError:
-            pass
+        except OSError as exc:
+            return {"ok": False, "action": "stop", "platform": "darwin", "error": f"終止行程失敗: {exc}"}
     if pid_path.is_file() and not pid_path.is_symlink():
         pid_path.unlink()
     return {"ok": True, "action": "stop", "platform": "darwin", "stopped_pid": pid_val}

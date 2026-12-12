@@ -736,7 +736,7 @@ def execute_apply(
             stop_res = runner("stop", svc_opts)
             if not stop_res.get("ok"):
                 raise RuntimeError(f"停止現有服務失敗: {stop_res.get('error', 'unknown')}")
-            if service_runner is None and stop_res.get("pid") is not None and not _wait_port_released(port, timeout_seconds=3.0):
+            if service_runner is None and (stop_res.get("stopped_pid") is not None or stop_res.get("pid") is not None) and not _wait_port_released(port, timeout_seconds=3.0):
                 raise RuntimeError(f"停止服務後連接埠 {port} 仍被舊行程占用，中止更新並回滾")
 
         if fault_hook:
@@ -969,6 +969,8 @@ def execute_apply(
             )
             if acl_rollback_errors and isinstance(rollback_res, dict):
                 rollback_res["acl_rollback_errors"] = acl_rollback_errors
+                rollback_res["ok"] = False
+                rollback_res["rollback_incomplete"] = True
         except Exception as rb_exc:
             rollback_res = {"ok": False, "rollback_incomplete": True, "error": str(rb_exc)}
 

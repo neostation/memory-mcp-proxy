@@ -756,6 +756,16 @@ def restore_from_backup(
                 failed_steps.append(f"restore_dir_mode({dpath}): {exc}")
         if dir_modes and not any(s.startswith("restore_dir_mode(") for s in failed_steps):
             completed_steps.append("restore_dir_modes")
+            acl_bk = backup_dir / "acl_backup.json"
+            if acl_bk.is_file():
+                try:
+                    for rec in json.loads(acl_bk.read_text(encoding="utf-8")):
+                        rp = Path(str(rec.get("path", "")))
+                        if rp.is_file() and os.name != "nt" and rec.get("posix_mode") is not None:
+                            os.chmod(rp, int(rec["posix_mode"]))
+                    completed_steps.append("restore_acl")
+                except OSError as exc:
+                    failed_steps.append(f"restore_acl:{exc}")
 
         for cdir in sorted(created_dirs, key=lambda p: len(p.parts), reverse=True):
             if not cdir.exists():
