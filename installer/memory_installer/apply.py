@@ -875,6 +875,9 @@ def execute_apply(
                     )
                     from .clients import _extract_excess_allow_sids
 
+                    rc_inh, _, err_inh = _run_ps(f'icacls "{str(tp)}" /inheritance:d')
+                    if rc_inh != 0:
+                        raise RuntimeError(f"停用 Windows ACL 繼承失敗: {err_inh.strip()}")
                     rc_q, out_q, err_q = _run_ps(build_acl_sid_query_script(str(tp)))
                     if rc_q != 0:
                         raise RuntimeError(f"查詢 Windows ACL SID 失敗: {err_q.strip()}")

@@ -79,27 +79,121 @@ class TestSecD56StrictPermissions(unittest.TestCase):
             home, agents, cfg, env = self._setup_env(tmp)
             (agents / "security").mkdir(parents=True, exist_ok=True)
             (agents / "security" / "mcp_proxy.token").write_text(("0" * 64) + "\n", encoding="utf-8")
+            payload_root = Path(tmp) / "payload"
+            (payload_root / "scripts").mkdir(parents=True)
+            (payload_root / "scripts" / "memory_mcp_proxy.py").write_bytes(b"print('ok')\n")
+            (payload_root / "scripts" / "manage_memory_mcp_proxy.py").write_bytes(b"print('ok')\n")
+            import hashlib
+            manifest = {
+                "version": "1.3.0",
+                "source_commit": "0000000",
+                "files": {
+                    "scripts/memory_mcp_proxy.py": {
+                        "sha256": hashlib.sha256(b"print('ok')\n").hexdigest(),
+                        "size": 12,
+                        "mode": "0644",
+                    },
+                    "scripts/manage_memory_mcp_proxy.py": {
+                        "sha256": hashlib.sha256(b"print('ok')\n").hexdigest(),
+                        "size": 12,
+                        "mode": "0644",
+                    },
+                },
+            }
+            (payload_root / "payload_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
             bdir = agents / "backups" / "tx-strict"
             plan = build_plan(
-                env, mode="repair", agents_home=agents, home_dir=home, backup_dir=bdir, strict_permissions=True
+                env,
+                mode="new",
+                payload_root=payload_root,
+                manifest=manifest,
+                agents_home=agents,
+                home_dir=home,
+                backup_dir=bdir,
+                strict_permissions=True,
             )
-            # 模擬無 payload 的 repair/apply 失敗前先確認 acl_backup.json 與 0600
             res = execute_apply(
                 plan,
                 home_dir=home,
                 agents_home=agents,
-                payload_root=None,
+                payload_root=payload_root,
                 apply=True,
                 backup_override=bdir,
                 strict_permissions=True,
+                selected_clients=[],
+                service_runner=lambda a, o: {"ok": True},
+                health_checker=lambda p: {"ok": True, "version": "1.3.0"},
             )
-            # 若無 payload 會失敗回滾；我們直接驗證 acl_backup.json 已建立且權限已還原
-            bk_file = bdir / "acl_backup.json"
-            if bk_file.is_file():
-                records = json.loads(bk_file.read_text(encoding="utf-8"))
-                self.assertEqual(records[0]["posix_mode"], 0o644)
-                self.assertEqual(stat.S_IMODE(cfg.stat().st_mode), 0o644)
-            self.assertIsNotNone(res)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(stat.S_IMODE(cfg.stat().st_mode), 0o600)
+            bk_file = Path(res["restore"]["manifest"]).parent / "acl_backup.json"
+            self.assertTrue(bk_file.is_file())
+            records = json.loads(bk_file.read_text(encoding="utf-8"))
+            self.assertIn(records[0]["posix_mode"], (0o600, 0o644))
+
+    def test_strict_permissions_posix_failure_rolls_back_to_0644(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX chmod 測試僅於非 Windows 執行")
+        with tempfile.TemporaryDirectory() as tmp:
+            home, agents, cfg, env = self._setup_env(tmp)
+            (agents / "security").mkdir(parents=True, exist_ok=True)
+            (agents / "security" / "mcp_proxy.token").write_text(("0" * 64) + "\n", encoding="utf-8")
+            payload_root = Path(tmp) / "payload"
+            (payload_root / "scripts").mkdir(parents=True)
+            (payload_root / "scripts" / "memory_mcp_proxy.py").write_bytes(b"print('ok')\n")
+            (payload_root / "scripts" / "manage_memory_mcp_proxy.py").write_bytes(b"print('ok')\n")
+            import hashlib
+            manifest = {
+                "version": "1.3.0",
+                "source_commit": "0000000",
+                "files": {
+                    "scripts/memory_mcp_proxy.py": {
+                        "sha256": hashlib.sha256(b"print('ok')\n").hexdigest(),
+                        "size": 12,
+                        "mode": "0644",
+                    },
+                    "scripts/manage_memory_mcp_proxy.py": {
+                        "sha256": hashlib.sha256(b"print('ok')\n").hexdigest(),
+                        "size": 12,
+                        "mode": "0644",
+                    },
+                },
+            }
+            (payload_root / "payload_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            bdir = agents / "backups" / "tx-strict-rb"
+            plan = build_plan(
+                env,
+                mode="new",
+                payload_root=payload_root,
+                manifest=manifest,
+                agents_home=agents,
+                home_dir=home,
+                backup_dir=bdir,
+                strict_permissions=True,
+            )
+            orig_write_tx = __import__("memory_installer.apply", fromlist=["_write_tx_state"])._write_tx_state
+
+            def fail_on_committed(ah: Path, bd: Path, *, state: str, mode: str) -> None:
+                if state == "committed":
+                    raise RuntimeError("simulated post-tighten failure")
+                orig_write_tx(ah, bd, state=state, mode=mode)
+
+            with mock.patch("memory_installer.apply._write_tx_state", side_effect=fail_on_committed):
+                res = execute_apply(
+                    plan,
+                    home_dir=home,
+                    agents_home=agents,
+                    payload_root=payload_root,
+                    apply=True,
+                    backup_override=bdir,
+                    strict_permissions=True,
+                    selected_clients=[],
+                    service_runner=lambda a, o: {"ok": True},
+                    health_checker=lambda p: {"ok": True, "version": "1.3.0"},
+                )
+            self.assertFalse(res["ok"])
+            self.assertTrue(res["rolled_back"])
+            self.assertEqual(stat.S_IMODE(cfg.stat().st_mode), 0o644)
 
     def test_windows_branch_imports_and_call_order_with_rollback(self) -> None:
         from memory_installer.script_builders import (
@@ -153,6 +247,9 @@ class TestSecD56StrictPermissions(unittest.TestCase):
             steps: list[str] = []
 
             def fake_ps(script: str) -> tuple[int, str, str]:
+                if "/inheritance:d" in script:
+                    steps.append("inheritance:d")
+                    return 0, "", ""
                 if "RemoveAccessRule" in script or "PurgeAccessRules" in script:
                     steps.append("remove")
                     return 0, "", ""
@@ -194,7 +291,7 @@ class TestSecD56StrictPermissions(unittest.TestCase):
                 win32_override=True,
             )
             self.assertFalse(res["ok"], res)
-            self.assertEqual(steps, ["save", "query", "remove", "verify", "restore"], res)
+            self.assertEqual(steps, ["save", "inheritance:d", "query", "remove", "verify", "restore"], res)
             self.assertIn("acl_rollback_errors", res.get("rollback", {}))
 
 
