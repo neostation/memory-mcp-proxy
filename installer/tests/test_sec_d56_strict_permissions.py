@@ -162,12 +162,21 @@ class TestSecD56StrictPermissions(unittest.TestCase):
                 if "Sddl" in script:
                     steps.append("save")
                     return 0, "O:SYG:SYD:(A;;FA;;;WD)", ""
-                if "current_user_sid" in script or "IdentityReference" in script or "sids" in script:
+                if "current_user_sid" in script or "IdentityReference" in script or "OwnerSid" in script:
+                    real_acl_json = json.dumps({
+                        "OwnerSid": "S-1-5-21-1000",
+                        "Entries": [
+                            {"Sid": "S-1-5-21-1000", "Mapped": "USER", "Type": "Allow", "Rights": "FullControl"},
+                            {"Sid": "S-1-5-18", "Mapped": "SYSTEM", "Type": "Allow", "Rights": "FullControl"},
+                            {"Sid": "S-1-5-32-544", "Mapped": "Administrators", "Type": "Allow", "Rights": "FullControl"},
+                            {"Sid": "S-1-1-0", "Mapped": "Everyone", "Type": "Allow", "Rights": "ReadAndExecute"},
+                        ],
+                    })
                     if "remove" not in steps:
                         steps.append("query")
-                        return 0, json.dumps({"current_user_sid": "S-1-5-21-1000", "sids": ["S-1-5-21-1000", "S-1-1-0"]}), ""
+                        return 0, real_acl_json, ""
                     steps.append("verify")
-                    return 0, json.dumps({"current_user_sid": "S-1-5-21-1000", "sids": ["S-1-5-21-1000", "S-1-1-0"]}), ""
+                    return 0, real_acl_json, ""
                 return 0, "", ""
 
             res = execute_apply(

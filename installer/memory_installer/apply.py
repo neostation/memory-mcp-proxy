@@ -873,15 +873,12 @@ def execute_apply(
                     (backup_dir / "acl_backup.json").write_text(
                         json.dumps(acl_records, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
                     )
+                    from .clients import _extract_excess_allow_sids
+
                     rc_q, out_q, err_q = _run_ps(build_acl_sid_query_script(str(tp)))
                     if rc_q != 0:
                         raise RuntimeError(f"查詢 Windows ACL SID 失敗: {err_q.strip()}")
-                    q_data = json.loads((out_q or "{}").strip() or "{}")
-                    cur_sid = str(q_data.get("current_user_sid") or "")
-                    safe_sids = {"S-1-5-18", "S-1-5-32-544"}
-                    if cur_sid:
-                        safe_sids.add(cur_sid)
-                    excess_sids = [str(s) for s in q_data.get("sids", []) if str(s) and str(s) not in safe_sids]
+                    excess_sids = _extract_excess_allow_sids(out_q)
                     for sid in excess_sids:
                         rc_r, _, err_r = _run_ps(build_acl_remove_sid_script(str(tp), sid))
                         if rc_r != 0:
@@ -889,8 +886,7 @@ def execute_apply(
                     rc_v, out_v, err_v = _run_ps(build_acl_sid_query_script(str(tp)))
                     if rc_v != 0:
                         raise RuntimeError(f"驗證 Windows ACL 失敗: {err_v.strip()}")
-                    v_data = json.loads((out_v or "{}").strip() or "{}")
-                    rem = [str(s) for s in v_data.get("sids", []) if str(s) and str(s) not in safe_sids]
+                    rem = _extract_excess_allow_sids(out_v)
                     if rem:
                         raise RuntimeError(f"嚴格權限收緊驗證失敗，仍含過寬 SID: {rem}")
 
