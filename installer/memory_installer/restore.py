@@ -735,28 +735,6 @@ def restore_from_backup(
                             pass
 
         # 5. 還原目錄與檔案權限及移除本次新建的空目錄
-        if file_perm_restores:
-            from .clients import _default_acl_runner, restore_windows_acl_sddl
-
-            run_acl = acl_runner or _default_acl_runner
-            for fpath, fmode, fsddl in file_perm_restores:
-                try:
-                    if fsddl is not None:
-                        if not restore_windows_acl_sddl(fpath, fsddl, acl_runner=run_acl):
-                            failed_steps.append(f"restore_file_acl({fpath}): 還原 Windows ACL 失敗")
-                    elif fmode is not None and os.name != "nt":
-                        chmod_safe(fpath, fmode, anchor=resolved_home)
-                except Exception as exc:
-                    failed_steps.append(f"restore_file_perm({fpath}): {exc}")
-
-        for dpath, dmode in dir_modes:
-            try:
-                chmod_safe(dpath, dmode, anchor=resolved_home)
-            except Exception as exc:
-                failed_steps.append(f"restore_dir_mode({dpath}): {exc}")
-        if dir_modes and not any(s.startswith("restore_dir_mode(") for s in failed_steps):
-            completed_steps.append("restore_dir_modes")
-
         acl_bk = backup_dir / "acl_backup.json"
         if acl_bk.is_file():
             acl_ok = True
@@ -779,6 +757,28 @@ def restore_from_backup(
                     completed_steps.append("restore_acl")
             except Exception as exc:
                 failed_steps.append(f"restore_acl:{exc}")
+
+        if file_perm_restores:
+            from .clients import _default_acl_runner, restore_windows_acl_sddl
+
+            run_acl = acl_runner or _default_acl_runner
+            for fpath, fmode, fsddl in file_perm_restores:
+                try:
+                    if fsddl is not None:
+                        if not restore_windows_acl_sddl(fpath, fsddl, acl_runner=run_acl):
+                            failed_steps.append(f"restore_file_acl({fpath}): 還原 Windows ACL 失敗")
+                    elif fmode is not None and os.name != "nt":
+                        chmod_safe(fpath, fmode, anchor=resolved_home)
+                except Exception as exc:
+                    failed_steps.append(f"restore_file_perm({fpath}): {exc}")
+
+        for dpath, dmode in dir_modes:
+            try:
+                chmod_safe(dpath, dmode, anchor=resolved_home)
+            except Exception as exc:
+                failed_steps.append(f"restore_dir_mode({dpath}): {exc}")
+        if dir_modes and not any(s.startswith("restore_dir_mode(") for s in failed_steps):
+            completed_steps.append("restore_dir_modes")
 
         for cdir in sorted(created_dirs, key=lambda p: len(p.parts), reverse=True):
             if not cdir.exists():
