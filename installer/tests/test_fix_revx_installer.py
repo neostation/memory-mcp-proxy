@@ -13,7 +13,7 @@ if str(INSTALLER_ROOT) not in sys.path:
     sys.path.insert(0, str(INSTALLER_ROOT))
 
 from memory_installer.hindsight import inspect_hindsight_status  # noqa: E402
-from memory_installer.restore import restore_from_backup  # noqa: E402
+from memory_installer.restore import restore_from_backup, write_restore_artifacts  # noqa: E402
 
 
 class TestFixRevxInstaller(unittest.TestCase):
@@ -32,9 +32,16 @@ class TestFixRevxInstaller(unittest.TestCase):
             (bdir / "acl_backup.json").write_text(
                 json.dumps([{"path": str(cfg), "posix_mode": 0o644}]), encoding="utf-8"
             )
-            (bdir / "backup_manifest.json").write_text(
-                json.dumps({"version": "1.3.0", "files": [], "created_files": [], "dir_modes": []}),
-                encoding="utf-8",
+            write_restore_artifacts(
+                bdir,
+                version="1.3.0",
+                agents_home=agents,
+                home_dir=home,
+                backup_files=[],
+                created_files=[],
+                dir_modes=[],
+                service_was_installed=False,
+                plist_path=None,
             )
             res = restore_from_backup(bdir, agents_home=agents, home_dir=home, apply=True)
             self.assertTrue(res["ok"], res)

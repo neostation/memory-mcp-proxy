@@ -1602,7 +1602,7 @@ class BackgroundP2PSyncManager:
 
                 if daemon is None or query is None:
                     return
-                if not daemon._refresh_sync_exclude_and_tombstones():
+                if daemon._refresh_sync_exclude_and_tombstones() is False:
                     return
 
                 _perf_call(self.agents_home, "server", "export_observations", daemon.ensure_observations_exported)
