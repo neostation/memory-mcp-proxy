@@ -61,7 +61,7 @@ class TestSecD56BRepairDefault(unittest.TestCase):
             home = Path(tmp) / "home"
             agents = home / ".agents"
             (agents / "scripts").mkdir(parents=True)
-            (agents / "scripts" / "memory_mcp_proxy.py").write_text('__version__ = "1.3.0"\n', encoding="utf-8")
+            (agents / "scripts" / "memory_mcp_proxy.py").write_text('PROXY_VERSION = "1.3.0"\n', encoding="utf-8")
             (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text("print('ok')\n", encoding="utf-8")
             (agents / "security").mkdir(parents=True)
             (agents / "security" / "mcp_proxy.token").write_text(("0" * 64) + "\n", encoding="utf-8")
@@ -74,6 +74,10 @@ class TestSecD56BRepairDefault(unittest.TestCase):
                 encoding="utf-8",
             )
             os.chmod(cfg, 0o644)
+            # 其他接線皆正常（含 GEMINI.md 政策匯入），只剩權限過寬
+            from memory_installer import clients as clients_mod
+            gem_text, _ = clients_mod._upsert_policy_import_block("", agents)
+            (home / ".gemini" / "GEMINI.md").write_text(gem_text, encoding="utf-8")
 
             env = probe_environment(
                 home_dir=home,

@@ -502,6 +502,7 @@ def execute_apply(
                 selected_clients=selected_clients,
                 claude_cli_finder=claude_cli_finder,
                 claude_runner=claude_runner,
+                strict_permissions=strict_permissions,
             )
             if client_res.get("acl_unknown") or client_res.get("exit_code") == 3:
                 _write_tx_state(agents_home, backup_dir, state="acl_unknown", mode=mode)
@@ -695,7 +696,6 @@ def execute_apply(
             port=port,
             claude_cli_finder=claude_cli_finder,
             claude_runner=claude_runner,
-            strict_permissions=strict_permissions,
         )
         for target_p, rel_bak in collect_client_write_targets(
             home_dir, agents_home, selected_clients=selected_clients, probe_status=c_probe

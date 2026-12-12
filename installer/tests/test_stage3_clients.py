@@ -1135,7 +1135,7 @@ class TestStage3Clients(unittest.TestCase):
                 self.assertEqual(plan["client_actions"][0]["action"], "repair_permission_only")
 
                 # 套用 repair：只收緊權限不改內容，GEMINI.md 保持 0644
-                res = execute_apply(plan, home_dir=home, agents_home=agents, payload_root=None, apply=True, selected_clients=["gemini"])
+                res = execute_apply(plan, home_dir=home, agents_home=agents, payload_root=None, apply=True, selected_clients=["gemini"], strict_permissions=True)
                 self.assertTrue(res["ok"], res)
                 self.assertEqual(res["clients"]["results"]["gemini_mcp"], "permission_tightened")
                 self.assertEqual(gem_cfg.lstat().st_mode & 0o777, 0o600)
@@ -1208,7 +1208,7 @@ class TestStage3Clients(unittest.TestCase):
             a_win = apply_clients(
                 home, agents, apply=True, selected_clients=["gemini"], port=49210,
                 acl_runner=win_acl_other_principal, windows_acl_mode=True,
-            )
+             strict_permissions=True)
             self.assertTrue(a_win["ok"])
             self.assertEqual(a_win["results"]["gemini_mcp"], "permission_tightened")
             self.assertIn(str(gem_cfg), a_win["tightened_permissions"])
@@ -1361,7 +1361,7 @@ class TestStage3Clients(unittest.TestCase):
             a_fail = apply_clients(
                 home, agents, apply=True, selected_clients=["gemini"], port=49210,
                 acl_runner=runner_verify_still_broad, windows_acl_mode=True,
-            )
+             strict_permissions=True)
             self.assertTrue(a_fail["ok"])
             self.assertTrue(a_fail["ok_with_warnings"])
             self.assertEqual(a_fail["status"], "ok_with_warnings")
@@ -2038,7 +2038,7 @@ class TestStage3Clients(unittest.TestCase):
             esc_res = apply_clients(
                 home, agents, apply=True, selected_clients=["gemini"], port=49210,
                 acl_runner=restore_broken_runner, windows_acl_mode=True,
-            )
+             strict_permissions=True)
             self.assertFalse(esc_res["ok"])
             self.assertEqual(esc_res["exit_code"], 3)
             self.assertTrue(esc_res["acl_unknown"])
