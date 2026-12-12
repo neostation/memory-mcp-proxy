@@ -122,7 +122,11 @@ class TestSecD56StrictPermissions(unittest.TestCase):
                 strict_permissions=True,
                 selected_clients=[],
                 service_runner=lambda a, o: {"ok": True},
-                health_checker=lambda p: {"ok": True, "version": "1.3.0"},
+                health_checker=lambda p: {
+                    "ok": True,
+                    "version": "1.3.0",
+                    "code_sha256": manifest["files"]["scripts/memory_mcp_proxy.py"]["sha256"],
+                },
             )
             self.assertTrue(res["ok"], res)
             self.assertEqual(stat.S_IMODE(cfg.stat().st_mode), 0o600)
@@ -189,7 +193,11 @@ class TestSecD56StrictPermissions(unittest.TestCase):
                     strict_permissions=True,
                     selected_clients=[],
                     service_runner=lambda a, o: {"ok": True},
-                    health_checker=lambda p: {"ok": True, "version": "1.3.0"},
+                    health_checker=lambda p: {
+                    "ok": True,
+                    "version": "1.3.0",
+                    "code_sha256": manifest["files"]["scripts/memory_mcp_proxy.py"]["sha256"],
+                },
                 )
             self.assertFalse(res["ok"])
             self.assertTrue(res["rolled_back"])
@@ -286,7 +294,11 @@ class TestSecD56StrictPermissions(unittest.TestCase):
                 strict_permissions=True,
                 selected_clients=[],
                 service_runner=lambda a, o: {"ok": True},
-                health_checker=lambda p: {"ok": True, "version": "1.3.0"},
+                health_checker=lambda p: {
+                    "ok": True,
+                    "version": "1.3.0",
+                    "code_sha256": manifest["files"]["scripts/memory_mcp_proxy.py"]["sha256"],
+                },
                 powershell_runner=fake_ps,
                 win32_override=True,
             )

@@ -96,7 +96,11 @@ class TestInst04Fixes(unittest.TestCase):
                     port=port,
                     python_exe=Path(sys.executable),
                     service_runner=None,
-                    health_checker=lambda p: {"ok": True, "version": "1.3.0"},
+                    health_checker=lambda p: {
+                    "ok": True,
+                    "version": "1.3.0",
+                    "code_sha256": manifest["files"]["scripts/memory_mcp_proxy.py"]["sha256"],
+                },
                 )
                 self.assertFalse(res["ok"])
                 self.assertTrue(res["rolled_back"])
@@ -150,7 +154,11 @@ class TestInst04Fixes(unittest.TestCase):
                 apply=True,
                 port=free_port,
                 service_runner=fake_runner,
-                health_checker=lambda p: {"ok": True, "version": "1.3.0"},
+                health_checker=lambda p: {
+                    "ok": True,
+                    "version": "1.3.0",
+                    "code_sha256": manifest["files"]["scripts/memory_mcp_proxy.py"]["sha256"],
+                },
             )
             self.assertTrue(res["ok"], res)
             install_calls = [opts for act, opts in calls if act == "install"]
