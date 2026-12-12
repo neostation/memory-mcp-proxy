@@ -46,6 +46,7 @@ if sys.platform == "win32":
             pass
 
 PROXY_VERSION = "1.3.0"
+PROXY_CODE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 PROXY_INSTRUCTIONS = (
     "Memory MCP Proxy (Option B v1.3.0) is the unified runtime for memory, cross-device P2P sync, "
     "project scaffolding, and .agentignore security checks (zero host PreToolUse hooks required). "
@@ -2133,6 +2134,7 @@ class MemoryProxyService:
         return {
             "status": "ok" if db_ready else "degraded",
             "version": PROXY_VERSION,
+            "code_sha256": PROXY_CODE_SHA256,
             "db_ready": db_ready,
             "outbox_pending": outbox_pending,
             "bind": self.bind_label,

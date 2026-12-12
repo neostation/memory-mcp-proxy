@@ -819,6 +819,17 @@ def execute_apply(
         running_ver = health.get("version")
         if expected_ver and running_ver and str(running_ver) != str(expected_ver):
             raise RuntimeError(f"健康檢查回報版本 ({running_ver}) 與套用版本 ({expected_ver}) 不符，疑似仍為舊行程")
+        expected_code_sha = (
+            (manifest.get("files") or {}).get("scripts/memory_mcp_proxy.py", {}).get("sha256")
+            if isinstance(manifest, dict)
+            else None
+        )
+        if expected_code_sha:
+            running_code_sha = health.get("code_sha256")
+            if not running_code_sha:
+                raise RuntimeError("健康檢查未回傳程式碼指紋 (code_sha256)，疑似仍為舊版行程")
+            if str(running_code_sha).lower() != str(expected_code_sha).lower():
+                raise RuntimeError("健康檢查程式碼指紋與套用清冊不符，疑似仍為舊行程")
 
         client_res = apply_clients(
             home_dir,
