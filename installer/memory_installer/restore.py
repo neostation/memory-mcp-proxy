@@ -50,6 +50,7 @@ ALLOWED_HOME_CREATED_TARGETS = frozenset({
     ".gemini/config/mcp_config.json",
     ".gemini/antigravity/mcp_config.json",
     "library/launchagents/com.agents.memory-mcp-proxy.plist",
+    ".config/systemd/user/com.agents.memory-mcp-proxy.service",
 })
 
 
@@ -391,7 +392,7 @@ def _validate_manifest_entry_target(
         if is_created_file and not shim_ok and low not in ALLOWED_HOME_CREATED_TARGETS:
             raise BackupManifestError(f"家目錄範圍新建清單含不允許的路徑: {norm_rel!r}")
         if not is_created_file and not is_created_dir:
-            if not (shim_ok or low.startswith("clients/") or low in ALLOWED_HOME_CREATED_TARGETS or low.startswith(".claude/") or low.startswith(".codex/") or low.startswith(".gemini/") or low.startswith("library/launchagents/")):
+            if not (shim_ok or low.startswith("clients/") or low in ALLOWED_HOME_CREATED_TARGETS or low.startswith(".claude/") or low.startswith(".codex/") or low.startswith(".gemini/") or low.startswith("library/launchagents/") or low == ".config/systemd/user/com.agents.memory-mcp-proxy.service"):
                 raise BackupManifestError(f"家目錄範圍還原路徑不在白名單內: {norm_rel!r}")
 
     return target, low

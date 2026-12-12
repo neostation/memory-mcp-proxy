@@ -245,7 +245,8 @@ def _detect_service_registered(
         if isinstance(st, dict) and st.get("ok") is False:
             raise RuntimeError(f"服務狀態查詢失敗，無法判定是否已安裝: {st.get('error', 'unknown')}")
         if isinstance(st, dict) and bool(st.get("installed")):
-            p_raw = st.get("plist_path")
+            # macOS 回報 plist_path，Linux 回報 systemd unit_path（INST-06）
+            p_raw = st.get("plist_path") or st.get("unit_path")
             p_obj = Path(p_raw) if isinstance(p_raw, str) and p_raw else None
             return True, (p_obj if p_obj and p_obj.is_file() and not is_link_or_reparse(p_obj) else None)
     return False, None

@@ -73,19 +73,34 @@ def linux_unit_path(home_dir: Path) -> Path:
     return home_dir / ".config" / "systemd" / "user" / f"{SERVICE_LABEL}.service"
 
 
+def _systemd_quote(arg: str) -> str:
+    """systemd ExecStart 引號：以雙引號包住，跳脫反斜線、雙引號與百分號（%% 為 systemd 展開字元）。"""
+    return '"' + arg.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
+
+
 def build_linux_unit_text(*, agents_home: Path, port: int, python_exe: str) -> str:
-    proxy_script = agents_home / "scripts" / "memory_mcp_proxy.py"
-    exec_start = f"{python_exe} {proxy_script} --agents-home {agents_home} --port {port}"
+    # WorkingDirectory 與 append: 路徑不支援引號，只跳脫 systemd 展開字元 %
+    log_path = str(log_file_path(agents_home)).replace("%", "%%")
+    exec_start = " ".join(_systemd_quote(x) for x in [str(python_exe), *_proxy_cli_args(agents_home, port)])
     return (
         "[Unit]\n"
         "Description=Memory MCP Proxy\n"
         "After=network.target\n\n"
         "[Service]\n"
         f"ExecStart={exec_start}\n"
-        "Restart=on-failure\n\n"
+        f"WorkingDirectory={str(agents_home).replace('%', '%%')}\n"
+        "Environment=PYTHONUNBUFFERED=1\n"
+        f"Environment=MEMORY_MCP_PROXY_PORT={port}\n"
+        f"StandardOutput=append:{log_path}\n"
+        f"StandardError=append:{log_path}\n"
+        "Restart=always\n\n"
         "[Install]\n"
         "WantedBy=default.target\n"
     )
+
+
+def _default_systemctl_runner(cmd: List[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, check=False)
 
 
 def _write_linux_restore_script(backup_dir: Path, unit_path: Path, backed_up_unit: Optional[Path]) -> Path:
@@ -687,44 +702,48 @@ def cmd_start(
 
     if _is_linux(platform_override):
         unit_path = linux_unit_path(home_dir)
-        unit_dir = unit_path.parent
-        if unit_dir.is_symlink() or unit_path.is_symlink():
-            raise RuntimeError(f"Refusing symlink systemd unit path: {unit_path}")
-        unit_text = build_linux_unit_text(agents_home=agents_home, port=port, python_exe=python_exe)
-        if preserve_existing and unit_path.is_file():
+        if not unit_path.is_file() or unit_path.is_symlink():
             return {
-                "ok": True,
-                "action": "install",
+                "ok": False,
+                "action": "start",
                 "platform": "linux",
-                "mode": "dry-run" if dry_run else "preserved",
-                "preserved": True,
-                "unit_path": str(unit_path),
+                "error": f"systemd unit not found: {unit_path}. Run install first.",
                 "token": tok_res,
             }
-        if dry_run:
-            return {
-                "ok": True,
-                "action": "install",
-                "platform": "linux",
-                "mode": "dry-run",
-                "unit_path": str(unit_path),
-                "token": tok_res,
-            }
-        (agents_home / "logs").mkdir(parents=True, exist_ok=True)
-        backed_up_unit: Optional[Path] = None
-        if unit_path.is_file():
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            backed_up_unit = backup_dir / unit_path.name
-            shutil.copy2(str(unit_path), str(backed_up_unit))
-        restore_script = _write_linux_restore_script(backup_dir, unit_path, backed_up_unit)
-        _atomic_write_text(unit_path, unit_text, mode=0o644)
+        run_sc = systemctl_runner or _default_systemctl_runner
+        unit_name = f"{SERVICE_LABEL}.service"
+        for cmd in (
+            ["systemctl", "--user", "daemon-reload"],
+            ["systemctl", "--user", "enable", unit_name],
+            ["systemctl", "--user", "restart", unit_name],
+        ):
+            r = run_sc(cmd)
+            if getattr(r, "returncode", 1) != 0:
+                return {
+                    "ok": False,
+                    "action": "start",
+                    "platform": "linux",
+                    "error": (getattr(r, "stderr", "") or f"{' '.join(cmd)} 失敗").strip(),
+                    "token": tok_res,
+                }
+        health = _wait_for_health(port, timeout_sec=wait_seconds)
+        pid_val: Optional[int] = None
+        r = run_sc(["systemctl", "--user", "show", "-p", "MainPID", "--value", unit_name])
+        try:
+            pid_val = int((getattr(r, "stdout", "") or "").strip()) or None
+        except ValueError:
+            pid_val = None
+        if pid_val is not None:
+            _atomic_write_text(pid_path, f"{pid_val}\n", mode=0o644)
         return {
-            "ok": True,
-            "action": "install",
+            "ok": bool(health.get("ok")),
+            "action": "start",
             "platform": "linux",
             "unit_path": str(unit_path),
-            "backup_dir": str(backup_dir),
-            "restore_script": str(restore_script),
+            "pid": pid_val,
+            "pid_file": str(pid_path),
+            "log_file": str(log_path),
+            "health": health,
             "token": tok_res,
         }
 
@@ -799,12 +818,16 @@ def _find_listening_pid_by_port(port: int, *, platform_override: Optional[str] =
                     except ValueError:
                         continue
         return None
-    r = subprocess.run(
-        ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        r = subprocess.run(
+            ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError:
+        # 部分 Linux 未安裝 lsof：無法反查，視同找不到（仍有 PID 檔與 systemctl stop 路徑）
+        return None
     if r.returncode != 0:
         return None
     for line in (r.stdout or "").splitlines():
@@ -879,8 +902,11 @@ def cmd_stop(
     if _is_linux(platform_override):
         unit_path = linux_unit_path(home_dir)
         if unit_path.is_file():
-            run_sc = systemctl_runner or (lambda c: subprocess.run(c, capture_output=True, text=True, check=False))
-            run_sc(["systemctl", "--user", "stop", f"{SERVICE_LABEL}.service"])
+            # 與 macOS 相同：只有此 HOME 確實安裝了 unit 才呼叫 systemctl，避免隔離環境停掉本機正式服務
+            run_sc = systemctl_runner or _default_systemctl_runner
+            r = run_sc(["systemctl", "--user", "stop", f"{SERVICE_LABEL}.service"])
+            if getattr(r, "returncode", 1) != 0:
+                return {"ok": False, "action": "stop", "platform": "linux", "error": (getattr(r, "stderr", "") or "systemctl stop 失敗").strip()}
         if pid_val is not None and _is_pid_running(pid_val):
             try:
                 os.kill(pid_val, signal.SIGTERM)
@@ -913,6 +939,7 @@ def cmd_uninstall(
     home_dir: Path,
     agents_home: Path,
     dry_run: bool,
+    port: int = DEFAULT_PORT,
     platform_override: Optional[str] = None,
     preserve_existing: bool = False,
     systemctl_runner: Optional[Callable[[List[str]], Any]] = None,
@@ -928,6 +955,7 @@ def cmd_uninstall(
     stop_res = cmd_stop(
         home_dir=home_dir,
         agents_home=agents_home,
+        port=port,
         dry_run=False,
         platform_override=platform_override,
         systemctl_runner=systemctl_runner,
@@ -950,7 +978,7 @@ def cmd_uninstall(
         unit_path = linux_unit_path(home_dir)
         removed = False
         if unit_path.is_file() and not unit_path.is_symlink():
-            run_sc = systemctl_runner or (lambda c: subprocess.run(c, capture_output=True, text=True, check=False))
+            run_sc = systemctl_runner or _default_systemctl_runner
             run_sc(["systemctl", "--user", "disable", "--now", f"{SERVICE_LABEL}.service"])
             unit_path.unlink()
             run_sc(["systemctl", "--user", "daemon-reload"])
@@ -1010,6 +1038,32 @@ def cmd_status(
             "installed": q.returncode == 0,
             "task_name": WINDOWS_TASK_NAME,
             "token_present": token_exists,
+            "token_path": str(tok_path),
+            "pid": pid_val,
+            "pid_running": _is_pid_running(pid_val) if pid_val else False,
+            "health": health,
+        }
+
+    if _is_linux(platform_override):
+        unit_path = linux_unit_path(home_dir)
+        installed = unit_path.is_file() and not unit_path.is_symlink()
+        active: Optional[bool] = None
+        if installed:
+            run_sc = systemctl_runner or _default_systemctl_runner
+            r = run_sc(["systemctl", "--user", "is-active", f"{SERVICE_LABEL}.service"])
+            state = (getattr(r, "stdout", "") or "").strip()
+            # is-active 非 0 時 stdout 仍為 inactive/failed 等狀態；無輸出代表查詢本身失敗
+            if not state:
+                return {"ok": False, "platform": "linux", "error": (getattr(r, "stderr", "") or "systemctl 查詢失敗").strip(), "unit_path": str(unit_path)}
+            active = state == "active"
+        return {
+            "ok": True,
+            "platform": "linux",
+            "installed": installed,
+            "unit_path": str(unit_path),
+            "systemd_active": active,
+            "token_present": token_exists,
+            "token_mode": token_mode,
             "token_path": str(tok_path),
             "pid": pid_val,
             "pid_running": _is_pid_running(pid_val) if pid_val else False,
@@ -1147,6 +1201,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             home_dir=home_dir,
             agents_home=agents_home,
             dry_run=dry_run,
+            port=port,
             platform_override=platform_override,
         )
     elif cmd == "start":
