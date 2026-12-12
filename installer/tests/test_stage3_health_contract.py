@@ -155,7 +155,8 @@ class TestStage3HealthContract(unittest.TestCase):
 
                 # 2) 真實 ok（status=='ok', db_ready=True，無 ok 欄位）-> update --apply 成功
                 current_health.clear()
-                current_health.update({"status": "ok", "version": "1.3.0", "db_ready": True})
+                current_health.update({"status": "ok", "version": "1.3.0", "db_ready": True,
+                                       "code_sha256": hashlib.sha256((payload / "scripts" / "memory_mcp_proxy.py").read_bytes()).hexdigest()})
                 upd_ok = subprocess.run(
                     [sys.executable, str(INSTALLER_DIR / "install.py"), "update", "--apply", "--wait-health", "0.5", "--home-dir", str(home), "--payload", str(payload), "--port", str(port)],
                     env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
