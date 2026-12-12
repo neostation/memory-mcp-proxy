@@ -325,6 +325,11 @@ def _is_pid_running(pid: int) -> bool:
         return False
 
 
+def _is_schtasks_missing(stderr: str, stdout: str) -> bool:
+    msg = ((stderr or "") + "\n" + (stdout or "")).lower()
+    return any(k in msg for k in ("cannot find", "does not exist", "找不到", "不存在"))
+
+
 def cmd_install(
     *,
     home_dir: Path,
@@ -357,6 +362,13 @@ def cmd_install(
                     "preserved": True,
                     "task_name": WINDOWS_TASK_NAME,
                     "token": tok_res,
+                }
+            if q_exist.returncode != 0 and not _is_schtasks_missing(q_exist.stderr, q_exist.stdout):
+                return {
+                    "ok": False,
+                    "action": "install",
+                    "platform": "win32",
+                    "error": (q_exist.stderr or q_exist.stdout or "schtasks 查詢失敗").strip(),
                 }
         if dry_run:
             return {
@@ -742,6 +754,13 @@ def cmd_status(
 
     if _is_windows(platform_override):
         q = subprocess.run(["schtasks", "/Query", "/TN", WINDOWS_TASK_NAME], capture_output=True, text=True, check=False)
+        if q.returncode != 0 and not _is_schtasks_missing(q.stderr, q.stdout):
+            return {
+                "ok": False,
+                "platform": "win32",
+                "error": (q.stderr or q.stdout or "schtasks 查詢失敗").strip(),
+                "task_name": WINDOWS_TASK_NAME,
+            }
         return {
             "ok": True,
             "platform": "win32",

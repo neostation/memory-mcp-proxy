@@ -80,6 +80,15 @@ class TestFixRevxInstaller(unittest.TestCase):
             self.assertIn("restore_acl", res["completed_steps"])
             self.assertTrue(any("SetSecurityDescriptorSddlForm" in c for c in called), called)
 
+            def failing_acl_runner(cmd: list[str]):
+                return types.SimpleNamespace(returncode=1, stdout="", stderr="access denied")
+
+            res_fail = restore_from_backup(
+                bdir, agents_home=agents, home_dir=home, apply=True, acl_runner=failing_acl_runner
+            )
+            self.assertFalse(res_fail["ok"])
+            self.assertTrue(any("restore_acl" in s for s in res_fail["failed_steps"]), res_fail["failed_steps"])
+
     def test_detect_service_registered_raises_on_status_failure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"

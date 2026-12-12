@@ -759,6 +759,7 @@ def restore_from_backup(
 
         acl_bk = backup_dir / "acl_backup.json"
         if acl_bk.is_file():
+            acl_ok = True
             try:
                 for rec in json.loads(acl_bk.read_text(encoding="utf-8")):
                     rp = Path(str(rec.get("path", "")))
@@ -767,10 +768,15 @@ def restore_from_backup(
                     if os.name != "nt" and rec.get("posix_mode") is not None:
                         os.chmod(rp, int(rec["posix_mode"]))
                     elif rec.get("sddl"):
-                        from .clients import restore_windows_acl_sddl as _restore_win_sddl
+                        from .clients import _default_acl_runner, restore_windows_acl_sddl as _restore_win_sddl
 
-                        _restore_win_sddl(rp, str(rec["sddl"]), acl_runner=acl_runner)
-                completed_steps.append("restore_acl")
+                        if not _restore_win_sddl(
+                            rp, str(rec["sddl"]), acl_runner=acl_runner or _default_acl_runner
+                        ):
+                            failed_steps.append(f"restore_acl:{rp}")
+                            acl_ok = False
+                if acl_ok:
+                    completed_steps.append("restore_acl")
             except Exception as exc:
                 failed_steps.append(f"restore_acl:{exc}")
 
