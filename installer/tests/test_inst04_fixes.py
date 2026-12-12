@@ -129,10 +129,10 @@ class TestInst04Fixes(unittest.TestCase):
             self.assertEqual(plan["service_definition_action"], "preserve")
             self.assertIn("將保留既有任務定義", plan["service_definition_note"])
 
-            calls: list[str] = []
+            calls: list[tuple[str, dict]] = []
 
             def fake_runner(action: str, opts: dict) -> dict:
-                calls.append(action)
+                calls.append((action, dict(opts)))
                 if action == "status":
                     return {"ok": True, "installed": True}
                 return {"ok": True}
@@ -153,7 +153,9 @@ class TestInst04Fixes(unittest.TestCase):
                 health_checker=lambda p: {"ok": True, "version": "1.3.0"},
             )
             self.assertTrue(res["ok"], res)
-            self.assertNotIn("install", calls, "既有服務已存在時不得呼叫 install 改寫任務定義")
+            install_calls = [opts for act, opts in calls if act == "install"]
+            self.assertEqual(len(install_calls), 1)
+            self.assertTrue(install_calls[0].get("preserve_existing_definition"), "既有服務已存在時應傳遞 preserve_existing_definition=True")
 
     def test_env_var_alternative_python_accepted_and_reported(self) -> None:
         import contextlib

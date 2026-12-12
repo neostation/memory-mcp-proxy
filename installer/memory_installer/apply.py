@@ -777,10 +777,10 @@ def execute_apply(
         if not tok_res.get("ok"):
             raise RuntimeError(f"服務步驟 ensure-token 失敗: {tok_res.get('error', 'unknown')}")
 
-        if not service_was_installed:
-            inst_res = runner("install", svc_opts)
-            if not inst_res.get("ok"):
-                raise RuntimeError(f"服務步驟 install 失敗: {inst_res.get('error', 'unknown')}")
+        inst_opts = {**svc_opts, "preserve_existing_definition": bool(service_was_installed)}
+        inst_res = runner("install", inst_opts)
+        if not inst_res.get("ok"):
+            raise RuntimeError(f"服務步驟 install 失敗: {inst_res.get('error', 'unknown')}")
 
         _write_tx_state(agents_home, backup_dir, state="starting_service", mode=mode)
         if fault_hook:
