@@ -646,16 +646,77 @@ def cmd_start(
     }
 
 
+def _find_listening_pid_by_port(port: int, *, platform_override: Optional[str] = None) -> Optional[int]:
+    if _is_windows(platform_override):
+        r = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True, check=False)
+        if r.returncode != 0:
+            return None
+        target = f":{port}"
+        for line in (r.stdout or "").splitlines():
+            parts = line.split()
+            if len(parts) >= 5 and parts[0].upper() == "TCP" and parts[3].upper() == "LISTENING":
+                if parts[1].endswith(target):
+                    try:
+                        return int(parts[4])
+                    except ValueError:
+                        continue
+        return None
+    r = subprocess.run(
+        ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r.returncode != 0:
+        return None
+    for line in (r.stdout or "").splitlines():
+        line = line.strip()
+        if line.isdigit():
+            return int(line)
+    return None
+
+
+def _get_process_cmdline(pid: int, *, platform_override: Optional[str] = None) -> str:
+    if _is_windows(platform_override):
+        r = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return (r.stdout or "").strip() if r.returncode == 0 else ""
+    r = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, check=False)
+    return (r.stdout or "").strip() if r.returncode == 0 else ""
+
+
 def cmd_stop(
     *,
     home_dir: Path,
     agents_home: Path,
+    port: int = DEFAULT_PORT,
     dry_run: bool,
     platform_override: Optional[str] = None,
     preserve_existing: bool = False,
 ) -> Dict[str, Any]:
     pid_path = pid_file_path(agents_home)
     pid_val = _read_pid(pid_path)
+    if pid_val is None or not _is_pid_running(pid_val):
+        listen_pid = _find_listening_pid_by_port(port, platform_override=platform_override)
+        if listen_pid is not None:
+            cmdline = _get_process_cmdline(listen_pid, platform_override=platform_override)
+            if "memory_mcp_proxy.py" not in cmdline:
+                return {
+                    "ok": False,
+                    "action": "stop",
+                    "error": f"連接埠 {port} 被非本服務行程 (PID {listen_pid}) 占用，拒絕終止",
+                }
+            pid_val = listen_pid
     if dry_run:
         return {
             "ok": True,
@@ -920,6 +981,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         res = cmd_stop(
             home_dir=home_dir,
             agents_home=agents_home,
+            port=port,
             dry_run=dry_run,
             platform_override=platform_override,
         )

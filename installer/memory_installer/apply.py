@@ -147,7 +147,7 @@ def default_service_runner(action: str, opts: Dict[str, Any]) -> Dict[str, Any]:
     cmd = [*prefix, str(mgr), action, "--agents-home", str(agents_home)]
     if opts.get("home_dir"):
         cmd.extend(["--home-dir", str(opts["home_dir"])])
-    if opts.get("port") and action in ("install", "start", "restart", "status", "health"):
+    if opts.get("port") and action in ("install", "start", "stop", "restart", "status", "health"):
         cmd.extend(["--port", str(opts["port"])])
     if explicit_py and action in ("install", "start", "restart"):
         cmd.extend(["--python", str(explicit_py)])
@@ -734,12 +734,14 @@ def execute_apply(
         chmod_safe(agents_home / "security", 0o700, anchor=home_dir)
         _write_tx_state(agents_home, backup_dir, state="prepared", mode=mode)
 
+        old_stopped_pid: Optional[int] = None
         if service_was_installed and service_was_running:
             _write_tx_state(agents_home, backup_dir, state="stopping_service", mode=mode)
             stop_res = runner("stop", svc_opts)
             if not stop_res.get("ok"):
                 raise RuntimeError(f"停止現有服務失敗: {stop_res.get('error', 'unknown')}")
-            if service_runner is None and (stop_res.get("stopped_pid") is not None or stop_res.get("pid") is not None) and not _wait_port_released(port, timeout_seconds=3.0):
+            old_stopped_pid = stop_res.get("stopped_pid") or stop_res.get("pid")
+            if service_runner is None and old_stopped_pid is not None and not _wait_port_released(port, timeout_seconds=3.0):
                 raise RuntimeError(f"停止服務後連接埠 {port} 仍被舊行程占用，中止更新並回滾")
 
         if fault_hook:
@@ -807,6 +809,12 @@ def execute_apply(
         )
         if not health.get("ok"):
             raise RuntimeError(f"Proxy 健康檢查逾時或失敗: {health.get('error', 'unknown')}")
+        if old_stopped_pid is not None and start_res.get("pid") is not None:
+            try:
+                if int(start_res["pid"]) == int(old_stopped_pid):
+                    raise RuntimeError("新行程 PID 與停止前相同，疑似仍為舊行程")
+            except (TypeError, ValueError):
+                pass
         expected_ver = manifest.get("version")
         running_ver = health.get("version")
         if expected_ver and running_ver and str(running_ver) != str(expected_ver):
