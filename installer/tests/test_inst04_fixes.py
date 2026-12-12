@@ -62,7 +62,7 @@ class TestInst04Fixes(unittest.TestCase):
                 mgr_script = (
                     "import json, sys\n"
                     "act = sys.argv[1] if len(sys.argv) > 1 else ''\n"
-                    "print(json.dumps({'ok': True, 'installed': True, 'action': act}))\n"
+                    "print(json.dumps({'ok': True, 'installed': True, 'pid': 99999, 'action': act}))\n"
                 )
                 (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text(mgr_script, encoding="utf-8")
                 payload_root = Path(tmp) / "payload"
