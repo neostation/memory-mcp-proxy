@@ -37,6 +37,7 @@ def build_plan(
     backup_dir: Optional[Path] = None,
     selected_clients: Optional[Sequence[str]] = None,
     port: int = 49210,
+    strict_permissions: bool = False,
 ) -> Dict[str, Any]:
     """依環境偵測結果與指定模式建立執行計畫（預設僅供預覽）。"""
     if mode not in VALID_MODES:
@@ -104,5 +105,19 @@ def build_plan(
         "client_actions": client_actions,
         "indeterminate_reasons": list(env.get("indeterminate_reasons", [])) if effective_mode == "indeterminate" else [],
         "warnings": list(env.get("acl_warnings", [])) if effective_mode == "ok_with_warnings" else [],
+        "strict_permissions": bool(strict_permissions),
+        "permission_tightening_plan": (
+            [
+                {
+                    "path": w.get("path"),
+                    "principals_to_remove": w.get("excess_categories", []),
+                    "target_mode": "0600",
+                }
+                for w in env.get("acl_warnings", [])
+                if isinstance(w, dict) and w.get("path")
+            ]
+            if strict_permissions
+            else []
+        ),
         "clients_note": "已檢查四個客戶端（Claude Code、Codex、Gemini CLI、Antigravity）MCP 接線與全域政策匯入（預覽不讀取 token）",
     }

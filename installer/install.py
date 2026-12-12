@@ -111,6 +111,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hindsight-action", choices=("status", "init", "enable", "disable", "check"), default="status", help="hindsight 模式子動作")
     parser.add_argument("--config-file", type=Path, default=None, help="hindsight enable 匯入之設定檔路徑")
     parser.add_argument("--hindsight", dest="hindsight_policy", choices=("keep", "enable", "disable"), default="keep", help="安裝/升級時 Hindsight 模式政策（預設 keep）")
+    parser.add_argument("--strict-permissions", action="store_true", default=False, help="嚴格權限模式：僅在明確指定時收緊含 token 之設定檔權限（預設只警告）")
     parser.add_argument("--json", action="store_true", help="以 JSON 格式輸出結果")
     return parser
 
@@ -283,6 +284,7 @@ def run_cli(
         home_dir=home_dir,
         selected_clients=selected_clients,
         port=args.port,
+        strict_permissions=bool(args.strict_permissions),
     )
 
     # D7：會安裝、啟動或更新服務的模式在 --apply 前強制檢查 uv 或 --python（含 cryptography）
@@ -328,6 +330,7 @@ def run_cli(
             selected_clients=selected_clients,
             service_runner=service_runner,
             health_checker=health_checker,
+            strict_permissions=bool(args.strict_permissions),
         )
     except (OSError, PolicyViolationError) as exc:
         emit_json(

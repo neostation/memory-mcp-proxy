@@ -256,6 +256,7 @@ def execute_apply(
     agents_home: Path,
     payload_root: Optional[Path],
     apply: bool = False,
+    strict_permissions: bool = False,
     backup_override: Optional[Path] = None,
     port: int = 49210,
     wait_health_seconds: float = 10.0,
@@ -822,6 +823,27 @@ def execute_apply(
         if not client_res.get("ok"):
             raise RuntimeError(str(client_res.get("error") or "客戶端接線失敗"))
 
+        if strict_permissions and plan.get("permission_tightening_plan"):
+            import stat as _stat
+
+            acl_records = []
+            for item in plan.get("permission_tightening_plan", []):
+                raw_p = item.get("path")
+                if not raw_p:
+                    continue
+                tp = Path(str(raw_p))
+                if not tp.is_file() or is_link_or_reparse(tp):
+                    continue
+                if os.name != "nt":
+                    orig_mode = _stat.S_IMODE(tp.stat().st_mode)
+                    acl_records.append({"path": str(tp), "posix_mode": orig_mode})
+                    (backup_dir / "acl_backup.json").write_text(
+                        json.dumps(acl_records, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                    )
+                    os.chmod(tp, 0o600)
+                    if _stat.S_IMODE(tp.stat().st_mode) & 0o077 != 0:
+                        raise RuntimeError(f"嚴格權限收緊驗證失敗: {tp}")
+
         _write_tx_state(agents_home, backup_dir, state="committed", mode=mode)
         _clear_active_tx(agents_home)
 
@@ -854,6 +876,15 @@ def execute_apply(
                 "exit_code": 1,
                 "error": redact_text(f"事前備份失敗（未做任何變更）: {exc}", agents_home=agents_home),
             }, agents_home=agents_home)
+        acl_bk = backup_dir / "acl_backup.json"
+        if acl_bk.is_file():
+            try:
+                for rec in json.loads(acl_bk.read_text(encoding="utf-8")):
+                    rp = Path(str(rec.get("path", "")))
+                    if rp.is_file() and os.name != "nt" and rec.get("posix_mode") is not None:
+                        os.chmod(rp, int(rec["posix_mode"]))
+            except OSError:
+                pass
         try:
             rollback_res = restore_from_backup(
                 backup_dir,
