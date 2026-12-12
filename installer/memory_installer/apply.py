@@ -151,6 +151,8 @@ def default_service_runner(action: str, opts: Dict[str, Any]) -> Dict[str, Any]:
         cmd.extend(["--port", str(opts["port"])])
     if explicit_py and action in ("install", "start", "restart"):
         cmd.extend(["--python", str(explicit_py)])
+    if action == "install" and opts.get("preserve_existing_definition"):
+        cmd.append("--preserve-existing")
     if action == "pair-info":
         cmd.extend(["--group", str(opts["group"])])
         if opts.get("peer"):
@@ -785,7 +787,6 @@ def execute_apply(
         _write_tx_state(agents_home, backup_dir, state="starting_service", mode=mode)
         if fault_hook:
             fault_hook("before_start")
-        apply_started_at = time.time()
         start_res = runner("start", svc_opts)
         if not start_res.get("ok"):
             raise RuntimeError(f"服務步驟 start 失敗: {start_res.get('error', 'unknown')}")

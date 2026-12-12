@@ -16,7 +16,7 @@ if str(INSTALLER_ROOT) not in sys.path:
     sys.path.insert(0, str(INSTALLER_ROOT))
 
 from install import run_cli  # noqa: E402
-from memory_installer.apply import execute_apply  # noqa: E402
+from memory_installer.apply import default_service_runner, execute_apply  # noqa: E402
 from memory_installer.plan import build_plan  # noqa: E402
 
 
@@ -180,6 +180,28 @@ class TestInst04Fixes(unittest.TestCase):
             ):
                 rc_bad = run_cli(["new", "--apply"])
                 self.assertEqual(rc_bad, 2)
+
+    def test_default_service_runner_passes_preserve_existing_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            agents = home / ".agents"
+            (agents / "scripts").mkdir(parents=True)
+            mgr = (
+                "import json, sys\n"
+                "print(json.dumps({'ok': True, 'argv': sys.argv[1:]}))\n"
+            )
+            (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text(mgr, encoding="utf-8")
+            res = default_service_runner(
+                "install",
+                {
+                    "agents_home": str(agents),
+                    "home_dir": str(home),
+                    "python_exe": sys.executable,
+                    "preserve_existing_definition": True,
+                },
+            )
+            self.assertTrue(res.get("ok"), res)
+            self.assertIn("--preserve-existing", res.get("argv", []))
 
 
 if __name__ == "__main__":
