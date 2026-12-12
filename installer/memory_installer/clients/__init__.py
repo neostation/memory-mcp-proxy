@@ -1674,6 +1674,7 @@ def apply_clients(
     backup_dir: Optional[Path] = None,
     backup_fn: Optional[Callable[[Path, str], None]] = None,
     created_fn: Optional[Callable[[Path], None]] = None,
+    strict_permissions: bool = False,
     on_created_written: Optional[Callable[[Path], None]] = None,
     selected_clients: Optional[Sequence[str]] = None,
     claude_cli_finder: Optional[Callable[[], Optional[str]]] = None,
@@ -1810,6 +1811,8 @@ def apply_clients(
             return "tighten_failed"
         if not too_open:
             cleared_acl_paths.append(str(real))
+            return "unchanged"
+        if not strict_permissions:
             return "unchanged"
         if not is_win_acl:
             chmod_safe(real, 0o600, anchor=home_dir)

@@ -295,9 +295,16 @@ def probe_environment(
             and str(item.get("path") or "") in unfixable_paths
             for item in missing_items
         )
+        all_acl_only = bool(missing_items) and all(
+            item.get("reason") == "permission_too_open"
+            for item in missing_items
+        )
         if all_unfixable_acl:
             recommended_mode = "ok_with_warnings"
             acl_warnings.append("部分設定檔權限過寬且先前自動收緊未通過驗證，請依診斷手動處理（不重複進入自動修復迴圈）")
+        elif all_acl_only:
+            recommended_mode = "ok_with_warnings"
+            acl_warnings.append("部分設定檔權限過寬（僅警告，不自動收緊；可加 --strict-permissions 收緊）")
         else:
             recommended_mode = "repair"
     elif clients_status.get("has_indeterminate"):

@@ -502,6 +502,7 @@ def execute_apply(
                 selected_clients=selected_clients,
                 claude_cli_finder=claude_cli_finder,
                 claude_runner=claude_runner,
+                strict_permissions=strict_permissions,
             )
             if client_res.get("acl_unknown") or client_res.get("exit_code") == 3:
                 _write_tx_state(agents_home, backup_dir, state="acl_unknown", mode=mode)
@@ -823,6 +824,7 @@ def execute_apply(
             selected_clients=selected_clients,
             claude_cli_finder=claude_cli_finder,
             claude_runner=claude_runner,
+            strict_permissions=strict_permissions,
         )
         if not client_res.get("ok"):
             raise RuntimeError(str(client_res.get("error") or "客戶端接線失敗"))
