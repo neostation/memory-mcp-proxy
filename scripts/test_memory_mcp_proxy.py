@@ -175,6 +175,7 @@ class TestIsolatedHTTPE2E(unittest.TestCase):
             {
                 "status",
                 "version",
+                "code_sha256",
                 "db_ready",
                 "outbox_pending",
                 "bind",
