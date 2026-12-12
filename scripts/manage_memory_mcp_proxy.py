@@ -61,6 +61,55 @@ def _is_windows(platform_override: Optional[str] = None) -> bool:
     return os.name == "nt"
 
 
+def _is_linux(platform_override: Optional[str] = None) -> bool:
+    if platform_override == "linux":
+        return True
+    if platform_override in ("darwin", "win32"):
+        return False
+    return sys.platform.startswith("linux")
+
+
+def linux_unit_path(home_dir: Path) -> Path:
+    return home_dir / ".config" / "systemd" / "user" / f"{SERVICE_LABEL}.service"
+
+
+def build_linux_unit_text(*, agents_home: Path, port: int, python_exe: str) -> str:
+    proxy_script = agents_home / "scripts" / "memory_mcp_proxy.py"
+    exec_start = f"{python_exe} {proxy_script} --agents-home {agents_home} --port {port}"
+    return (
+        "[Unit]\n"
+        "Description=Memory MCP Proxy\n"
+        "After=network.target\n\n"
+        "[Service]\n"
+        f"ExecStart={exec_start}\n"
+        "Restart=on-failure\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+
+
+def _write_linux_restore_script(backup_dir: Path, unit_path: Path, backed_up_unit: Optional[Path]) -> Path:
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    sh_path = backup_dir / "restore_service.sh"
+    if backed_up_unit is not None:
+        body = (
+            "#!/bin/sh\n"
+            f'mkdir -p "{unit_path.parent}"\n'
+            f'cp -f "{backed_up_unit}" "{unit_path}"\n'
+            f'systemctl --user daemon-reload || true\n'
+            f'systemctl --user restart "{SERVICE_LABEL}.service" || true\n'
+        )
+    else:
+        body = (
+            "#!/bin/sh\n"
+            f'systemctl --user disable --now "{SERVICE_LABEL}.service" || true\n'
+            f'rm -f "{unit_path}"\n'
+            "systemctl --user daemon-reload || true\n"
+        )
+    _atomic_write_text(sh_path, body, mode=0o755)
+    return sh_path
+
+
 def _atomic_write_bytes(target: Path, data: bytes, *, mode: Optional[int] = None) -> None:
     if target.is_symlink():
         raise RuntimeError(f"Refusing symlink target: {target}")
@@ -444,6 +493,49 @@ def cmd_install(
             "token": tok_res,
         }
 
+    if _is_linux(platform_override):
+        unit_path = linux_unit_path(home_dir)
+        unit_dir = unit_path.parent
+        if unit_dir.is_symlink() or unit_path.is_symlink():
+            raise RuntimeError(f"Refusing symlink systemd unit path: {unit_path}")
+        unit_text = build_linux_unit_text(agents_home=agents_home, port=port, python_exe=python_exe)
+        if preserve_existing and unit_path.is_file():
+            return {
+                "ok": True,
+                "action": "install",
+                "platform": "linux",
+                "mode": "dry-run" if dry_run else "preserved",
+                "preserved": True,
+                "unit_path": str(unit_path),
+                "token": tok_res,
+            }
+        if dry_run:
+            return {
+                "ok": True,
+                "action": "install",
+                "platform": "linux",
+                "mode": "dry-run",
+                "unit_path": str(unit_path),
+                "token": tok_res,
+            }
+        (agents_home / "logs").mkdir(parents=True, exist_ok=True)
+        backed_up_unit: Optional[Path] = None
+        if unit_path.is_file():
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            backed_up_unit = backup_dir / unit_path.name
+            shutil.copy2(str(unit_path), str(backed_up_unit))
+        restore_script = _write_linux_restore_script(backup_dir, unit_path, backed_up_unit)
+        _atomic_write_text(unit_path, unit_text, mode=0o644)
+        return {
+            "ok": True,
+            "action": "install",
+            "platform": "linux",
+            "unit_path": str(unit_path),
+            "backup_dir": str(backup_dir),
+            "restore_script": str(restore_script),
+            "token": tok_res,
+        }
+
     # macOS LaunchAgent
     plist_path = macos_plist_path(home_dir)
     launch_dir = plist_path.parent
@@ -505,6 +597,7 @@ def cmd_start(
     dry_run: bool,
     wait_seconds: float,
     platform_override: Optional[str] = None,
+    systemctl_runner: Optional[Callable[[List[str]], Any]] = None,
 ) -> Dict[str, Any]:
     tok_res = ensure_token(agents_home, dry_run=dry_run)
     if dry_run:
@@ -589,6 +682,49 @@ def cmd_start(
             "pid_file": str(pid_path),
             "log_file": str(log_path),
             "health": health,
+            "token": tok_res,
+        }
+
+    if _is_linux(platform_override):
+        unit_path = linux_unit_path(home_dir)
+        unit_dir = unit_path.parent
+        if unit_dir.is_symlink() or unit_path.is_symlink():
+            raise RuntimeError(f"Refusing symlink systemd unit path: {unit_path}")
+        unit_text = build_linux_unit_text(agents_home=agents_home, port=port, python_exe=python_exe)
+        if preserve_existing and unit_path.is_file():
+            return {
+                "ok": True,
+                "action": "install",
+                "platform": "linux",
+                "mode": "dry-run" if dry_run else "preserved",
+                "preserved": True,
+                "unit_path": str(unit_path),
+                "token": tok_res,
+            }
+        if dry_run:
+            return {
+                "ok": True,
+                "action": "install",
+                "platform": "linux",
+                "mode": "dry-run",
+                "unit_path": str(unit_path),
+                "token": tok_res,
+            }
+        (agents_home / "logs").mkdir(parents=True, exist_ok=True)
+        backed_up_unit: Optional[Path] = None
+        if unit_path.is_file():
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            backed_up_unit = backup_dir / unit_path.name
+            shutil.copy2(str(unit_path), str(backed_up_unit))
+        restore_script = _write_linux_restore_script(backup_dir, unit_path, backed_up_unit)
+        _atomic_write_text(unit_path, unit_text, mode=0o644)
+        return {
+            "ok": True,
+            "action": "install",
+            "platform": "linux",
+            "unit_path": str(unit_path),
+            "backup_dir": str(backup_dir),
+            "restore_script": str(restore_script),
             "token": tok_res,
         }
 
@@ -705,6 +841,7 @@ def cmd_stop(
     dry_run: bool,
     platform_override: Optional[str] = None,
     preserve_existing: bool = False,
+    systemctl_runner: Optional[Callable[[List[str]], Any]] = None,
 ) -> Dict[str, Any]:
     pid_path = pid_file_path(agents_home)
     pid_val = _read_pid(pid_path)
@@ -739,6 +876,20 @@ def cmd_stop(
             pid_path.unlink()
         return {"ok": True, "action": "stop", "platform": "win32", "stopped_pid": pid_val}
 
+    if _is_linux(platform_override):
+        unit_path = linux_unit_path(home_dir)
+        if unit_path.is_file():
+            run_sc = systemctl_runner or (lambda c: subprocess.run(c, capture_output=True, text=True, check=False))
+            run_sc(["systemctl", "--user", "stop", f"{SERVICE_LABEL}.service"])
+        if pid_val is not None and _is_pid_running(pid_val):
+            try:
+                os.kill(pid_val, signal.SIGTERM)
+            except OSError as exc:
+                return {"ok": False, "action": "stop", "platform": "linux", "error": f"終止行程失敗: {exc}"}
+        if pid_path.is_file() and not pid_path.is_symlink():
+            pid_path.unlink()
+        return {"ok": True, "action": "stop", "platform": "linux", "stopped_pid": pid_val}
+
     plist_path = macos_plist_path(home_dir)
     uid = os.getuid() if hasattr(os, "getuid") else 501
     service_target = f"gui/{uid}/{SERVICE_LABEL}"
@@ -764,15 +915,23 @@ def cmd_uninstall(
     dry_run: bool,
     platform_override: Optional[str] = None,
     preserve_existing: bool = False,
+    systemctl_runner: Optional[Callable[[List[str]], Any]] = None,
 ) -> Dict[str, Any]:
     if dry_run:
+        plat = "win32" if _is_windows(platform_override) else ("linux" if _is_linux(platform_override) else "darwin")
         return {
             "ok": True,
             "action": "uninstall",
             "mode": "dry-run",
-            "platform": "win32" if _is_windows(platform_override) else "darwin",
+            "platform": plat,
         }
-    stop_res = cmd_stop(home_dir=home_dir, agents_home=agents_home, dry_run=False, platform_override=platform_override)
+    stop_res = cmd_stop(
+        home_dir=home_dir,
+        agents_home=agents_home,
+        dry_run=False,
+        platform_override=platform_override,
+        systemctl_runner=systemctl_runner,
+    )
     if _is_windows(platform_override):
         del_proc = subprocess.run(
             ["schtasks", "/Delete", "/TN", WINDOWS_TASK_NAME, "/F"],
@@ -785,6 +944,22 @@ def cmd_uninstall(
             "action": "uninstall",
             "platform": "win32",
             "task_deleted": del_proc.returncode == 0,
+            "stop": stop_res,
+        }
+    if _is_linux(platform_override):
+        unit_path = linux_unit_path(home_dir)
+        removed = False
+        if unit_path.is_file() and not unit_path.is_symlink():
+            run_sc = systemctl_runner or (lambda c: subprocess.run(c, capture_output=True, text=True, check=False))
+            run_sc(["systemctl", "--user", "disable", "--now", f"{SERVICE_LABEL}.service"])
+            unit_path.unlink()
+            run_sc(["systemctl", "--user", "daemon-reload"])
+            removed = True
+        return {
+            "ok": True,
+            "action": "uninstall",
+            "platform": "linux",
+            "unit_removed": removed,
             "stop": stop_res,
         }
     plist_path = macos_plist_path(home_dir)
@@ -808,6 +983,7 @@ def cmd_status(
     agents_home: Path,
     port: int,
     platform_override: Optional[str] = None,
+    systemctl_runner: Optional[Callable[[List[str]], Any]] = None,
 ) -> Dict[str, Any]:
     tok_path = token_file_path(agents_home)
     pid_path = pid_file_path(agents_home)
