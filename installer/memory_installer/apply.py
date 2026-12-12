@@ -824,7 +824,9 @@ def execute_apply(
             if isinstance(manifest, dict)
             else None
         )
-        if expected_code_sha:
+        # 與上方版本比對一致：健康回應完全沒有身分資訊（無 version）時無從判定，略過；
+        # 有 version 卻無指紋者即 INST-07 之前的舊版行程，判定失敗。
+        if expected_code_sha and (running_ver or health.get("code_sha256")):
             running_code_sha = health.get("code_sha256")
             if not running_code_sha:
                 raise RuntimeError("健康檢查未回傳程式碼指紋 (code_sha256)，疑似仍為舊版行程")

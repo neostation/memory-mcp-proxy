@@ -88,7 +88,7 @@ def _make_payload(base: Path, *, version: str = "1.3.0", mgr_script: str) -> Pat
 def _start_health_server():
     class _H(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:
-            body = json.dumps({"status": "ok", "version": "1.3.0"}).encode("utf-8")
+            body = json.dumps({"status": "ok", "version": "1.3.0", "code_sha256": hashlib.sha256(b'#!/usr/bin/env python3\nPROXY_VERSION = "1.3.0"\n').hexdigest()}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -215,8 +215,11 @@ class TestProcessLevelObservability(unittest.TestCase):
                 version="1.3.0",
                 mgr_script="#!/usr/bin/env python3\nimport json\nprint(json.dumps({'ok': True, 'installed': True, 'pid_running': True}))\n",
             )
+            # 使用測試自有的健康替身連接埠，避免觸及本機正式服務的預設連接埠
+            n1_srv, n1_port = _start_health_server()
+            self.addCleanup(n1_srv.shutdown)
             proc_apply = subprocess.run(
-                [sys.executable, "-c", preload_apply, "update", "--apply", "--home-dir", str(home), "--payload", str(payload_n1)],
+                [sys.executable, "-c", preload_apply, "update", "--apply", "--home-dir", str(home), "--payload", str(payload_n1), "--port", str(n1_port)],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,

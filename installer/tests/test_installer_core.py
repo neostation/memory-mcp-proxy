@@ -108,6 +108,8 @@ class _FakeServiceController:
 
     def runner(self, action: str, opts: Dict[str, Any]) -> Dict[str, Any]:
         self.calls.append((action, dict(opts)))
+        if opts.get("agents_home"):
+            self.agents_home = Path(opts["agents_home"])
         if action == self.fail_action:
             if self.fail_once:
                 self.fail_action = ""
@@ -133,7 +135,12 @@ class _FakeServiceController:
 
     def health(self, port: int) -> Dict[str, Any]:
         if self.healthy and self.running:
-            return {"ok": True, "port": port, "version": "1.3.0"}
+            res: Dict[str, Any] = {"ok": True, "port": port, "version": "1.3.0"}
+            # 如真實 Proxy：回報執行中（已安裝）腳本自身內容的 SHA-256
+            proxy = getattr(self, "agents_home", None)
+            if proxy is not None and (proxy / "scripts" / "memory_mcp_proxy.py").is_file():
+                res["code_sha256"] = hashlib.sha256((proxy / "scripts" / "memory_mcp_proxy.py").read_bytes()).hexdigest()
+            return res
         return {"ok": False, "error": "unhealthy"}
 
 
