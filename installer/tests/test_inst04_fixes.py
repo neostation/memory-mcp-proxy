@@ -182,26 +182,49 @@ class TestInst04Fixes(unittest.TestCase):
                 self.assertEqual(rc_bad, 2)
 
     def test_default_service_runner_passes_preserve_existing_flag(self) -> None:
+        import shutil
+
+        real_mgr = INSTALLER_ROOT.parent / "scripts" / "manage_memory_mcp_proxy.py"
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
             agents = home / ".agents"
             (agents / "scripts").mkdir(parents=True)
-            mgr = (
-                "import json, sys\n"
-                "print(json.dumps({'ok': True, 'argv': sys.argv[1:]}))\n"
-            )
-            (agents / "scripts" / "manage_memory_mcp_proxy.py").write_text(mgr, encoding="utf-8")
-            res = default_service_runner(
-                "install",
-                {
-                    "agents_home": str(agents),
-                    "home_dir": str(home),
-                    "python_exe": sys.executable,
-                    "preserve_existing_definition": True,
-                },
-            )
-            self.assertTrue(res.get("ok"), res)
-            self.assertIn("--preserve-existing", res.get("argv", []))
+            shutil.copy2(real_mgr, agents / "scripts" / "manage_memory_mcp_proxy.py")
+
+            plist_dir = home / "Library" / "LaunchAgents"
+            plist_dir.mkdir(parents=True)
+            plist = plist_dir / "com.agents.memory-mcp-proxy.plist"
+            plist.write_text("<plist>custom-keep</plist>\n", encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home)}):
+                res_keep = default_service_runner(
+                    "install",
+                    {
+                        "agents_home": str(agents),
+                        "home_dir": str(home),
+                        "python_exe": sys.executable,
+                        "preserve_existing_definition": True,
+                    },
+                )
+            self.assertTrue(res_keep.get("ok"), res_keep)
+            self.assertTrue(res_keep.get("preserved"), res_keep)
+            self.assertEqual(plist.read_text(encoding="utf-8"), "<plist>custom-keep</plist>\n")
+
+            # 不存在時應照常建立
+            plist.unlink()
+            with mock.patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home)}):
+                res_new = default_service_runner(
+                    "install",
+                    {
+                        "agents_home": str(agents),
+                        "home_dir": str(home),
+                        "python_exe": sys.executable,
+                        "preserve_existing_definition": True,
+                    },
+                )
+            self.assertTrue(res_new.get("ok"), res_new)
+            self.assertFalse(res_new.get("preserved", False))
+            self.assertTrue(plist.is_file())
 
 
 if __name__ == "__main__":

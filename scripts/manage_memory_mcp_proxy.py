@@ -333,6 +333,7 @@ def cmd_install(
     python_exe: str,
     dry_run: bool,
     platform_override: Optional[str] = None,
+    preserve_existing: bool = False,
 ) -> Dict[str, Any]:
     tok_res = ensure_token(agents_home, dry_run=dry_run)
     ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -340,6 +341,23 @@ def cmd_install(
 
     if _is_windows(platform_override):
         task_cmd = windows_task_command(agents_home, port, python_exe)
+        if preserve_existing:
+            q_exist = subprocess.run(
+                ["schtasks", "/Query", "/TN", WINDOWS_TASK_NAME, "/XML"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if q_exist.returncode == 0 and (q_exist.stdout or "").strip():
+                return {
+                    "ok": True,
+                    "action": "install",
+                    "platform": "win32",
+                    "mode": "dry-run" if dry_run else "preserved",
+                    "preserved": True,
+                    "task_name": WINDOWS_TASK_NAME,
+                    "token": tok_res,
+                }
         if dry_run:
             return {
                 "ok": True,
@@ -422,6 +440,17 @@ def cmd_install(
 
     plist_dict = build_macos_plist_dict(agents_home=agents_home, port=port, python_exe=python_exe)
     plist_bytes = plistlib.dumps(plist_dict, fmt=plistlib.FMT_XML, sort_keys=False)
+
+    if preserve_existing and plist_path.is_file():
+        return {
+            "ok": True,
+            "action": "install",
+            "platform": "darwin",
+            "mode": "dry-run" if dry_run else "preserved",
+            "preserved": True,
+            "plist_path": str(plist_path),
+            "token": tok_res,
+        }
 
     if dry_run:
         return {
@@ -611,6 +640,7 @@ def cmd_stop(
     agents_home: Path,
     dry_run: bool,
     platform_override: Optional[str] = None,
+    preserve_existing: bool = False,
 ) -> Dict[str, Any]:
     pid_path = pid_file_path(agents_home)
     pid_val = _read_pid(pid_path)
@@ -652,6 +682,7 @@ def cmd_uninstall(
     agents_home: Path,
     dry_run: bool,
     platform_override: Optional[str] = None,
+    preserve_existing: bool = False,
 ) -> Dict[str, Any]:
     if dry_run:
         return {
@@ -794,6 +825,7 @@ def _build_parser() -> argparse.ArgumentParser:
     common.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS, help="Preview changes without modifying disk/services")
     common.add_argument("--wait-seconds", type=float, default=10.0, help="Seconds to wait for /health after start")
     common.add_argument("--platform", choices=("auto", "darwin", "linux", "win32"), default="auto", help="Override target platform")
+    common.add_argument("--preserve-existing", action="store_true", default=False, help="Preserve existing service/task definition if already present")
 
     parser = argparse.ArgumentParser(
         description="Manage local Memory MCP Proxy lifecycle (token, service install/start/stop/status/health).",
@@ -844,6 +876,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             python_exe=python_exe,
             dry_run=dry_run,
             platform_override=platform_override,
+            preserve_existing=bool(getattr(args, "preserve_existing", False)),
         )
     elif cmd == "uninstall":
         res = cmd_uninstall(
