@@ -12,6 +12,7 @@ import sys
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from . import DEFAULT_PROXY_PORT
 from .clients import (
     CLIENT_INSTRUCTION_MAP,
     KNOWN_CLIENTS,
@@ -263,7 +264,7 @@ def execute_apply(
     powershell_runner: Optional[Callable[[str], Tuple[int, str, str]]] = None,
     win32_override: Optional[bool] = None,
     backup_override: Optional[Path] = None,
-    port: int = 49210,
+    port: int = DEFAULT_PROXY_PORT,
     wait_health_seconds: float = 10.0,
     python_exe: Optional[Path] = None,
     selected_clients: Optional[Sequence[str]] = None,

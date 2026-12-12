@@ -13,6 +13,7 @@ INSTALLER_ROOT = Path(__file__).resolve().parents[1]
 if str(INSTALLER_ROOT) not in sys.path:
     sys.path.insert(0, str(INSTALLER_ROOT))
 
+from memory_installer import DEFAULT_PROXY_PORT  # noqa: E402
 from memory_installer.apply import execute_apply  # noqa: E402
 from memory_installer.plan import build_plan  # noqa: E402
 from memory_installer.probe import probe_environment  # noqa: E402
@@ -26,7 +27,7 @@ class TestSecD56StrictPermissions(unittest.TestCase):
         cfg = home / ".gemini" / "settings.json"
         cfg.parent.mkdir(parents=True)
         cfg.write_text(
-            '{"mcpServers": {"memory-mcp-proxy": {"httpUrl": "http://127.0.0.1:49210/mcp", "headers": {"Authorization": "Bearer test-token"}}}}\n',
+            '{"mcpServers": {"memory-mcp-proxy": {"httpUrl": "http://127.0.0.1:' + str(DEFAULT_PROXY_PORT) + '/mcp", "headers": {"Authorization": "Bearer test-token"}}}}\n',
             encoding="utf-8",
         )
         if os.name != "nt":

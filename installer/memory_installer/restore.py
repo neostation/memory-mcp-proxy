@@ -13,6 +13,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import memory_installer as _pkg
+from . import DEFAULT_PROXY_PORT
 from . import INSTALLER_ROOT
 from .fs_ops import (
     atomic_write_bytes,
@@ -586,7 +587,7 @@ def restore_from_backup(
     service_runner: Optional[Callable[[str, Dict[str, Any]], Dict[str, Any]]] = None,
     health_checker: Optional[Callable[[int], Dict[str, Any]]] = None,
     restart_service: bool = True,
-    port: int = 49210,
+    port: int = DEFAULT_PROXY_PORT,
     claude_cli_finder: Optional[Callable[[], Optional[str]]] = None,
     claude_runner: Optional[Callable[[Sequence[str]], Any]] = None,
     acl_runner: Optional[Callable[[Sequence[str]], Any]] = None,

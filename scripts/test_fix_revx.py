@@ -26,12 +26,12 @@ class TestFixRevxProxy(unittest.TestCase):
                 "manage_memory_mcp_proxy.subprocess.run",
                 return_value=types.SimpleNamespace(returncode=1, stdout="", stderr="ERROR: Access is denied."),
             ):
-                st_err = mgr.cmd_status(home_dir=home, agents_home=agents, port=49210, platform_override="win32")
+                st_err = mgr.cmd_status(home_dir=home, agents_home=agents, port=mgr._default_port(), platform_override="win32")
                 self.assertFalse(st_err["ok"])
                 inst_err = mgr.cmd_install(
                     home_dir=home,
                     agents_home=agents,
-                    port=49210,
+                    port=mgr._default_port(),
                     python_exe=sys.executable,
                     dry_run=False,
                     platform_override="win32",
@@ -45,7 +45,7 @@ class TestFixRevxProxy(unittest.TestCase):
                     returncode=1, stdout="", stderr="ERROR: The system cannot find the file specified."
                 ),
             ):
-                st_missing = mgr.cmd_status(home_dir=home, agents_home=agents, port=49210, platform_override="win32")
+                st_missing = mgr.cmd_status(home_dir=home, agents_home=agents, port=mgr._default_port(), platform_override="win32")
                 self.assertTrue(st_missing["ok"])
                 self.assertFalse(st_missing["installed"])
 

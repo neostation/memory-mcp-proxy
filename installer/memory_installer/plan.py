@@ -8,6 +8,7 @@ from pathlib import Path
 import secrets
 from typing import Any, Dict, List, Optional, Sequence
 
+from . import DEFAULT_PROXY_PORT
 from . import read_installer_version
 from .clients import plan_clients
 from .fs_ops import resolve_checked_path
@@ -36,7 +37,7 @@ def build_plan(
     home_dir: Optional[Path] = None,
     backup_dir: Optional[Path] = None,
     selected_clients: Optional[Sequence[str]] = None,
-    port: int = 49210,
+    port: int = DEFAULT_PROXY_PORT,
     strict_permissions: bool = False,
 ) -> Dict[str, Any]:
     """依環境偵測結果與指定模式建立執行計畫（預設僅供預覽）。"""

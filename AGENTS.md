@@ -48,6 +48,8 @@ python3 -I scripts/bench_memory.py
 ./init.sh
 ```
 
+- 全套測試會先載入 `test_00_port_isolation.py`，把 `MEMORY_MCP_PROXY_PORT` 指到空閒的假連接埠，測試不會連到本機正式服務的 49210。單獨執行某個測試檔時不經過該模組，請自行設定 `MEMORY_MCP_PROXY_PORT` 為其他連接埠。
+
 ## 4. 禁止事項
 
 - 不得讀取、修改或複製 `~/.agents/**` 的實際資料，包括 `memory.db`、journals、`conf/*.key`、`security/*.token`、`local_paths.json`。
