@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/logo.png" alt="memory-mcp-proxy logo" width="160"></p>
+<p align="center"><img src="assets/banner.png" alt="memory-mcp-proxy: shared local memory for AI coding assistants" width="100%"></p>
 
 # memory-mcp-proxy
 

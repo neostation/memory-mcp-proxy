@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/logo.png" alt="memory-mcp-proxy 標誌" width="160"></p>
+<p align="center"><img src="assets/banner.png" alt="memory-mcp-proxy：AI 助理共用本機記憶，多台電腦 P2P 加密同步" width="100%"></p>
 
 # memory-mcp-proxy
 
