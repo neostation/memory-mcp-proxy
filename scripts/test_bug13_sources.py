@@ -96,6 +96,7 @@ class TestSourceUnreadable(TestCase):
         st=self.sender.last_sync_stats;self.assertEqual(st['source_unreadable'],2)
         self.assertEqual(len({x['path_hash'] for x in st['source_unreadable_files']}),2)
 
+    @mock.patch("mesh.daemon._CACHE_RACY_WINDOW_NS", 0)  # 驗證快取命中本身；racy 時間窗另有專測（LINUX-01）
     def test_cached_file_not_needed_is_not_read_or_reported(self):
         p=self.a/'rules'/'cached.md';p.parent.mkdir(parents=True);p.write_text('x')
         self.assertTrue(self.fixture.sync());self.assertTrue(self.fixture.sync());orig=Path.read_bytes;calls=[0]

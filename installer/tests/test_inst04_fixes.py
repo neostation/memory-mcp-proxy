@@ -199,9 +199,12 @@ class TestInst04Fixes(unittest.TestCase):
             (agents / "scripts").mkdir(parents=True)
             shutil.copy2(real_mgr, agents / "scripts" / "manage_memory_mcp_proxy.py")
 
-            plist_dir = home / "Library" / "LaunchAgents"
-            plist_dir.mkdir(parents=True)
-            plist = plist_dir / "com.agents.memory-mcp-proxy.plist"
+            # 既有服務定義依平台而定：Linux 為 systemd 使用者 unit（INST-06），其餘 POSIX 為 LaunchAgent plist
+            if sys.platform.startswith("linux"):
+                plist = home / ".config" / "systemd" / "user" / "com.agents.memory-mcp-proxy.service"
+            else:
+                plist = home / "Library" / "LaunchAgents" / "com.agents.memory-mcp-proxy.plist"
+            plist.parent.mkdir(parents=True)
             plist.write_text("<plist>custom-keep</plist>\n", encoding="utf-8")
 
             with mock.patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home)}):

@@ -1013,7 +1013,8 @@ class TestProcessLevelObservability(unittest.TestCase):
         try:
             def _env_for(home: Path, bdir: Optional[Path] = None) -> Dict[str, str]:
                 p = f"{bdir}:/usr/bin:/bin" if bdir else "/usr/bin:/bin"
-                return {"HOME": str(home), "PATH": p, "INST01_DISABLE_CLAUDE_CLI": "1"}
+                # 回滾時的舊服務健康確認須指向本測試自有的健康替身，不得落到預設連接埠
+                return {"HOME": str(home), "PATH": p, "INST01_DISABLE_CLAUDE_CLI": "1", "MEMORY_MCP_PROXY_PORT": str(port)}
 
             def _setup_update(r: Path, home: Path):
                 agents = home / ".agents"

@@ -130,7 +130,9 @@ class TestDur01FsyncOrder(unittest.TestCase):
                 mesh_daemon._mkdir_durable(target)
                 self.assertGreater(fsync_calls[0], before_retry, "上層 fsync EIO 後重試必須再 fsync")
 
-                # 刪除後同路徑重建必須重新確認
+                # 刪除後同路徑重建必須重新確認（需要建立時間辨識；Linux 已知限制見 _dir_identity）
+                if not hasattr(os.stat(target), "st_birthtime"):
+                    self.skipTest("此平台 os.stat 無建立時間，同 inode 重建無法辨識（LINUX-01 已知限制）")
                 target.rmdir()
                 before_recreate = fsync_calls[0]
                 mesh_daemon._mkdir_durable(target)
