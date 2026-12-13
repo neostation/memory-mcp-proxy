@@ -39,6 +39,7 @@ SNAPSHOT_COMPLETE_MARKER = "SNAPSHOT_COMPLETE"
 
 ALLOWED_CREATED_PROTECTED_EXCEPTIONS = frozenset({
     "memory/privacy_policy.json",
+    "agents.md",  # 新安裝建立的預設 AGENTS.md（僅 new 模式建立；回滾時可移除）
     "security/mcp_proxy.token",
 })
 ALLOWED_HOME_CREATED_TARGETS = frozenset({

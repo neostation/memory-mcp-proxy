@@ -273,8 +273,11 @@ def execute_apply(
     claude_cli_finder: Optional[Callable[[], Optional[str]]] = None,
     claude_runner: Optional[Callable[[Sequence[str]], Any]] = None,
     fault_hook: Optional[Callable[[str], None]] = None,
+    default_agents_md: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """依計畫執行安裝／升級／更新／修復／還原；預設 dry-run，失敗自動回滾。"""
+    """依計畫執行安裝／升級／更新／修復／還原；預設 dry-run，失敗自動回滾。
+    default_agents_md：新安裝用的預設全域 AGENTS.md 全文；僅在 mode 為 new 且 ~/.agents/AGENTS.md 不存在時寫入，
+    其他模式（升級、更新、修復）一律忽略，不觸碰既有 AGENTS.md。"""
     mode = plan["effective_mode"]
     home_dir = resolve_checked_path(home_dir)
     agents_home = resolve_checked_path(agents_home)
@@ -677,6 +680,16 @@ def execute_apply(
             import hashlib as _hl2
             created_expected_hashes[policy_path] = _hl2.sha256(policy_out_bytes).hexdigest()
 
+        # 新安裝的預設 AGENTS.md：只在 new 模式且檔案不存在時建立，納入交易（失敗回滾會刪除）
+        agents_md_path = agents_home / "AGENTS.md"
+        agents_md_bytes: Optional[bytes] = None
+        if mode == "new" and default_agents_md is not None and not agents_md_path.exists() and not is_link_or_reparse(agents_md_path):
+            assert_no_symlink_components(agents_md_path, anchor=home_dir)
+            agents_md_bytes = default_agents_md.encode("utf-8")
+            created_files.append(agents_md_path)
+            import hashlib as _hl3
+            created_expected_hashes[agents_md_path] = _hl3.sha256(agents_md_bytes).hexdigest()
+
         token_path = agents_home / "security" / "mcp_proxy.token"
         token_existed = token_path.exists()
         if not token_existed:
@@ -771,6 +784,10 @@ def execute_apply(
                 mode=0o644,
             )
             _record_created_file_hash(backup_dir, policy_path, agents_home=agents_home, home_dir=home_dir)
+
+        if agents_md_bytes is not None:
+            atomic_write_bytes(agents_md_path, agents_md_bytes, anchor=home_dir, mode=0o644)
+            _record_created_file_hash(backup_dir, agents_md_path, agents_home=agents_home, home_dir=home_dir)
 
         autostart_removed: List[str] = []
         for raw_as in plan.get("autostart_to_disable", []):
@@ -932,6 +949,7 @@ def execute_apply(
             "version": manifest.get("version"),
             "agents_home": str(agents_home),
             "files_written": len(files_meta),
+            "agents_md_created": agents_md_bytes is not None,
             "autostart_removed": autostart_removed,
             "health": health,
             "clients": client_res,

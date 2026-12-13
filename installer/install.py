@@ -39,6 +39,7 @@ memory_installer.ENTRY_SCRIPT_NAME = Path(__file__).name
 
 from memory_installer import DEFAULT_PROXY_PORT, read_installer_version  # noqa: E402
 from memory_installer.apply import execute_apply  # noqa: E402
+from memory_installer.default_agents import build_default_agents_md, prompt_routes, resolve_routes  # noqa: E402
 from memory_installer.fs_ops import resolve_checked_path  # noqa: E402
 from memory_installer.output import emit_json  # noqa: E402
 from memory_installer.pairing import assert_no_cli_secret_flags, execute_pair  # noqa: E402
@@ -112,6 +113,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config-file", type=Path, default=None, help="hindsight enable 匯入之設定檔路徑")
     parser.add_argument("--hindsight", dest="hindsight_policy", choices=("keep", "enable", "disable"), default="keep", help="安裝/升級時 Hindsight 模式政策（預設 keep）")
     parser.add_argument("--strict-permissions", action="store_true", default=False, help="嚴格權限模式：僅在明確指定時收緊含 token 之設定檔權限（預設只警告）")
+    parser.add_argument("--agents-routes", type=str, default=None, help="新安裝預設 AGENTS.md：要保留的預設子代理路由（逗號分隔；預設全部保留；給空字串則不保留）")
+    parser.add_argument("--agents-add-route", action="append", default=[], help="新安裝預設 AGENTS.md：新增自訂路由「名稱: 說明」（可重複）")
+    parser.add_argument("--no-default-agents-md", action="store_true", help="新安裝時不建立預設 AGENTS.md")
     parser.add_argument("--json", action="store_true", help="以 JSON 格式輸出結果")
     return parser
 
@@ -316,6 +320,24 @@ def run_cli(
             )
             return 2
 
+    # 新安裝預設 AGENTS.md：僅 new 模式且檔案不存在時準備；升級、更新、修復不使用
+    default_agents_md: Optional[str] = None
+    agents_md_info: Optional[Dict[str, Any]] = None
+    if plan.get("effective_mode") == "new" and not args.no_default_agents_md and not (agents_home / "AGENTS.md").exists():
+        try:
+            interactive = (bool(args.apply) and not args.json and args.agents_routes is None
+                           and not args.agents_add_route and sys.stdin.isatty())
+            if interactive:
+                routes = prompt_routes(input, lambda msg: print(msg, file=sys.stderr))
+            else:
+                keep = None if args.agents_routes is None else args.agents_routes.split(",")
+                routes = resolve_routes(keep=keep, extra=args.agents_add_route)
+            default_agents_md = build_default_agents_md(routes)
+        except (ValueError, EOFError) as exc:
+            emit_json({"ok": False, "exit_code": 2, "error": f"預設 AGENTS.md 設定無效：{exc}（未做任何變更）"}, stream=sys.stderr)
+            return 2
+        agents_md_info = {"will_create": True, "path": str(agents_home / "AGENTS.md"), "routes": [n for n, _ in routes]}
+
     try:
         result = execute_apply(
             plan,
@@ -331,6 +353,7 @@ def run_cli(
             service_runner=service_runner,
             health_checker=health_checker,
             strict_permissions=bool(args.strict_permissions),
+            default_agents_md=default_agents_md,
         )
     except (OSError, PolicyViolationError) as exc:
         emit_json(
@@ -347,6 +370,8 @@ def run_cli(
             stream=sys.stderr,
         )
         return 1
+    if agents_md_info is not None:
+        result["default_agents_md"] = agents_md_info
     if result.get("ok") and args.hindsight_policy != "keep":
         if args.hindsight_policy == "enable":
             hs_res = enable_hindsight(agents_home, config_file=args.config_file, apply=bool(args.apply))
