@@ -448,7 +448,9 @@ class TestIsolatedHTTPE2E(unittest.TestCase):
             },
             token=self.token,
         )
-        self.assertLess(time.monotonic() - t0, 2.0)
+        # 「快速返回」指不被遠端長逾時卡住：最多等 retain 等待上限（預設 2.5 秒）就改排入佇列。
+        # Windows 連到未監聽的本機埠時 TCP 會重試約 2 秒才拒絕，故門檻對齊等待上限而非固定 2 秒。
+        self.assertLess(time.monotonic() - t0, 3.0)
         self.assertEqual(s2, 200)
         res2 = json.loads(b2)["result"]
         self.assertFalse(res2["isError"])

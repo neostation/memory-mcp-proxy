@@ -49,10 +49,14 @@ class TestInst05StopByPort(unittest.TestCase):
                             break
                     except OSError:
                         time.sleep(0.05)
+                # 實際監聽者：Windows 的虛擬環境 python.exe 為轉接程式，會另啟真正的直譯器，監聽者 PID 可能不是 proc.pid
+                listener = mgr._find_listening_pid_by_port(port)
+                self.assertIsNotNone(listener)
                 res = mgr.cmd_stop(home_dir=home, agents_home=agents, port=port, dry_run=False)
                 self.assertTrue(res["ok"], res)
-                self.assertEqual(res["stopped_pid"], proc.pid)
+                self.assertEqual(res["stopped_pid"], listener)
                 proc.wait(timeout=5)
+                self.assertIsNone(mgr._find_listening_pid_by_port(port), "停止後連接埠應已釋放")
             finally:
                 if proc.poll() is None:
                     proc.kill()

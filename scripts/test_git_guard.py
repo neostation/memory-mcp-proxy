@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parent.parent
 HOOK = ROOT / "hooks" / "git-guard" / "pre_commit.sh"
 
 
+@unittest.skipUnless(os.path.exists("/bin/sh"), "pre-commit 掛鉤以 POSIX sh 執行；本機無 /bin/sh（Windows 由 Git for Windows 內建 sh 執行，不在本測試範圍）")
 class GuardTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

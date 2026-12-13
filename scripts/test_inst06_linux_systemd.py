@@ -4,7 +4,7 @@ import sys
 import tempfile
 import types
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -111,7 +111,8 @@ class TestInst06LinuxSystemd(unittest.TestCase):
             self.assertTrue(any("disable" in c for c in calls))
 
     def test_unit_text_quotes_paths_and_uses_http_transport(self) -> None:
-        text = mgr.build_linux_unit_text(agents_home=Path("/h/a b%x/.agents"), port=49299, python_exe="/usr/bin/python3")
+        # unit 檔只在 Linux 產生；以 POSIX 路徑物件組路徑，Windows 上執行本測試也不會轉成反斜線
+        text = mgr.build_linux_unit_text(agents_home=PurePosixPath("/h/a b%x/.agents"), port=49299, python_exe="/usr/bin/python3")
         self.assertIn('"/h/a b%%x/.agents/scripts/memory_mcp_proxy.py" "--transport" "http" "--port" "49299"', text)
         self.assertIn("WorkingDirectory=/h/a b%%x/.agents\n", text)
 
