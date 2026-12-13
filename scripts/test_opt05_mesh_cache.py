@@ -34,6 +34,7 @@ class TestOpt05MeshCache(unittest.TestCase):
             local_fingerprint="OPT05TEST",
         )
 
+    @mock.patch("mesh.daemon._CACHE_RACY_WINDOW_NS", 0)  # 驗證快取命中本身；racy 時間窗另有專測（LINUX-01）
     def test_manifest_cache_skips_read_bytes_when_unchanged(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()

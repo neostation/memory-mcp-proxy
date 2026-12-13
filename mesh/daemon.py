@@ -115,6 +115,16 @@ def _cache_file_signature(st: os.stat_result) -> tuple[int, ...]:
     return identity if os.name == "nt" else identity + (st.st_ctime_ns,)
 
 
+# LINUX-01：檔案系統時間戳有刻度（Linux 一般約 1～10ms），刻度內同大小的改寫在簽章上看不出差異（即 racy git 問題）。
+# 修改時間距今不足此值的檔案先不寫入快取，下次重新讀取；只影響剛被改寫的檔案，成本是多讀一次。
+_CACHE_RACY_WINDOW_NS = 100_000_000
+
+
+def _cache_signature_settled(*stats: os.stat_result) -> bool:
+    now = time.time_ns()
+    return all(now - max(st.st_mtime_ns, st.st_ctime_ns) >= _CACHE_RACY_WINDOW_NS for st in stats)
+
+
 def _cache_now() -> float:
     return time.monotonic()
 
@@ -395,7 +405,9 @@ _durable_dirs_lock = threading.Lock()
 
 
 def _dir_identity(path: Path) -> tuple:
-    """目錄身分：路徑＋裝置號＋inode（macOS 另加建立時間），同一路徑刪除後重建會得到不同身分。"""
+    """目錄身分：路徑＋裝置號＋inode（macOS 另加建立時間），同一路徑刪除後重建會得到不同身分。
+    LINUX-01 已知限制：Linux 的 os.stat 沒有建立時間，且刪除後立即重建常重用同一 inode，
+    此時無法辨識重建、不會重做上層屏障。不改用 ctime（目錄每新增檔案就變，會使每次寫入都多一次 fsync）。"""
     st = os.stat(path)
     return (str(path), st.st_dev, st.st_ino, getattr(st, "st_birthtime", None))
 
@@ -1412,7 +1424,7 @@ class MeshDaemon:
                 sha = "" if secret else hashlib.sha256(_normalize_portable_bytes_for_sync(rel, raw)).hexdigest()[:16]
                 try:
                     stable_after_read = _cache_file_signature(fp.stat()) == signature
-                    if stable_after_read:
+                    if stable_after_read and _cache_signature_settled(st):
                         _shared_cache_put(_shared_manifest_cache, key, (signature, sha, secret), token)
                 except OSError:
                     stable_after_read = False
@@ -1667,9 +1679,12 @@ class MeshDaemon:
                                         continue
                                     base_before = _cache_file_signature(base_file.stat())
                                     previous_norm = _normalize_portable_bytes_for_sync(rel, base_file.read_bytes())
-                                if (previous_norm == norm and not base_file.is_symlink()
-                                    and _cache_file_signature(base_file.stat()) == base_before
-                                    and _cache_file_signature(local_path.stat()) == local_sig):
+                                base_st_now = None if base_file.is_symlink() else base_file.stat()
+                                local_st_now = local_path.stat()
+                                if (previous_norm == norm and base_st_now is not None
+                                    and _cache_file_signature(base_st_now) == base_before
+                                    and _cache_file_signature(local_st_now) == local_sig
+                                    and _cache_signature_settled(base_st_now, local_st_now)):
                                     _shared_cache_put(_shared_seed_cache, key,
                                                       (l_meta["sha256"], local_sig, base_before), token)
                             finally:
@@ -3085,6 +3100,13 @@ class MeshDaemon:
             # 在鎖內關閉：stop() 返回前埠已釋放，緊接著的 start() 不會因舊 socket 仍佔用而綁定失敗
             for owned in (sock, udp):
                 if owned:
+                    # LINUX-01：Linux 上由別的執行緒 close() 不會喚醒阻塞中的 accept()／recvfrom()，
+                    # 核心會保留監聽直到該呼叫逾時返回，緊接的 start() 便綁定失敗（Address already in use）。
+                    # 先 shutdown() 立即喚醒並停止監聽；macOS／Windows 對未連線 socket 可能回報錯誤，忽略即可。
+                    try:
+                        owned.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
                     try:
                         owned.close()
                     except OSError:

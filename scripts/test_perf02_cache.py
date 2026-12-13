@@ -2,6 +2,7 @@
 import os
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -16,6 +17,7 @@ def daemon(root):
 
 
 class TestPerf02Cache(unittest.TestCase):
+    @mock.patch("mesh.daemon._CACHE_RACY_WINDOW_NS", 0)  # 驗證快取命中本身；racy 時間窗另有專測（LINUX-01）
     def test_cache_is_shared_and_invalidated(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td); path = root/'AGENTS.md'; path.write_text('alpha\n')
@@ -52,6 +54,8 @@ class TestPerf02Cache(unittest.TestCase):
             a,b=daemon(root),daemon(root); manifest=a._get_local_portable_manifest()
             a._seed_identical_bases(manifest,manifest)
             base=a.sync_base_dir/'AGENTS.md'; self.assertTrue(base.exists())
+            # 剛寫入的檔案在 racy 時間窗內不進快取；等穩定後再走一次才建立快取
+            time.sleep(0.15); a._seed_identical_bases(manifest,manifest)
             with mock.patch.object(Path,'read_bytes',side_effect=AssertionError('cache should avoid reads')):
                 b._seed_identical_bases(manifest,manifest)
             base.unlink(); b._seed_identical_bases(manifest,manifest)
@@ -74,7 +78,26 @@ class TestPerf02Cache(unittest.TestCase):
             for t in threads:t.join()
             self.assertEqual(errors,[])
 
+    def test_racy_same_size_rewrite_is_not_masked_by_cache(self):
+        """LINUX-01：快取剛建立後，同一時間戳刻度內同大小改寫基準檔，下一次仍須偵測並修復（不得命中舊快取）。"""
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td); (root/'AGENTS.md').write_text('policy')
+            a=daemon(root); manifest=a._get_local_portable_manifest()
+            a._seed_identical_bases(manifest,manifest)
+            base=a.sync_base_dir/'AGENTS.md'
+            st=base.stat()
+            base.write_text('broken')
+            # 模擬時間戳刻度：把改寫後的時間戳設回與改寫前相同，大小與 inode 也相同
+            os.utime(base, ns=(st.st_atime_ns, st.st_mtime_ns))
+            a._seed_identical_bases(manifest,manifest)
+            self.assertEqual(base.read_text(),'policy')
+
+
 class TestPerf02Expiry(unittest.TestCase):
+    def setUp(self):
+        # 本類別驗證快取機制本身；racy 時間窗（LINUX-01）另有專門測試，這裡關閉以免剛寫入的檔案不進快取
+        p = mock.patch("mesh.daemon._CACHE_RACY_WINDOW_NS", 0); p.start(); self.addCleanup(p.stop)
+
     def test_ttl_and_root_invalidation(self):
         import mesh.daemon as mesh
         with tempfile.TemporaryDirectory() as td:
@@ -156,6 +179,10 @@ class TestPerf02Expiry(unittest.TestCase):
             finally: svc.close()
 
 class TestPerf02ConcurrentRegression(unittest.TestCase):
+    def setUp(self):
+        # 本類別驗證快取機制本身；racy 時間窗（LINUX-01）另有專門測試，這裡關閉以免剛寫入的檔案不進快取
+        p = mock.patch("mesh.daemon._CACHE_RACY_WINDOW_NS", 0); p.start(); self.addCleanup(p.stop)
+
     def test_older_read_never_overwrites_newer_even_after_eviction(self):
         import mesh.daemon as mesh
         mesh.invalidate_manifest_cache(); key=('root','file'); cache=mesh._shared_manifest_cache

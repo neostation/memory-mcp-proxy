@@ -20,7 +20,33 @@ def _pick_free_port() -> int:
 if not os.environ.get("MEMORY_MCP_PROXY_PORT", "").strip():
     os.environ["MEMORY_MCP_PROXY_PORT"] = str(_pick_free_port())
 
+# LINUX-01：部分測試為子行程自行組出全新環境變數（不繼承 os.environ），上面的設定帶不進去，
+# 子行程會回到預設 49210 而觸及本機正式服務。凡明確傳入 env 卻缺少該變數者，於此統一補上。
+import subprocess as _subprocess
+
+_orig_popen_init = _subprocess.Popen.__init__
+
+
+def _popen_init_with_port(self, *args, **kwargs):
+    env = kwargs.get("env")
+    if env is not None and "MEMORY_MCP_PROXY_PORT" not in env:
+        env = dict(env)
+        env["MEMORY_MCP_PROXY_PORT"] = os.environ["MEMORY_MCP_PROXY_PORT"]
+        kwargs["env"] = env
+    _orig_popen_init(self, *args, **kwargs)
+
+
+if not getattr(_subprocess.Popen.__init__, "_port_isolation", False):
+    _popen_init_with_port._port_isolation = True  # type: ignore[attr-defined]
+    _subprocess.Popen.__init__ = _popen_init_with_port  # type: ignore[method-assign]
+
 
 class TestPortIsolation(unittest.TestCase):
     def test_default_port_is_not_production(self) -> None:
         self.assertNotEqual(os.environ.get("MEMORY_MCP_PROXY_PORT"), "49210")
+
+    def test_explicit_env_subprocess_inherits_fake_port(self) -> None:
+        import sys
+        out = _subprocess.run([sys.executable, "-c", "import os;print(os.environ.get('MEMORY_MCP_PROXY_PORT',''))"],
+                              env={"PATH": os.environ.get("PATH", "")}, capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(out, os.environ["MEMORY_MCP_PROXY_PORT"])

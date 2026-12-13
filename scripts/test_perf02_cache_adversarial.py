@@ -20,6 +20,10 @@ from mesh.daemon import MeshDaemon
 
 
 class TestPerf02CacheAdversarial(unittest.TestCase):
+    def setUp(self):
+        # 本類別驗證快取機制本身；racy 時間窗（LINUX-01）另有專門測試，這裡關閉以免剛寫入的檔案不進快取
+        p = unittest.mock.patch("mesh.daemon._CACHE_RACY_WINDOW_NS", 0); p.start(); self.addCleanup(p.stop)
+
     def _make_daemon(self, root: Path, *, fp: str = "PERF02ADV") -> MeshDaemon:
         sec_dir = root / "security"
         mem_dir = root / "memory"
