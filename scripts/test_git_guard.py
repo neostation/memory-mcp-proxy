@@ -1,5 +1,6 @@
 """git-guard 提交守門測試：全部在暫存 repo 與暫存 HOME 內執行，不碰真實 ~/.agents。"""
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -7,9 +8,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 HOOK = ROOT / "hooks" / "git-guard" / "pre_commit.sh"
+# POSIX 用 /bin/sh；Windows 用 PATH 上的 sh（Git for Windows／scoop 提供，與 git 執行掛鉤所用相同）
+SH = "/bin/sh" if os.path.exists("/bin/sh") else shutil.which("sh")
 
 
-@unittest.skipUnless(os.path.exists("/bin/sh"), "pre-commit 掛鉤以 POSIX sh 執行；本機無 /bin/sh（Windows 由 Git for Windows 內建 sh 執行，不在本測試範圍）")
+@unittest.skipUnless(SH, "pre-commit 掛鉤以 POSIX sh 執行；本機找不到 sh")
 class GuardTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -35,7 +38,7 @@ class GuardTest(unittest.TestCase):
         self.g("add", "-f", name)
 
     def run_hook(self):
-        return subprocess.run(["sh", str(HOOK)], cwd=self.repo, env=self.env, capture_output=True, text=True)
+        return subprocess.run([SH, str(HOOK)], cwd=self.repo, env=self.env, capture_output=True, text=True)
 
     def test_clean_commit_passes(self):
         self.stage("a.py", "print('hi')\n")
@@ -96,8 +99,9 @@ class GuardTest(unittest.TestCase):
         local.chmod(0o755)
         self.stage("a.py", "x=1\n")
         self.assertEqual(self.run_hook().returncode, 7)
-        env = {**self.env, "PATH": "/nonexistent"}
-        r = subprocess.run(["/bin/sh", str(HOOK)], cwd=self.repo, env=env, capture_output=True, text=True)
+        # 無任何直譯器：PATH 之外也要遮蔽 uv 自管直譯器的位置（Windows 的 LOCALAPPDATA／APPDATA 下真實存在）
+        env = {**self.env, "PATH": "/nonexistent", "LOCALAPPDATA": "/nonexistent", "APPDATA": "/nonexistent"}
+        r = subprocess.run([SH, str(HOOK)], cwd=self.repo, env=env, capture_output=True, text=True)
         self.assertEqual(r.returncode, 1)
 
     def test_broken_python3_uses_uv_allows_clean_and_blocks_leak(self):
@@ -114,11 +118,11 @@ class GuardTest(unittest.TestCase):
         env = {**self.env, "PATH": f"{fake_bin}:/usr/bin:/bin"}
 
         self.stage("clean.py", "print('ok')\n")
-        r_clean = subprocess.run(["/bin/sh", str(HOOK)], cwd=self.repo, env=env, capture_output=True, text=True)
+        r_clean = subprocess.run([SH, str(HOOK)], cwd=self.repo, env=env, capture_output=True, text=True)
         self.assertEqual(r_clean.returncode, 0, r_clean.stdout + r_clean.stderr)
 
         self.stage(".env", "SECRET=123\n")
-        r_leak = subprocess.run(["/bin/sh", str(HOOK)], cwd=self.repo, env=env, capture_output=True, text=True)
+        r_leak = subprocess.run([SH, str(HOOK)], cwd=self.repo, env=env, capture_output=True, text=True)
         self.assertEqual(r_leak.returncode, 1, r_leak.stdout + r_leak.stderr)
 
     def test_broken_uv_falls_back_to_working_python(self):
@@ -134,10 +138,10 @@ class GuardTest(unittest.TestCase):
         good_py.chmod(0o755)
         env = {**self.env, "PATH": f"{fake_bin}:/usr/bin:/bin"}
         self.stage("clean.py", "print('ok')\n")
-        r = subprocess.run(["/bin/sh", str(HOOK)], cwd=self.repo, env=env, capture_output=True, text=True)
+        r = subprocess.run([SH, str(HOOK)], cwd=self.repo, env=env, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.stage(".env", "SECRET=123\n")
-        r = subprocess.run(["/bin/sh", str(HOOK)], cwd=self.repo, env=env, capture_output=True, text=True)
+        r = subprocess.run([SH, str(HOOK)], cwd=self.repo, env=env, capture_output=True, text=True)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
 
     def test_broken_uv_and_python3_uses_uv_managed_python_dir(self):
@@ -155,10 +159,10 @@ class GuardTest(unittest.TestCase):
         py.chmod(0o755)
         env = {**self.env, "PATH": f"{fake_bin}:/usr/bin:/bin", "LOCALAPPDATA": str(self.home / "LocalAppData")}
         self.stage("clean.py", "print('ok')\n")
-        r = subprocess.run(["/bin/sh", str(HOOK)], cwd=self.repo, env=env, capture_output=True, text=True)
+        r = subprocess.run([SH, str(HOOK)], cwd=self.repo, env=env, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.stage(".env", "SECRET=123\n")
-        r = subprocess.run(["/bin/sh", str(HOOK)], cwd=self.repo, env=env, capture_output=True, text=True)
+        r = subprocess.run([SH, str(HOOK)], cwd=self.repo, env=env, capture_output=True, text=True)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
 
     def test_broken_uv_and_no_python_fails_closed(self):
@@ -168,9 +172,9 @@ class GuardTest(unittest.TestCase):
         bad_uv = fake_bin / "uv"
         bad_uv.write_text("#!/bin/sh\nexit 2\n")
         bad_uv.chmod(0o755)
-        env = {**self.env, "PATH": str(fake_bin)}
+        env = {**self.env, "PATH": str(fake_bin), "LOCALAPPDATA": "/nonexistent", "APPDATA": "/nonexistent"}
         self.stage("clean.py", "print('ok')\n")
-        r = subprocess.run(["/bin/sh", str(HOOK)], cwd=self.repo, env=env, capture_output=True, text=True)
+        r = subprocess.run([SH, str(HOOK)], cwd=self.repo, env=env, capture_output=True, text=True)
         self.assertNotEqual(r.returncode, 0)
 
     def test_missing_uv_and_broken_python_fails_closed(self):
@@ -180,10 +184,10 @@ class GuardTest(unittest.TestCase):
         bad_py = fake_bin / "python3"
         bad_py.write_text("#!/bin/sh\nexit 127\n")
         bad_py.chmod(0o755)
-        env = {**self.env, "PATH": str(fake_bin)}
+        env = {**self.env, "PATH": str(fake_bin), "LOCALAPPDATA": "/nonexistent", "APPDATA": "/nonexistent"}
 
         self.stage("a.py", "x = 1\n")
-        r = subprocess.run(["/bin/sh", str(HOOK)], cwd=self.repo, env=env, capture_output=True, text=True)
+        r = subprocess.run([SH, str(HOOK)], cwd=self.repo, env=env, capture_output=True, text=True)
         self.assertEqual(r.returncode, 1)
         self.assertIn("找不到可用的 uv 或 python", r.stderr)
 
