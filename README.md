@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.png" alt="memory-mcp-proxy 標誌" width="160"></p>
+
 # memory-mcp-proxy
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
