@@ -43,10 +43,10 @@ _HEADER = """# AGENTS.md - Unified Agent Master Policy
 
 ## 1. Global Core Policy
 
-- [LANG] Always respond in Traditional Chinese.
+- [LANG] Always respond in the user's language (default: Traditional Chinese).
 - [GOAL] Outputs must be actionable, verifiable, and reversible. Every change must be small, verified, and accompanied by rollback instructions.
 - [PRIORITY] Hierarchy of instructions: User instant instructions > Global policy (`~/.agents/AGENTS.md`) > Project policy (Project `AGENTS.md`) > Local deep policy.
-- [CODE] Reuse existing codebase conventions and naming; make the smallest necessary change; write code comments and documentation in Traditional Chinese.
+- [CODE] Reuse existing codebase conventions and naming; make the smallest necessary change; write code comments and documentation in the project's established language.
 - [DOC] Scripts and configurations must clearly document prerequisites, inputs/outputs, failure handling, verification steps, and rollback plans.
 - [TEST] After every modification, run the smallest relevant lint, unit test, build, or configuration validation. Report execution results and uncovered risks.
 - [RELEASE] Prior to task completion or release: summarize executed commands, outcome summary, remaining risks, and clear next steps.
@@ -58,18 +58,19 @@ _HEADER = """# AGENTS.md - Unified Agent Master Policy
 
 ## 2. Remote Connection & Database Security
 
-- [DB_ZERO_LEAKAGE] Database queries and operations must exclusively invoke the security query agent configured in `~/.agents/conf/local_paths.json` (`db_query_agent`, default `~/.config/agents_db/query_agent.sh`) with `<target> "<SQL>"`:
+- [REMOTE_ACCESS] Connect to remote hosts only through the user's established, key-based method; never embed passwords or private keys in commands, scripts, or chat.
+- [DB_ZERO_LEAKAGE] Database queries and operations must read credentials from a protected configuration or secret manager, never from the command line or chat:
   - Never concatenate plaintext usernames, passwords, or tokens in terminal commands.
   - Default mode is strictly read-only (`SELECT`, `SHOW`, `DESCRIBE`, `EXPLAIN`).
-  - Write operations require explicit user request or authorization and must pass the `--allow-write` flag. Destructive queries (`DELETE`, `DROP`, `TRUNCATE`) require preview verification.
+  - Write operations require explicit user request or authorization and must be explicitly confirmed. Destructive queries (`DELETE`, `DROP`, `TRUNCATE`) require preview verification.
 
 ---
 
 ## 3. Unified Memory MCP Proxy (`memory-mcp-proxy`) & Cross-Device Sync
 
-- [MEMORY_MCP_PRIMARY] All Agents (Antigravity, Codex, Claude Code, Gemini CLI, and Subagents) must use the local `memory-mcp-proxy` service (`http://127.0.0.1:49210/mcp`, zero host `PreToolUse` hooks required) for memory, project scaffolding, `.agentignore` filtering, and cross-device P2P sync:
+- [MEMORY_MCP_PRIMARY] All Agents (Claude Code, Codex, Antigravity, Gemini CLI, and Subagents) must use the local `memory-mcp-proxy` service (`http://127.0.0.1:49210/mcp`, zero host `PreToolUse` hooks required) for memory, project scaffolding, `.agentignore` filtering, and cross-device P2P sync:
   - Read: `memory_recall` (FTS5 local-first `~/.agents/memory/memory.db` + optional remote Hindsight) and `memory_reflect`.
-  - Write: `memory_retain` (Layer 1 privacy & `.agentignore` gate + atomic SQLite journal commit + Layer 2 Hindsight offline outbox). If invoking CLI fallback, use `~/.agents/scripts/memory_gateway_hub.py`, which transparently forwards to `memory_mcp_proxy`.
+  - Write: `memory_retain` (Layer 1 privacy & `.agentignore` gate + atomic SQLite journal commit + Layer 2 Hindsight offline outbox).
   - Sync: `memory_sync` (single-sided immediate P2P trigger).
   - Project Scaffolding (Zero Hook): Before coding in a new project directory lacking `init.sh`, `init.py`, `feature_list.json`, or `progress.md`, run `project_health` / `project_scaffold` via `memory-mcp-proxy` instead of legacy shell hooks.
   - Security Filter: Use `agentignore_check` to validate paths against global `~/.agents/agentignore` and project `.agentignore` (supports `!` whitelist).
@@ -78,14 +79,14 @@ _HEADER = """# AGENTS.md - Unified Agent Master Policy
   - 「記住：…」 / 「幫我記住…」 -> call `memory_retain` immediately and output the receipt.
   - 「查記憶：…」 / 「之前記過…」 -> call `memory_recall` (or `memory_reflect` for synthesis).
   - 「記憶同步」 / 「記憶同步 <群組>」 -> call `memory_sync` immediately (single-sided; peer stays passive).
-- [MEMORY_STRICT_OVERRIDE] **PROHIBITED PATTERNS:** Never write durable memories as `.md` files or Obsidian notes (the agent's own memory is `memory_retain`), and **never call raw `hindsight-memory` `retain`, `sync_retain`, or `delete_*` directly** (enforced by local ACL veto on `memory-mcp-proxy`). **Exception (host built-in memory):** an agent's own CLI or Desktop app may read and write the standalone memory files that the app itself manages in its own directory. This is the app's native mechanism, not a substitute for `memory_retain`: facts the user wants kept across agents and devices still go through `memory_retain`; never write such files into the project tree, `~/.agents/`, or an Obsidian vault.
+- [MEMORY_STRICT_OVERRIDE] **PROHIBITED PATTERNS:** Never write durable memories as `.md` files or external note-app notes (e.g. Obsidian) (the agent's own memory is `memory_retain`), and **never call raw `hindsight-memory` `retain`, `sync_retain`, or `delete_*` directly** (enforced by local ACL veto on `memory-mcp-proxy`). **Exception (host built-in memory):** an agent's own CLI or Desktop app may read and write the standalone memory files that the app itself manages in its own directory. This is the app's native mechanism, not a substitute for `memory_retain`: facts the user wants kept across agents and devices still go through `memory_retain`; never write such files into the project tree, `~/.agents/`, or an Obsidian vault.
 - [RECEIPT_FORMAT] After durable memory submission, output the exact transparent Memory Gateway Receipt in a ```text code block:
 ```text
 🧠 [Memory Gateway Receipt]
 ├─ 💾 Layer 1 (Machine Core) : 成功寫入（<檔案路徑與本機驗證狀態>）
 └─ 🌐 Layer 2 (Hindsight Index): 同步成功（操作 ID: <operation_id>，範疇: <scope>）
 ```
-- [MEMORY_SYNC_TRIGGER] **Pre-Authorized Single-Sided Sync:** When the user says「記憶同步」,「記憶同步 <群組名>」, or「接收記憶同步」, immediately call the `memory_sync` MCP tool (or CLI shim `sync_agents.py --apply --wait --timeout 120`, adding `--key <群組名>` if specified) without asking for secondary confirmation. Peer devices keep passive UDP `49200` / TCP `49201` listeners and background auto-sync running automatically. Local secrets (`conf/*.key`, `conf/local_paths.json`, `security/mcp_proxy.token`) are strictly isolated per device. Always report group, synced peers, counts, and any `.sync-conflict` files.
+- [MEMORY_SYNC_TRIGGER] **Pre-Authorized Single-Sided Sync:** When the user says「記憶同步」,「記憶同步 <群組名>」, or「接收記憶同步」, immediately call the `memory_sync` MCP tool (passing the group name if specified) without asking for secondary confirmation. Peer devices keep passive UDP `49200` / TCP `49201` listeners and background auto-sync running automatically. Local secrets (`conf/*.key`, `security/mcp_proxy.token`) are strictly isolated per device. Always report group, synced peers, counts, and any `.sync-conflict` files.
 
 ---
 

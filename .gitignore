@@ -70,3 +70,9 @@ docs/
 installer/docs/diff-report.md
 installer/docs/open-questions.md
 installer/docs/windows-test-report-*.md
+
+# 個人骨架與進度檔（project_scaffold 產生），僅留本機
+feature_list.json
+progress.md
+init.sh
+init.py

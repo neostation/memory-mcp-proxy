@@ -1,11 +1,20 @@
 # memory-mcp-proxy
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)
+![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg)
+![MCP](https://img.shields.io/badge/MCP-server-8A2BE2.svg)
+
+正體中文 | [English](README.en.md)
+
 **讓多個 AI 程式助理共用同一份本機記憶，並在你自己的多台電腦之間點對點加密同步。**
 
-memory-mcp-proxy 是在本機執行的 [MCP](https://modelcontextprotocol.io/) 服務。Claude Code、Codex、Gemini CLI、Antigravity 等助理都連到它來讀寫記憶；記憶再由它在你的設備之間直接同步，不經過雲端。
+memory-mcp-proxy 是在本機執行的 [MCP](https://modelcontextprotocol.io/) 服務。Claude Code、Codex、Antigravity 等助理都連到它來讀寫記憶；記憶再由它在你的設備之間直接同步，不經過雲端。
 
 - 平台：macOS、Windows、Linux
 - 需求：Python 3.11 以上，建議安裝 [uv](https://docs.astral.sh/uv/)
+
+![架構圖](assets/architecture.svg)
 
 ## 功能
 
@@ -13,7 +22,7 @@ memory-mcp-proxy 是在本機執行的 [MCP](https://modelcontextprotocol.io/) �
 - **多設備同步**：同群組設備在區域網路自動探索、AES-GCM 加密傳輸、三方合併，衝突時保留副本不覆蓋。
 - **安全**：只接受本機連線並需權杖；新設備須人工核對指紋才會被信任。
 - **安裝引導**：預設只預覽，套用前自動備份並產生還原腳本，失敗自動回滾；自動設定各 AI 助理的 MCP 連線。
-- **遠端 Hindsight（選用）**：可另外接上遠端記憶服務。
+- **遠端 Hindsight（選用）**：可接上自架或雲端的 [Hindsight](https://github.com/hindsightai/hindsight) 記憶服務，跨網路共用記憶；不用也能完整使用。
 
 ## 安裝
 
@@ -36,11 +45,17 @@ memory-mcp-proxy 是在本機執行的 [MCP](https://modelcontextprotocol.io/) �
 
 `auto` 會自動判斷要新安裝、升級、更新或修復。新安裝時會詢問並建立預設的 `~/.agents/AGENTS.md`（已存在則不動）。
 
+### 資料位置
+
+所有程式、記憶與設定都放在 `~/.agents/`（Windows 為 `%USERPROFILE%\.agents\`）；服務以 macOS LaunchAgent、Windows 排程工作或 Linux systemd 使用者服務常駐，名稱為 `com.agents.memory-mcp-proxy`（Windows：`AgentsMemoryMcpProxy`）。
+
 ### 還原
 
 每次套用都會在 `~/.agents/backups/installer-<版本>-<時間>/` 留下備份，執行其中的 `restore.sh`（Windows 為 `restore.ps1`）即可還原。
 
 ## 連接遠端 Hindsight（選用）
+
+[Hindsight](https://github.com/hindsightai/hindsight) 是另一個開源（MIT）的 AI 代理記憶服務，可自行架設（Docker）或使用其雲端版本。**不需要時可略過本節**，本服務預設以純本機模式運作；啟用後，記憶會同時寫入 Hindsight，離線時先排入佇列，恢復連線後補送。本安裝程式只設定連線，不會安裝 Hindsight 本身。
 
 ```sh
 ./install.sh hindsight --hindsight-action setup --apply
@@ -68,3 +83,17 @@ memory-mcp-proxy 是在本機執行的 [MCP](https://modelcontextprotocol.io/) �
 | `project_health` / `project_scaffold` | 檢查並建立專案骨架 |
 
 服務位址：`http://127.0.0.1:49210/mcp`
+
+## 安全與隱私
+
+- 服務只接受本機連線，並需要權杖；記憶不會上傳到任何雲端（除非你自行啟用 Hindsight）。
+- 寫入前攔截疑似密鑰與受 `.agentignore` 保護的內容；本機金鑰、權杖與路徑設定一律不同步。
+- 漏洞回報方式見 [SECURITY.md](SECURITY.md)。
+
+## 開發
+
+開發環境、測試與規範（含多個 AI 代理並行開發的做法）見 [AGENTS.md](AGENTS.md)；參與方式見 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+## 授權
+
+[MIT](LICENSE)

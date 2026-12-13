@@ -165,13 +165,13 @@ def build_release(*, repo_root: Path, commit_ref: str, out_dir: Path) -> Dict[st
                 if _match(sub, BUNDLE_PREFIXES):
                     _write(bundle / sub, data, exe)
         (bundle / "LICENSE").write_bytes(files["LICENSE"][0])
+        _scan_or_fail(bundle, "安裝引導包")  # payload 由 build_payload 以自身根目錄另行掃描
         build_payload(repo_root=repo, commit_ref=commit, output_dir=bundle / "payload", version=version)
         sums = []
         for p in sorted(bundle.rglob("*")):
             if p.is_file():
                 sums.append(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  ./{p.relative_to(bundle).as_posix()}")
         (bundle / "SHA256SUMS.inner").write_text("\n".join(sums) + "\n", encoding="utf-8")
-        _scan_or_fail(bundle, "安裝引導包")
         zip_path = stage / f"{name}.zip"
         _zip_dir(bundle, zip_path, name)
         digest = hashlib.sha256(zip_path.read_bytes()).hexdigest()

@@ -30,7 +30,8 @@ class TestDefaultAgentsTemplate(unittest.TestCase):
     def test_template_excludes_removed_policies_and_device_specifics(self) -> None:
         text = build_default_agents_md()
         for banned in ("[3C]", "[SSH_SCRIPTS]", "home_automation_expert", "Herdr", "herdr", "## 8.",
-                       "HC_TERMINAL_ID", "handoff.md", "login_", "ssh_key", "/Users/", "C:\\Users", "Local Device Paths"):
+                       "HC_TERMINAL_ID", "handoff.md", "login_", "ssh_key", "/Users/", "C:\\Users", "Local Device Paths",
+                       "query_agent", "local_paths", "memory_gateway_hub", "sync_agents.py", "--allow-write"):
             self.assertNotIn(banned, text, banned)
         for section in range(1, 8):
             self.assertIn(f"## {section}.", text)
