@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 870 380" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="14">
+  <style>
+    .box{fill:#f6f8fa;stroke:#57606a;stroke-width:1.5}
+    .core{fill:#ddf4ff;stroke:#0969da;stroke-width:2}
+    .peer{fill:#dafbe1;stroke:#1a7f37;stroke-width:1.5}
+    .opt{fill:#fff8c5;stroke:#9a6700;stroke-width:1.5;stroke-dasharray:5 4}
+    .t{fill:#1f2328}
+    .s{fill:#57606a;font-size:12}
+    .ln{stroke:#57606a;stroke-width:1.5;fill:none;marker-end:url(#a)}
+    .p2p{stroke:#1a7f37;stroke-width:2;fill:none;marker-end:url(#g);marker-start:url(#gs)}
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#57606a"/></marker>
+    <marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#1a7f37"/></marker>
+    <marker id="gs" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M10 0L0 5L10 10z" fill="#1a7f37"/></marker>
+  </defs>
+  <rect x="0" y="0" width="870" height="380" rx="12" fill="#ffffff"/>
+
+  <text x="20" y="28" class="t" font-weight="600">This computer</text>
+  <rect x="20" y="64" width="150" height="40" rx="8" class="box"/><text x="95" y="89" text-anchor="middle" class="t">Claude Code</text>
+  <rect x="20" y="125" width="150" height="40" rx="8" class="box"/><text x="95" y="150" text-anchor="middle" class="t">Codex</text>
+  <rect x="20" y="186" width="150" height="40" rx="8" class="box"/><text x="95" y="211" text-anchor="middle" class="t">Antigravity</text>
+
+  <path d="M170 84 L268 132" class="ln"/><path d="M170 145 L268 145" class="ln"/><path d="M170 206 L268 158" class="ln"/>
+  <text x="20" y="266" class="s">MCP: 127.0.0.1:49210</text><text x="20" y="284" class="s">Local only · token auth</text>
+
+  <rect x="272" y="80" width="230" height="130" rx="10" class="core"/>
+  <text x="387" y="108" text-anchor="middle" class="t" font-weight="600">memory-mcp-proxy</text>
+  <text x="387" y="134" text-anchor="middle" class="s">Privacy gate, .agentignore</text>
+  <text x="387" y="156" text-anchor="middle" class="s">Local full-text memory</text>
+  <text x="387" y="178" text-anchor="middle" class="s">Syncs policies and skills</text>
+
+  <rect x="272" y="300" width="230" height="56" rx="10" class="opt"/>
+  <text x="387" y="324" text-anchor="middle" class="t">Remote Hindsight (optional)</text>
+  <text x="387" y="344" text-anchor="middle" class="s">Queued while offline</text>
+  <path d="M387 210 L387 296" class="ln"/>
+
+  <path d="M502 145 L640 145" class="p2p"/>
+  <text x="571" y="132" text-anchor="middle" class="s">P2P sync</text>
+  <text x="571" y="166" text-anchor="middle" class="s">AES-GCM</text>
+
+  <text x="645" y="28" class="t" font-weight="600">Your other computers</text>
+  <rect x="645" y="60" width="195" height="56" rx="10" class="peer"/>
+  <text x="742" y="84" text-anchor="middle" class="t">memory-mcp-proxy</text><text x="742" y="104" text-anchor="middle" class="s">Laptop</text>
+  <rect x="645" y="128" width="195" height="56" rx="10" class="peer"/>
+  <text x="742" y="152" text-anchor="middle" class="t">memory-mcp-proxy</text><text x="742" y="172" text-anchor="middle" class="s">Desktop</text>
+  <rect x="645" y="196" width="195" height="56" rx="10" class="peer"/>
+  <text x="742" y="220" text-anchor="middle" class="t">memory-mcp-proxy</text><text x="742" y="240" text-anchor="middle" class="s">Work PC</text>
+  <text x="742" y="280" text-anchor="middle" class="s">Trusted after fingerprint check</text>
+</svg>

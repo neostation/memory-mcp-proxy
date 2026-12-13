@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/banner.png" alt="memory-mcp-proxy: shared local memory for AI coding assistants" width="100%"></p>
+<p align="center"><img src="assets/banner.en.png" alt="memory-mcp-proxy: shared local memory for AI coding assistants" width="100%"></p>
 
 # memory-mcp-proxy
 
@@ -18,9 +18,8 @@ memory-mcp-proxy is a local [MCP](https://modelcontextprotocol.io/) server. Clau
 
 > The installer prompts and most documentation are in Traditional Chinese. Commands and options are the same in every language.
 
-![Architecture](assets/architecture.svg)
+![Architecture](assets/architecture.en.svg)
 
-*(The diagram labels are in Chinese: assistants on this computer connect over MCP to the local proxy, which syncs peer-to-peer with your other computers and can optionally forward to a remote Hindsight server.)*
 
 ## Features
 
