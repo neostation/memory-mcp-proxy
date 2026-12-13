@@ -64,3 +64,9 @@ venv/
 
 # 放在 !*.md 之後，確保交接檔仍被忽略
 docs/handoff.md
+
+# 內部開發流程文件（任務表、簡報、審查與測試報告）僅留本機，不納入版本控制、不公開
+docs/
+installer/docs/diff-report.md
+installer/docs/open-questions.md
+installer/docs/windows-test-report-*.md
