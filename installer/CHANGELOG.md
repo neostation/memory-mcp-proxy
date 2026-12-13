@@ -5,6 +5,10 @@
 ### 新增
 - 新安裝提供預設全域 `AGENTS.md`：僅在 `new` 模式且檔案不存在時建立，納入交易可回滾；升級、更新、修復不使用。
 - 互動終端機可引導式增減子代理路由；非互動以 `--agents-routes`、`--agents-add-route`、`--no-default-agents-md` 指定。
+- `hindsight --hindsight-action setup`：引導式設定 Hindsight 連線（連線方式、網址、共用 bank、驗證方式），金鑰不回顯、預覽遮蔽、寫入前備份並保留既有欄位，權限 600。
+
+### 修正
+- `hindsight init` 範本改為 Proxy 實際讀取的欄位：網址佔位符 `{bank_id}`、驗證放在 `auth.mcp_bearer_token`（原 `transport.api_key` 未被讀取）。
 
 ## 1.3.0 (2026-12-06)
 

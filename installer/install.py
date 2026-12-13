@@ -53,6 +53,8 @@ from memory_installer.hindsight import (  # noqa: E402
     enable_hindsight,
     init_hindsight_config,
     inspect_hindsight_status,
+    prompt_hindsight_config,
+    setup_hindsight,
 )
 from memory_installer.shim import execute_shim  # noqa: E402
 from memory_installer.trigger import execute_trigger  # noqa: E402
@@ -75,6 +77,35 @@ def _python_has_cryptography(python_exe: Path) -> bool:
         return proc.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+def _run_hindsight_setup(args: argparse.Namespace, agents_home: Path) -> Dict[str, Any]:
+    """引導式設定 Hindsight 連線：需互動終端機與 --apply；問答輸出到 stderr，金鑰以不回顯方式輸入。"""
+    if not args.apply:
+        return {
+            "ok": True, "mode": "hindsight", "action": "setup", "dry_run": True, "applied": False,
+            "note": "加上 --apply 後會依序詢問：連線方式（mcp／rest）、端點網址、共用 bank、驗證方式與金鑰（不回顯），預覽確認後才寫入 conf/hindsight.json",
+        }
+    if args.json or not sys.stdin.isatty():
+        return {
+            "ok": False, "mode": "hindsight", "action": "setup", "applied": False,
+            "error": "引導式設定需要互動終端機；非互動環境請改用 --hindsight-action enable --config-file <設定檔>",
+        }
+    import getpass
+    import time
+    cfg_path = agents_home / "conf" / "hindsight.json"
+    existing: Optional[Dict[str, Any]] = None
+    if cfg_path.is_file():
+        try:
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+            existing = loaded if isinstance(loaded, dict) else None
+        except (OSError, ValueError):
+            existing = None
+    cfg = prompt_hindsight_config(input, getpass.getpass, lambda msg: print(msg, file=sys.stderr), existing)
+    if cfg is None:
+        return {"ok": True, "mode": "hindsight", "action": "setup", "applied": False, "cancelled": True}
+    backup_dir = agents_home / "backups" / f"hindsight-setup-{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}Z"
+    return {"mode": "hindsight", **setup_hindsight(agents_home, cfg, apply=True, backup_dir=backup_dir if cfg_path.exists() else None)}
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -109,7 +140,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--remove", action="store_true", help="移除捷徑或觸發區塊")
     parser.add_argument("--replace-shim", action="store_true", help="若捷徑目標已有其他檔案，先備份原檔再取代")
     parser.add_argument("--platform", dest="platform_override", choices=("auto", "posix", "win32"), default="auto", help="指定目標平台（shim 測試用）")
-    parser.add_argument("--hindsight-action", choices=("status", "init", "enable", "disable", "check"), default="status", help="hindsight 模式子動作")
+    parser.add_argument("--hindsight-action", choices=("status", "init", "setup", "enable", "disable", "check"), default="status", help="hindsight 模式子動作（setup：引導式設定連線）")
     parser.add_argument("--config-file", type=Path, default=None, help="hindsight enable 匯入之設定檔路徑")
     parser.add_argument("--hindsight", dest="hindsight_policy", choices=("keep", "enable", "disable"), default="keep", help="安裝/升級時 Hindsight 模式政策（預設 keep）")
     parser.add_argument("--strict-permissions", action="store_true", default=False, help="嚴格權限模式：僅在明確指定時收緊含 token 之設定檔權限（預設只警告）")
@@ -159,6 +190,8 @@ def run_cli(
             hs_res = {"ok": True, "mode": "hindsight", "action": "status", **inspect_hindsight_status(agents_home)}
         elif act == "init":
             hs_res = {"mode": "hindsight", **init_hindsight_config(agents_home, apply=bool(args.apply))}
+        elif act == "setup":
+            hs_res = _run_hindsight_setup(args, agents_home)
         elif act == "enable":
             hs_res = {"mode": "hindsight", **enable_hindsight(agents_home, config_file=args.config_file, apply=bool(args.apply))}
         elif act == "disable":

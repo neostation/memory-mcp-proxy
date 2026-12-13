@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 from urllib.parse import urlparse
 
 from .fs_ops import atomic_write_bytes
@@ -18,17 +19,24 @@ def _tighten_file_permissions(path: Path) -> None:
         os.chmod(path, 0o600)
 
 
+# 欄位與 Proxy（memory/hindsight_client）實際讀取的一致：transport.default_bank_url_template 以 {bank_id} 為佔位，
+# 驗證放在 auth（mcp_bearer_token 或 Cloudflare Access 的 cf_access_client_id／cf_access_client_secret），bank 放在 banks.shared
 TEMPLATE_CONFIG: dict[str, Any] = {
     "enabled": False,
     "transport": {
         "api_mode": "mcp",
-        "default_bank_url_template": "https://example.com/bank/{bank}",
-        "api_key": "",
+        "default_bank_url_template": "https://example.com/mcp/{bank_id}/",
+    },
+    "auth": {
+        "mcp_bearer_token": "",
     },
     "banks": {
-        "default": "shared",
+        "shared": "shared",
     },
 }
+
+_SECRET_AUTH_KEYS = ("mcp_bearer_token", "cf_access_client_secret")
+_BANK_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
 
 def _is_valid_url(url: str) -> bool:
@@ -242,4 +250,132 @@ def enable_hindsight(
     out: dict[str, Any] = {"ok": True, "action": "enable", "applied": True, "mode": "remote"}
     if config_file is not None:
         out["note"] = "已套用設定；請留意來源設定檔仍保留於原處"
+    return out
+
+
+def _mask(value: str) -> str:
+    """預覽用遮蔽：只顯示是否已設定與長度，不顯示任何字元。"""
+    return f"（已設定，{len(value)} 字元）" if value else "（未設定）"
+
+
+def prompt_hindsight_config(
+    input_fn: Callable[[str], str],
+    secret_fn: Callable[[str], str],
+    print_fn: Callable[[str], None],
+    existing: Optional[dict[str, Any]] = None,
+) -> Optional[dict[str, Any]]:
+    """引導式建立 Hindsight 連線設定；金鑰以 secret_fn（不回顯）輸入。回傳設定，使用者取消時回傳 None。
+    既有設定中的其他欄位（如 banks.agent_map、project_map、recall 等）會原樣保留。"""
+    cfg: dict[str, Any] = json.loads(json.dumps(existing)) if isinstance(existing, dict) else {}
+    transport = dict(cfg.get("transport") or {}) if isinstance(cfg.get("transport"), dict) else {}
+    auth = dict(cfg.get("auth") or {}) if isinstance(cfg.get("auth"), dict) else {}
+    banks = dict(cfg.get("banks") or {}) if isinstance(cfg.get("banks"), dict) else {}
+
+    def ask(prompt: str, default: str = "") -> str:
+        suffix = f"［{default}］" if default else ""
+        raw = input_fn(f"{prompt}{suffix}：").strip()
+        return raw or default
+
+    print_fn("Hindsight 遠端記憶連線設定（直接 Enter 採用［］內的值；輸入 q 取消）")
+    while True:
+        mode = ask("1) 連線方式：mcp（MCP 端點）或 rest（REST API）", str(transport.get("api_mode") or "mcp")).lower()
+        if mode == "q":
+            return None
+        if mode in ("mcp", "rest"):
+            break
+        print_fn("  請輸入 mcp 或 rest")
+    transport["api_mode"] = mode
+    if mode == "mcp":
+        prompt_url, key, cur = ("2) bank 端點網址（以 {bank_id} 代表 bank 名稱，例如 https://hs.example.net/mcp/{bank_id}/）",
+                                "default_bank_url_template", str(transport.get("default_bank_url_template") or ""))
+    else:
+        prompt_url, key, cur = ("2) REST API 基底網址（例如 https://hs.example.net/v1）",
+                                "api_base_url", str(transport.get("api_base_url") or ""))
+    while True:
+        url = ask(prompt_url, "" if "example.com" in cur else cur)
+        if url.lower() == "q":
+            return None
+        if _is_valid_url(url):
+            break
+        print_fn("  網址須為 http:// 或 https:// 開頭的完整網址，且不可是範本值")
+    transport[key] = url
+    while True:
+        shared = ask("3) 共用 bank 名稱", str(banks.get("shared") or "shared"))
+        if shared.lower() == "q":
+            return None
+        if _BANK_NAME_RE.match(shared):
+            break
+        print_fn("  bank 名稱只能包含英數字、底線、點與連字號（最多 64 字）")
+    banks["shared"] = shared
+    has_cf = bool(auth.get("cf_access_client_id"))
+    cur_auth = "cf" if has_cf else ("bearer" if auth.get("mcp_bearer_token") else "none")
+    while True:
+        kind = ask("4) 驗證方式：none（不需要）／bearer（Bearer token）／cf（Cloudflare Access）", cur_auth).lower()
+        if kind == "q":
+            return None
+        if kind in ("none", "bearer", "cf"):
+            break
+        print_fn("  請輸入 none、bearer 或 cf")
+    if kind == "none":
+        auth = {k: v for k, v in auth.items() if k not in ("mcp_bearer_token", "cf_access_client_id", "cf_access_client_secret")}
+    elif kind == "bearer":
+        token = secret_fn("   Bearer token（輸入不顯示；直接 Enter 沿用既有值）：").strip() or str(auth.get("mcp_bearer_token") or "")
+        if not token:
+            print_fn("  未輸入 token，已取消")
+            return None
+        auth["mcp_bearer_token"] = token
+        auth.pop("cf_access_client_id", None)
+        auth.pop("cf_access_client_secret", None)
+    else:
+        cid = ask("   CF-Access-Client-Id", str(auth.get("cf_access_client_id") or ""))
+        csec = secret_fn("   CF-Access-Client-Secret（輸入不顯示；直接 Enter 沿用既有值）：").strip() or str(auth.get("cf_access_client_secret") or "")
+        if not cid or not csec:
+            print_fn("  Cloudflare Access 需同時提供 Client Id 與 Secret，已取消")
+            return None
+        auth["cf_access_client_id"] = cid
+        auth["cf_access_client_secret"] = csec
+        tok = secret_fn("   另需 Bearer token 嗎？（輸入不顯示；直接 Enter 略過）：").strip()
+        if tok:
+            auth["mcp_bearer_token"] = tok
+    cfg["transport"] = transport
+    cfg["auth"] = auth
+    cfg["banks"] = banks
+    cfg["enabled"] = True
+
+    print_fn("預覽（金鑰已遮蔽）：")
+    print_fn(f"  連線方式：{mode}")
+    print_fn(f"  網址：{url}")
+    print_fn(f"  共用 bank：{shared}")
+    print_fn(f"  驗證：{kind}" + "".join(f"，{k} {_mask(str(auth.get(k) or ''))}" for k in _SECRET_AUTH_KEYS if auth.get(k)))
+    confirm = input_fn("寫入並啟用？[y/N]：").strip().lower()
+    if confirm not in ("y", "yes"):
+        print_fn("已取消，未寫入任何檔案")
+        return None
+    return cfg
+
+
+def setup_hindsight(
+    agents_home: Path,
+    cfg: dict[str, Any],
+    *,
+    apply: bool = False,
+    backup_dir: Optional[Path] = None,
+) -> dict[str, Any]:
+    """寫入引導產生的設定（驗證、備份既有檔、原子寫入、權限 600）。輸出不含任何憑證。"""
+    valid, msg = validate_hindsight_config(cfg)
+    if not valid:
+        return {"ok": False, "action": "setup", "error": f"設定驗證失敗: {msg}", "applied": False}
+    cfg_path = agents_home / "conf" / "hindsight.json"
+    if not apply:
+        return {"ok": True, "action": "setup", "dry_run": True, "applied": False, "mode": "remote", "target": "conf/hindsight.json"}
+    if backup_dir is not None and cfg_path.exists():
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        atomic_write_bytes(backup_dir / "hindsight.json", cfg_path.read_bytes())
+        _tighten_file_permissions(backup_dir / "hindsight.json")
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_bytes(cfg_path, json.dumps(cfg, ensure_ascii=False, indent=2).encode("utf-8") + b"\n")
+    _tighten_file_permissions(cfg_path)
+    out: dict[str, Any] = {"ok": True, "action": "setup", "applied": True, "mode": "remote", "target": "conf/hindsight.json"}
+    if backup_dir is not None:
+        out["backup"] = str(backup_dir / "hindsight.json")
     return out

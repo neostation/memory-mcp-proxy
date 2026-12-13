@@ -148,7 +148,34 @@ Windows（PowerShell）：
   - `--no-default-agents-md`：不建立
 - 已存在的 `AGENTS.md` 不會被覆蓋；升級、更新、修復也都不會碰它。之後可直接編輯檔案調整。
 
-### 5. 驗證安裝
+### 5. 連接遠端 Hindsight（選用）
+
+Hindsight 是另外架設的遠端記憶服務；未設定時本服務以純本機模式運作。本安裝程式只設定連線，不安裝 Hindsight 伺服器本身。
+
+引導式設定（需要互動終端機）：
+
+```sh
+./install.sh hindsight --hindsight-action setup --apply
+```
+
+會依序詢問：
+
+1. 連線方式：`mcp`（MCP 端點）或 `rest`（REST API）
+2. 端點網址：`mcp` 模式用 `{bank_id}` 代表 bank 名稱，例如 `https://hs.example.net/mcp/{bank_id}/`
+3. 共用 bank 名稱
+4. 驗證方式：不需要、Bearer token，或 Cloudflare Access（Client Id 加 Secret）
+
+金鑰輸入時不會顯示在畫面上，預覽時只顯示「已設定」與長度，確認後才寫入 `~/.agents/conf/hindsight.json`（權限 600）。既有設定會先備份到 `~/.agents/backups/hindsight-setup-<時間>/`，原有的其他欄位（例如 bank 對應）會保留；不加 `--apply` 只說明會詢問的項目。
+
+其他操作：
+
+| 指令 | 作用 |
+|---|---|
+| `hindsight --hindsight-action status` | 查看目前模式與待送佇列，不輸出憑證 |
+| `hindsight --hindsight-action enable --config-file <檔案> --apply` | 非互動環境：從準備好的設定檔匯入並啟用 |
+| `hindsight --hindsight-action disable --apply` | 切回純本機模式 |
+
+### 6. 驗證安裝
 
 ```sh
 memory-installer status          # 需先以 shim 模式建立快捷指令；或改用 ./install.sh status
@@ -157,7 +184,7 @@ curl -s http://127.0.0.1:49210/health
 
 健康檢查回傳 `"status": "ok"` 即表示服務運作中。各 AI 助理重新啟動後即可使用上述 MCP 工具。
 
-### 6. 還原
+### 7. 還原
 
 每次 `--apply` 都會在 `~/.agents/backups/installer-<版本>-<時間戳>/` 留下備份與還原腳本：
 
