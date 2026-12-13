@@ -924,6 +924,8 @@ class TestProcessLevelObservability(unittest.TestCase):
             env["APPDATA"] = str(home / "AppData" / "Roaming")
             env["LOCALAPPDATA"] = str(home / "AppData" / "Local")
             env["INST01_DISABLE_CLAUDE_CLI"] = "1"
+            # 回滾時的舊服務健康確認須指向本測試自有的健康替身（d52 同理），不得落到預設連接埠或假埠
+            env["MEMORY_MCP_PROXY_PORT"] = str(port)
             return env
 
         srv, port = _start_health_server()

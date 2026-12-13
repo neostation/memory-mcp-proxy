@@ -40,7 +40,7 @@ memory_installer.ENTRY_SCRIPT_NAME = Path(__file__).name
 from memory_installer import DEFAULT_PROXY_PORT, read_installer_version  # noqa: E402
 from memory_installer.apply import execute_apply  # noqa: E402
 from memory_installer.default_agents import build_default_agents_md, prompt_routes, resolve_routes  # noqa: E402
-from memory_installer.fs_ops import resolve_checked_path  # noqa: E402
+from memory_installer.fs_ops import resolve_checked_path, stdin_is_interactive  # noqa: E402
 from memory_installer.output import emit_json  # noqa: E402
 from memory_installer.pairing import assert_no_cli_secret_flags, execute_pair  # noqa: E402
 from memory_installer.payload import PayloadVerificationError, load_and_verify_manifest, resolve_payload_root  # noqa: E402
@@ -86,7 +86,7 @@ def _run_hindsight_setup(args: argparse.Namespace, agents_home: Path) -> Dict[st
             "ok": True, "mode": "hindsight", "action": "setup", "dry_run": True, "applied": False,
             "note": "加上 --apply 後會依序詢問：連線方式（mcp／rest）、端點網址、共用 bank、驗證方式與金鑰（不回顯），預覽確認後才寫入 conf/hindsight.json",
         }
-    if args.json or not sys.stdin.isatty():
+    if args.json or not stdin_is_interactive():
         return {
             "ok": False, "mode": "hindsight", "action": "setup", "applied": False,
             "error": "引導式設定需要互動終端機；非互動環境請改用 --hindsight-action enable --config-file <設定檔>",
@@ -101,7 +101,11 @@ def _run_hindsight_setup(args: argparse.Namespace, agents_home: Path) -> Dict[st
             existing = loaded if isinstance(loaded, dict) else None
         except (OSError, ValueError):
             existing = None
-    cfg = prompt_hindsight_config(input, getpass.getpass, lambda msg: print(msg, file=sys.stderr), existing)
+    try:
+        cfg = prompt_hindsight_config(input, getpass.getpass, lambda msg: print(msg, file=sys.stderr), existing)
+    except (EOFError, KeyboardInterrupt):
+        return {"ok": False, "mode": "hindsight", "action": "setup", "applied": False, "cancelled": True,
+                "error": "輸入中斷，已取消，未寫入任何檔案"}
     if cfg is None:
         return {"ok": True, "mode": "hindsight", "action": "setup", "applied": False, "cancelled": True}
     backup_dir = agents_home / "backups" / f"hindsight-setup-{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}Z"
@@ -359,7 +363,7 @@ def run_cli(
     if plan.get("effective_mode") == "new" and not args.no_default_agents_md and not (agents_home / "AGENTS.md").exists():
         try:
             interactive = (bool(args.apply) and not args.json and args.agents_routes is None
-                           and not args.agents_add_route and sys.stdin.isatty())
+                           and not args.agents_add_route and stdin_is_interactive())
             if interactive:
                 routes = prompt_routes(input, lambda msg: print(msg, file=sys.stderr))
             else:

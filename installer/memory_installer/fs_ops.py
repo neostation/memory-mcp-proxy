@@ -332,3 +332,26 @@ def rmdir_safe(target: Path, *, anchor: Optional[Path] = None) -> bool:
         return True
     except OSError:
         return False
+
+
+def stdin_is_interactive() -> bool:
+    """標準輸入是否為真正的互動終端機。
+    Windows 上導向 NUL 時 isatty() 仍回傳 True（NUL 是字元裝置），需再以 GetConsoleMode 確認確實連著主控台；
+    否則無人值守執行時會誤入問答並因讀不到輸入而失敗。"""
+    import sys as _sys
+    stream = _sys.stdin
+    try:
+        if stream is None or not stream.isatty():
+            return False
+    except (AttributeError, OSError, ValueError):
+        return False
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        import msvcrt
+        handle = msvcrt.get_osfhandle(stream.fileno())
+        mode = ctypes.c_uint32()
+        return bool(ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode)))  # type: ignore[attr-defined]
+    except (AttributeError, OSError, ValueError, ImportError):
+        return False

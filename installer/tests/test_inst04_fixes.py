@@ -68,7 +68,8 @@ class TestInst04Fixes(unittest.TestCase):
                 payload_root = Path(tmp) / "payload"
                 manifest = _make_min_payload(payload_root)
                 # 讓 payload 的 manage_memory_mcp_proxy.py 也回傳 ok
-                (payload_root / "scripts" / "manage_memory_mcp_proxy.py").write_text(mgr_script, encoding="utf-8")
+                # 以位元組寫入：Windows 上 write_text 會把 \n 轉成 \r\n，與下方以 LF 計算的雜湊不符
+                (payload_root / "scripts" / "manage_memory_mcp_proxy.py").write_bytes(mgr_script.encode("utf-8"))
                 manifest["files"]["scripts/manage_memory_mcp_proxy.py"]["sha256"] = hashlib.sha256(
                     mgr_script.encode("utf-8")
                 ).hexdigest()
@@ -191,6 +192,11 @@ class TestInst04Fixes(unittest.TestCase):
 
     def test_default_service_runner_passes_preserve_existing_flag(self) -> None:
         import shutil
+
+        if os.name == "nt":
+            # Windows 排程工作名稱為全機共用，無法以假 HOME 隔離：查到的是本機正式工作，
+            # 未安裝的機器上執行「不存在時建立」還會真的註冊排程工作。preserve 的 Windows 分支另由替身測試涵蓋。
+            self.skipTest("Windows 排程工作命名空間為全機共用，無法隔離測試")
 
         real_mgr = INSTALLER_ROOT.parent / "scripts" / "manage_memory_mcp_proxy.py"
         with tempfile.TemporaryDirectory() as tmp:

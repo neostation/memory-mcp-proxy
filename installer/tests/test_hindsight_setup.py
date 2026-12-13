@@ -124,6 +124,14 @@ class TestHindsightSetupCli(unittest.TestCase):
             stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
         )
 
+    def test_stdin_redirected_to_null_is_not_interactive(self) -> None:
+        """Windows 上 NUL 的 isatty() 為 True；共用判斷必須仍回報非互動。"""
+        r = subprocess.run(
+            [sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); from memory_installer.fs_ops import stdin_is_interactive; print(stdin_is_interactive())", str(INSTALLER_DIR)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(r.stdout.strip(), "False")
+
     def test_without_apply_only_describes_and_non_tty_refuses(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
