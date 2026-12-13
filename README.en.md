@@ -16,7 +16,7 @@ memory-mcp-proxy is a local [MCP](https://modelcontextprotocol.io/) server. Clau
 - Platforms: macOS, Windows, Linux
 - Requirements: Python 3.11+; [uv](https://docs.astral.sh/uv/) recommended
 
-> The installer prompts and most documentation are in Traditional Chinese. Commands and options are the same in every language.
+> The installer follows your system language (English or Traditional Chinese); force it with `--lang en` or `--lang zh-TW`. Developer docs (AGENTS.md, CONTRIBUTING.md) are in Traditional Chinese.
 
 ![Architecture](assets/architecture.en.svg)
 
@@ -73,9 +73,19 @@ Follow the prompts for endpoint, bank and authentication; secrets are never echo
 1. On the first device, generate a group key: `./install.sh pair --generate-key --group <group> --apply`
 2. Copy `~/.agents/conf/<group>.key` to your other devices by an offline or otherwise trusted method (never through chat), and import it there: `./install.sh pair --key-file <key file> --apply`
 3. On each device, run `./install.sh pair --group <group> --interactive --apply`, enter the peer's fingerprint, compare the SAS code, and approve.
-4. Ask your AI assistant to sync memory (or call `memory_sync`) to confirm.
+4. Say "Sync memory" to your AI assistant (or call `memory_sync`) to confirm.
 
 Devices must reach each other on UDP 49200 and TCP 49201.
+
+## Phrases your assistant understands
+
+The default `AGENTS.md` teaches your AI assistants these phrases (English or Chinese), with no extra confirmation:
+
+| Say | Action |
+|---|---|
+| "Remember: …" /「記住：…」 | Save to memory |
+| "Recall: …" /「查記憶：…」 | Search memory |
+| "Sync memory" /「記憶同步」 | Sync with your other devices now |
 
 ## MCP tools
 
@@ -98,6 +108,12 @@ Endpoint: `http://127.0.0.1:49210/mcp`
 ## Development
 
 Development setup, tests and conventions (including running several AI agents in parallel) are in [AGENTS.md](AGENTS.md); how to contribute is in [CONTRIBUTING.md](CONTRIBUTING.md). Both are in Traditional Chinese.
+
+## Dependencies & acknowledgements
+
+- [cryptography](https://github.com/pyca/cryptography) (Apache-2.0 / BSD): device-to-device encryption; fetched by uv at install time, not redistributed here.
+- [Model Context Protocol](https://modelcontextprotocol.io/): the protocol between AI assistants and this service.
+- [Hindsight](https://github.com/hindsightai/hindsight) (MIT): optional remote memory server.
 
 ## License
 

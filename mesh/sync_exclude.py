@@ -1,4 +1,5 @@
 """FEAT-05：技能刪除標記（Tombstone）與同步排除清單管理模組（D71–D75）。
+English: skill deletion tombstones and sync exclusion lists.
 
 僅使用 Python 標準函式庫；所有檔案寫入採原子替換，POSIX 環境設定 0600 權限。
 """

@@ -1,4 +1,7 @@
-"""純標準函式庫 Git 風格三方分析合併引擎（Three-Way Merge）與 Merge Base 管理。"""
+"""純標準函式庫 Git 風格三方分析合併引擎（Three-Way Merge）與 Merge Base 管理。
+
+English: stdlib Git-style three-way merge engine and merge-base store.
+"""
 
 from __future__ import annotations
 

@@ -14,6 +14,7 @@ import tomllib
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .. import DEFAULT_PROXY_PORT
+from ..i18n import tr
 from ..fs_ops import atomic_write_bytes, atomic_write_text, chmod_safe, mkdir_safe, read_file_once, resolve_checked_path
 from ..policy import PolicyViolationError, assert_no_symlink_components, build_external_cli_env, is_link_or_reparse
 from ..script_builders import (
@@ -185,9 +186,9 @@ def _resolve_in_home_target(path: Path, *, home_dir: Path) -> Path:
         try:
             resolved.relative_to(home_resolved)
         except ValueError as exc:
-            raise PolicyViolationError(f"符號連結／重解析點指向家目錄外，拒絕存取: {path} -> {resolved}") from exc
+            raise PolicyViolationError(tr(f"符號連結／重解析點指向家目錄外，拒絕存取: {path} -> {resolved}", f"Symlink/reparse point points outside the home directory; access refused: {path} -> {resolved}")) from exc
         if is_link_or_reparse(resolved):
-            raise PolicyViolationError(f"解析後仍為連結，拒絕存取: {resolved}")
+            raise PolicyViolationError(tr(f"解析後仍為連結，拒絕存取: {resolved}", f"Still a link after resolving; access refused: {resolved}"))
         return resolved
     assert_no_symlink_components(path, anchor=home_dir)
     return path
@@ -863,7 +864,7 @@ def _failsafe_restore_windows_acl(
             "acl_restore_failed": True,
             "categories": categories,
             "diagnostics": diagnostics,
-            "warning": f"存取控制處於未知狀態，需人工處理（原始 ACL 還原失敗，目標：{target}）",
+            "warning": tr(f"存取控制處於未知狀態，需人工處理（原始 ACL 還原失敗，目標：{target}）", f"Access control is in an unknown state; manual action needed (restoring the original ACL failed, target: {target})"),
         }
         if excess_category_counts:
             res_fail["excess_category_counts"] = excess_category_counts
@@ -876,7 +877,7 @@ def _failsafe_restore_windows_acl(
         "acl_restore_failed": False,
         "categories": categories,
         "diagnostics": diagnostics,
-        "warning": f"Windows 保護未能確認（{fail_reason}，已還原原始 ACL）: {target}",
+        "warning": tr(f"Windows 保護未能確認（{fail_reason}，已還原原始 ACL）: {target}", f"Windows protection could not be confirmed ({fail_reason}; original ACL restored): {target}"),
     }
     if excess_category_counts:
         res_unverified["excess_category_counts"] = excess_category_counts
@@ -905,7 +906,7 @@ def _inspect_and_tighten_windows_acl(
             "tightened": False,
             "categories": [],
             "diagnostics": diagnostics,
-            "warning": f"Windows 保護未能確認（無法執行存取控制工具）: {target}",
+            "warning": tr(f"Windows 保護未能確認（無法執行存取控制工具）: {target}", f"Windows protection could not be confirmed (access control tool could not run): {target}"),
         }
     if proc.returncode != 0:
         return {
@@ -913,7 +914,7 @@ def _inspect_and_tighten_windows_acl(
             "tightened": False,
             "categories": [],
             "diagnostics": diagnostics,
-            "warning": f"Windows 保護未能確認（存取控制工具查詢失敗）: {target}",
+            "warning": tr(f"Windows 保護未能確認（存取控制工具查詢失敗）: {target}", f"Windows protection could not be confirmed (access control query failed): {target}"),
         }
     allowed_cats, broad_cats, sid_ok = _classify_windows_acl_sids(proc.stdout or "", current_user_sid=current_user_sid)
     if not sid_ok:
@@ -922,7 +923,7 @@ def _inspect_and_tighten_windows_acl(
             "tightened": False,
             "categories": [],
             "diagnostics": diagnostics,
-            "warning": f"Windows 保護未能確認（無法取得安全識別碼）: {target}",
+            "warning": tr(f"Windows 保護未能確認（無法取得安全識別碼）: {target}", f"Windows protection could not be confirmed (could not get security identifiers): {target}"),
         }
     if not broad_cats:
         return {
@@ -945,7 +946,7 @@ def _inspect_and_tighten_windows_acl(
     if grant_proc is None or grant_proc.returncode != 0:
         return _failsafe_restore_windows_acl(
             target, orig_sddl, acl_runner=acl_runner, current_user_sid=current_user_sid,
-            diagnostics=diagnostics, fail_reason="事前補授權失敗", categories=allowed_cats + broad_cats,
+            diagnostics=diagnostics, fail_reason=tr("事前補授權失敗", "pre-grant failed"), categories=allowed_cats + broad_cats,
         )
 
     # D66 步驟 3：將繼承轉為明確規則並停止繼承（/inheritance:d，不可使用會刪除繼承規則的 /inheritance:r）
@@ -954,7 +955,7 @@ def _inspect_and_tighten_windows_acl(
     if inh_proc is None or inh_proc.returncode != 0:
         return _failsafe_restore_windows_acl(
             target, orig_sddl, acl_runner=acl_runner, current_user_sid=current_user_sid,
-            diagnostics=diagnostics, fail_reason="轉換繼承規則為明確規則失敗", categories=allowed_cats + broad_cats,
+            diagnostics=diagnostics, fail_reason=tr("轉換繼承規則為明確規則失敗", "converting inherited rules to explicit rules failed"), categories=allowed_cats + broad_cats,
         )
 
     # D66 步驟 4：重新查詢現況；空清單視為危險狀態，直接觸發復原
@@ -963,13 +964,13 @@ def _inspect_and_tighten_windows_acl(
     if mid_proc is None or mid_proc.returncode != 0:
         return _failsafe_restore_windows_acl(
             target, orig_sddl, acl_runner=acl_runner, current_user_sid=current_user_sid,
-            diagnostics=diagnostics, fail_reason="轉換繼承後查詢失敗", categories=allowed_cats + broad_cats,
+            diagnostics=diagnostics, fail_reason=tr("轉換繼承後查詢失敗", "query after converting inheritance failed"), categories=allowed_cats + broad_cats,
         )
     mid_allowed, mid_broad, mid_sid_ok = _classify_windows_acl_sids(mid_proc.stdout or "", current_user_sid=current_user_sid)
     if not mid_sid_ok:
         return _failsafe_restore_windows_acl(
             target, orig_sddl, acl_runner=acl_runner, current_user_sid=current_user_sid,
-            diagnostics=diagnostics, fail_reason="轉換繼承後偵測到空存取控制清單或無法解析識別碼", categories=allowed_cats + broad_cats,
+            diagnostics=diagnostics, fail_reason=tr("轉換繼承後偵測到空存取控制清單或無法解析識別碼", "empty ACL or unresolvable identifiers after converting inheritance"), categories=allowed_cats + broad_cats,
         )
 
     # D66/D68 步驟 5：依最新查詢結果對每個非允許主體透過 SecurityIdentifier 物件逐一移除授權規則（不經名稱解析）；若主體已不存在則不視為錯誤
@@ -980,7 +981,7 @@ def _inspect_and_tighten_windows_acl(
             diagnostics.append(rm_diag)
             return _failsafe_restore_windows_acl(
                 target, orig_sddl, acl_runner=acl_runner, current_user_sid=current_user_sid,
-                diagnostics=diagnostics, fail_reason="無法執行移除非允許主體工具", categories=mid_allowed + mid_broad,
+                diagnostics=diagnostics, fail_reason=tr("無法執行移除非允許主體工具", "could not run the tool to remove disallowed principals"), categories=mid_allowed + mid_broad,
             )
         if rm_proc.returncode != 0:
             chk_proc, chk_diag = _run_acl_with_diag(acl_runner, "get_acl_remove_check", _build_acl_sid_query_cmd(target))
@@ -995,7 +996,7 @@ def _inspect_and_tighten_windows_acl(
             diagnostics.append(chk_diag)
             return _failsafe_restore_windows_acl(
                 target, orig_sddl, acl_runner=acl_runner, current_user_sid=current_user_sid,
-                diagnostics=diagnostics, fail_reason="移除非允許主體規則失敗", categories=mid_allowed + mid_broad,
+                diagnostics=diagnostics, fail_reason=tr("移除非允許主體規則失敗", "removing disallowed principal rules failed"), categories=mid_allowed + mid_broad,
             )
         diagnostics.append(rm_diag)
 
@@ -1005,14 +1006,14 @@ def _inspect_and_tighten_windows_acl(
     if verify_proc is None or verify_proc.returncode != 0:
         return _failsafe_restore_windows_acl(
             target, orig_sddl, acl_runner=acl_runner, current_user_sid=current_user_sid,
-            diagnostics=diagnostics, fail_reason="收緊後驗證查詢失敗", categories=mid_allowed + mid_broad,
+            diagnostics=diagnostics, fail_reason=tr("收緊後驗證查詢失敗", "verification query after tightening failed"), categories=mid_allowed + mid_broad,
         )
     v_det = _classify_windows_acl_sids_detailed(verify_proc.stdout or "", current_user_sid=current_user_sid)
     v_allowed = v_det["allowed_categories"]
     v_broad = v_det["excess_categories"]
     can_read = check_read(target)
     if not v_det["sid_ok"] or not v_allowed or v_broad or not can_read:
-        reason = "仍有非預期主體具讀取權或無法取得安全識別碼" if (not v_det["sid_ok"] or not v_allowed or v_broad) else "收緊後目前使用者無法讀取檔案"
+        reason = tr("仍有非預期主體具讀取權或無法取得安全識別碼", "unexpected principals still have read access, or identifiers could not be resolved") if (not v_det["sid_ok"] or not v_allowed or v_broad) else tr("收緊後目前使用者無法讀取檔案", "the current user cannot read the file after tightening")
         return _failsafe_restore_windows_acl(
             target, orig_sddl, acl_runner=acl_runner, current_user_sid=current_user_sid,
             diagnostics=diagnostics, fail_reason=reason, categories=v_allowed + v_broad,
@@ -1144,16 +1145,16 @@ def _probe_token_file_permission_detailed(
     try:
         proc = run_acl(_build_acl_sid_query_cmd(real))
     except OSError:
-        return False, [], f"Windows 保護未能確認（無法執行存取控制工具）: {real}", empty_detail
+        return False, [], tr(f"Windows 保護未能確認（無法執行存取控制工具）: {real}", f"Windows protection could not be confirmed (access control tool could not run): {real}"), empty_detail
     if proc.returncode != 0:
-        return False, [], f"Windows 保護未能確認（存取控制工具查詢失敗）: {real}", empty_detail
+        return False, [], tr(f"Windows 保護未能確認（存取控制工具查詢失敗）: {real}", f"Windows protection could not be confirmed (access control query failed): {real}"), empty_detail
     det = _classify_windows_acl_sids_detailed(
         proc.stdout or "",
         current_user_sid=current_user_sid,
         current_user_group_sids=current_user_groups,
     )
     if not det["sid_ok"]:
-        return False, [], f"Windows 保護未能確認（無法取得安全識別碼）: {real}", empty_detail
+        return False, [], tr(f"Windows 保護未能確認（無法取得安全識別碼）: {real}", f"Windows protection could not be confirmed (could not get security identifiers): {real}"), empty_detail
     broad_cats = det["excess_categories"]
     if broad_cats:
         return True, broad_cats, None, {
@@ -1244,13 +1245,13 @@ def validate_local_token(agents_home: Path) -> Tuple[Optional[str], Optional[str
     """D41：驗證本機 mcp_proxy.token 存在且符合 manage_memory_mcp_proxy.py 產生之 64 位十六進位格式。"""
     tok_path = agents_home / "security" / "mcp_proxy.token"
     if not tok_path.exists() or is_link_or_reparse(tok_path) or not tok_path.is_file():
-        return None, "前置條件不足：找不到 mcp_proxy.token，請先讓服務建立權杖"
+        return None, tr("前置條件不足：找不到 mcp_proxy.token，請先讓服務建立權杖", "Prerequisite missing: mcp_proxy.token not found; let the service create the token first")
     raw_bytes, _ = read_file_once(tok_path, anchor=agents_home)
     val = raw_bytes.decode("utf-8", errors="ignore").strip()
     if not val:
-        return None, "前置條件不足：mcp_proxy.token 為空，請先讓服務建立有效權杖"
+        return None, tr("前置條件不足：mcp_proxy.token 為空，請先讓服務建立有效權杖", "Prerequisite missing: mcp_proxy.token is empty; let the service create a valid token first")
     if not _TOKEN_HEX_RE.fullmatch(val):
-        return None, "前置條件不足：mcp_proxy.token 格式不符（需為 64 位十六進位字元），請先讓服務重建權杖"
+        return None, tr("前置條件不足：mcp_proxy.token 格式不符（需為 64 位十六進位字元），請先讓服務重建權杖", "Prerequisite missing: mcp_proxy.token is malformed (must be 64 hex characters); let the service recreate it")
     return val, None
 
 
@@ -1439,7 +1440,7 @@ def probe_clients(
             notes: List[str] = []
             ide_cfg = ag_ide_dir / "mcp_config.json"
             if ide_cfg.is_file() and not is_link_or_reparse(ide_cfg) and ide_cfg.stat().st_size == 0:
-                notes.append("antigravity-ide/mcp_config.json 為 0 位元組空檔，依規範略過不覆寫")
+                notes.append(tr("antigravity-ide/mcp_config.json 為 0 位元組空檔，依規範略過不覆寫", "antigravity-ide/mcp_config.json is an empty 0-byte file; skipped, not overwritten"))
             try:
                 data, _, pstate = _read_json_config(target_cfg, home_dir=home_dir)
                 mcp_status = _probe_json_mcp_entry(data, pstate, url_key="url", port=port, token=None)
@@ -1460,7 +1461,7 @@ def probe_clients(
                         })
             except PolicyViolationError:
                 mcp_status = "indeterminate"
-                notes.append("Antigravity 設定檔連結指向家目錄外，判為無法判定")
+                notes.append(tr("Antigravity 設定檔連結指向家目錄外，判為無法判定", "The Antigravity config link points outside the home directory; treated as indeterminate"))
             details["antigravity"] = {
                 "installed": True,
                 "status": mcp_status,
@@ -1494,7 +1495,7 @@ def probe_clients(
         "needs_repair": len(missing_wiring) > 0,
         "has_indeterminate": len(indeterminate_clients) > 0,
         "skills_targets": [str(p) for p in resolve_skills_targets(home_dir)],
-        "token_note": "token 一致性將於套用時核對",
+        "token_note": tr("token 一致性將於套用時核對", "Token consistency is checked when applying"),
         "details": details,
     }
 
@@ -1570,7 +1571,7 @@ def compensate_claude_mcp(
     find_claude = claude_cli_finder or (lambda: None if os.environ.get("INST01_DISABLE_CLAUDE_CLI") == "1" else shutil.which("claude"))
     claude_bin = find_claude()
     if not claude_bin:
-        return "找不到 claude 命令列工具，無法補償 Claude MCP 變更"
+        return tr("找不到 claude 命令列工具，無法補償 Claude MCP 變更", "claude CLI not found; cannot compensate the Claude MCP change")
     run_claude = claude_runner or (lambda cmd: _default_claude_runner(cmd, home_dir=home_dir))
 
     had_entry = bool(snap.get("had_entry"))
@@ -1583,12 +1584,12 @@ def compensate_claude_mcp(
         get_after = run_claude([claude_bin, "mcp", "get", MCP_SERVER_NAME])
         if get_after.returncode != 0:
             return None
-        return "Claude MCP 補償移除後項目仍存在"
+        return tr("Claude MCP 補償移除後項目仍存在", "Claude MCP entry still exists after compensating removal")
 
     old_url = snap.get("url")
     old_auth = snap.get("auth")
     if not isinstance(old_url, str) or not old_url:
-        return "Claude 快照缺少舊項目網址，無法補償還原"
+        return tr("Claude 快照缺少舊項目網址，無法補償還原", "Claude snapshot lacks the old entry URL; cannot restore it")
     get_before = run_claude([claude_bin, "mcp", "get", MCP_SERVER_NAME])
     if get_before.returncode == 0:
         run_claude([claude_bin, "mcp", "remove", "--scope", "user", MCP_SERVER_NAME])
@@ -1601,7 +1602,7 @@ def compensate_claude_mcp(
         return None
     if get_after.returncode == 0 and old_url in (get_after.stdout or "") and add_proc.returncode == 0:
         return None
-    return f"Claude MCP 補償還原舊項目失敗（exit={add_proc.returncode}）"
+    return tr(f"Claude MCP 補償還原舊項目失敗（exit={add_proc.returncode}）", f"Claude MCP failed to restore the old entry (exit={add_proc.returncode})")
 
 
 def collect_client_write_targets(
@@ -1877,7 +1878,7 @@ def apply_clients(
         try:
             orig = read_file_once(real_inst, anchor=home_dir)[0].decode("utf-8") if existed else ""
         except OSError:
-            skipped_indeterminate[f"{name}_instruction"] = f"{name} 指令檔無法讀取，略過不覆寫"
+            skipped_indeterminate[f"{name}_instruction"] = tr(f"{name} 指令檔無法讀取，略過不覆寫", f"{name} instruction file is unreadable; skipped, not overwritten")
             results[f"{name}_instruction"] = "indeterminate"
             continue
         updated, status = _upsert_policy_import_block(orig, agents_home)
@@ -1902,7 +1903,7 @@ def apply_clients(
                     or not snap.get("url")
                 ):
                     # D53：CLI 查得既有項目但設定檔查無紀錄或缺少舊網址，判為無法判定且不進行 Claude 變更
-                    reason = "Claude 命令列查得既有項目，但 .claude.json 查無對應紀錄或缺少舊項目網址，無法判定補償快照，略過變更（需人工確認）"
+                    reason = tr("Claude 命令列查得既有項目，但 .claude.json 查無對應紀錄或缺少舊項目網址，無法判定補償快照，略過變更（需人工確認）", "The claude CLI reports an existing entry but .claude.json has no matching record or old URL; cannot build a compensation snapshot, change skipped (manual check needed)")
                     results["claude_mcp"] = "indeterminate"
                     skipped_indeterminate["claude_mcp"] = reason
                     warnings.append(reason)
@@ -1935,12 +1936,12 @@ def apply_clients(
                             probe_cmd.extend(["--header", f"Authorization: Bearer {token}"])
                         probe_add = run_claude(probe_cmd)
                         if probe_add.returncode != 0:
-                            raise RuntimeError(f"Claude Code MCP 新增預檢失敗（已保留原項目，exit={probe_add.returncode}）")
+                            raise RuntimeError(tr(f"Claude Code MCP 新增預檢失敗（已保留原項目，exit={probe_add.returncode}）", f"Claude Code MCP add pre-check failed (original entry kept, exit={probe_add.returncode})"))
                         run_claude([claude_bin, "mcp", "remove", "--scope", "user", probe_name])
 
                         rm_old = run_claude([claude_bin, "mcp", "remove", "--scope", "user", MCP_SERVER_NAME])
                         if rm_old.returncode != 0:
-                            raise RuntimeError(f"Claude Code MCP 移除舊項目失敗（exit={rm_old.returncode}）")
+                            raise RuntimeError(tr(f"Claude Code MCP 移除舊項目失敗（exit={rm_old.returncode}）", f"Claude Code MCP failed to remove the old entry (exit={rm_old.returncode})"))
                         add_proc = run_claude(add_cmd)
                         if add_proc.returncode != 0:
                             # 替換失敗，立即以快照舊值還原
@@ -1951,14 +1952,14 @@ def apply_clients(
                                 if isinstance(old_auth, str) and old_auth:
                                     rev_cmd.extend(["--header", f"Authorization: {old_auth}"])
                                 run_claude(rev_cmd)
-                            raise RuntimeError(f"Claude Code MCP 替換新增失敗（已嘗試還原舊項目，exit={add_proc.returncode}）")
+                            raise RuntimeError(tr(f"Claude Code MCP 替換新增失敗（已嘗試還原舊項目，exit={add_proc.returncode}）", f"Claude Code MCP replacement failed (tried to restore the old entry, exit={add_proc.returncode})"))
                     else:
                         add_proc = run_claude(add_cmd)
                         if add_proc.returncode != 0:
-                            raise RuntimeError(f"Claude Code MCP 接線失敗（exit={add_proc.returncode}）")
+                            raise RuntimeError(tr(f"Claude Code MCP 接線失敗（exit={add_proc.returncode}）", f"Claude Code MCP wiring failed (exit={add_proc.returncode})"))
                     results["claude_mcp"] = "wired"
         else:
-            skipped_indeterminate["claude_mcp"] = "缺少 claude 命令列工具，需手動接線（不直接覆寫 .claude.json）"
+            skipped_indeterminate["claude_mcp"] = tr("缺少 claude 命令列工具，需手動接線（不直接覆寫 .claude.json）", "claude CLI missing; wire it manually (.claude.json is not overwritten directly)")
             results["claude_mcp"] = "indeterminate"
 
     # 2. Codex config.toml
@@ -1966,19 +1967,19 @@ def apply_clients(
         cfg_toml = home_dir / ".codex" / "config.toml"
         data, raw_text, pstate = _read_codex_toml(cfg_toml, home_dir=home_dir)
         if pstate in ("invalid", "unreadable"):
-            skipped_indeterminate["codex_mcp"] = f"Codex config.toml {'無法讀取' if pstate == 'unreadable' else '解析失敗'}，略過不修改"
+            skipped_indeterminate["codex_mcp"] = tr(f"Codex config.toml {'無法讀取' if pstate == 'unreadable' else '解析失敗'}，略過不修改", f"Codex config.toml {'is unreadable' if pstate == 'unreadable' else 'failed to parse'}; skipped, not modified")
             results["codex_mcp"] = "indeterminate"
         else:
             st = _probe_codex_mcp(data, pstate, port=port, token=token or None)
             if st == "wired":
                 results["codex_mcp"] = _tighten_existing_token_file_if_needed(cfg_toml)
             elif st == "indeterminate":
-                skipped_indeterminate["codex_mcp"] = "Codex config.toml 格式無法安全判定，略過"
+                skipped_indeterminate["codex_mcp"] = tr("Codex config.toml 格式無法安全判定，略過", "Codex config.toml format cannot be determined safely; skipped")
                 results["codex_mcp"] = "indeterminate"
             else:
                 new_toml, edit_status = _edit_codex_toml_text(raw_text, port=port, token=token)
                 if edit_status != "wired":
-                    skipped_indeterminate["codex_mcp"] = "Codex config.toml 目標表無法安全文字定位，已略過不附加重複宣告"
+                    skipped_indeterminate["codex_mcp"] = tr("Codex config.toml 目標表無法安全文字定位，已略過不附加重複宣告", "Codex config.toml target table cannot be located safely; skipped to avoid a duplicate declaration")
                     results["codex_mcp"] = "indeterminate"
                 else:
                     _write_text_with_tracking(cfg_toml, new_toml, "clients/codex_config.toml", contains_token=True)
@@ -1991,14 +1992,14 @@ def apply_clients(
         gs = home_dir / ".gemini" / "settings.json"
         data, indent, pstate = _read_json_config(gs, home_dir=home_dir)
         if pstate in ("empty", "invalid", "unreadable"):
-            skipped_indeterminate["gemini_mcp"] = f"Gemini settings.json {'無法讀取' if pstate == 'unreadable' else f'為 {pstate}'}，略過不覆寫"
+            skipped_indeterminate["gemini_mcp"] = tr(f"Gemini settings.json {'無法讀取' if pstate == 'unreadable' else f'為 {pstate}'}，略過不覆寫", f"Gemini settings.json {'is unreadable' if pstate == 'unreadable' else f'is {pstate}'}; skipped, not overwritten")
             results["gemini_mcp"] = "indeterminate"
         else:
             st = _probe_json_mcp_entry(data, pstate, url_key="httpUrl", port=port, token=token or None)
             if st == "wired":
                 results["gemini_mcp"] = _tighten_existing_token_file_if_needed(gs)
             elif st == "indeterminate":
-                skipped_indeterminate["gemini_mcp"] = "Gemini mcpServers 結構非物件，略過"
+                skipped_indeterminate["gemini_mcp"] = tr("Gemini mcpServers 結構非物件，略過", "Gemini mcpServers is not an object; skipped")
                 results["gemini_mcp"] = "indeterminate"
             else:
                 obj = dict(data or {})
@@ -2023,14 +2024,14 @@ def apply_clients(
             target_ag = primary if (primary.exists() or not fallback.exists()) else fallback
             data, indent, pstate = _read_json_config(target_ag, home_dir=home_dir)
             if pstate in ("empty", "invalid", "unreadable"):
-                skipped_indeterminate["antigravity_mcp"] = f"Antigravity 設定檔{'無法讀取' if pstate == 'unreadable' else f'為 {pstate}'}，略過不覆寫"
+                skipped_indeterminate["antigravity_mcp"] = tr(f"Antigravity 設定檔{'無法讀取' if pstate == 'unreadable' else f'為 {pstate}'}，略過不覆寫", f"Antigravity config {'is unreadable' if pstate == 'unreadable' else f'is {pstate}'}; skipped, not overwritten")
                 results["antigravity_mcp"] = "indeterminate"
             else:
                 st = _probe_json_mcp_entry(data, pstate, url_key="url", port=port, token=token or None)
                 if st == "wired":
                     results["antigravity_mcp"] = _tighten_existing_token_file_if_needed(target_ag)
                 elif st == "indeterminate":
-                    skipped_indeterminate["antigravity_mcp"] = "Antigravity mcpServers 結構非物件，略過"
+                    skipped_indeterminate["antigravity_mcp"] = tr("Antigravity mcpServers 結構非物件，略過", "Antigravity mcpServers is not an object; skipped")
                     results["antigravity_mcp"] = "indeterminate"
                 else:
                     obj = dict(data or {})
@@ -2054,7 +2055,7 @@ def apply_clients(
             "acl_unknown": True,
             "acl_unknown_paths": acl_unknown_paths,
             "exit_code": 3,
-            "error": f"存取控制處於未知狀態，需人工處理（目標：{', '.join(acl_unknown_paths)}）",
+            "error": tr(f"存取控制處於未知狀態，需人工處理（目標：{', '.join(acl_unknown_paths)}）", f"Access control is in an unknown state; manual action needed (targets: {', '.join(acl_unknown_paths)})"),
             "results": results,
             "touched_files": touched_files,
             "skipped_indeterminate": skipped_indeterminate,

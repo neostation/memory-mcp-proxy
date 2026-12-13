@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
 mesh/autostart.py - na2a 原生 P2P 增量同步守護行程跨平台開機自啟動管理員
+English: cross-platform autostart manager for the P2P sync daemon.
 
 支援跨平台作業系統使用者層級自啟動（零 Root / 零系統管理員權限需求）：
 1. macOS: ~/Library/LaunchAgents/com.na2a.mesh.plist (由 launchd 守護，支援重啟自啟與異常重啟)

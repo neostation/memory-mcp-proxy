@@ -12,6 +12,7 @@ from typing import Any, Callable, Optional
 from urllib.parse import urlparse
 
 from .fs_ops import atomic_write_bytes
+from .i18n import tr
 
 
 def _tighten_file_permissions(path: Path) -> None:
@@ -50,19 +51,19 @@ def _is_valid_url(url: str) -> bool:
 def validate_hindsight_config(cfg: Any) -> tuple[bool, str]:
     """僅做結構與範本檢查，不主動連線、不回傳任何憑證內容。"""
     if not isinstance(cfg, dict):
-        return False, "設定必須為 JSON 物件"
+        return False, tr("設定必須為 JSON 物件", "Config must be a JSON object")
     transport = cfg.get("transport")
     if not isinstance(transport, dict):
-        return False, "缺少 transport 設定區塊"
+        return False, tr("缺少 transport 設定區塊", "Missing transport section")
     api_mode = str(transport.get("api_mode") or "").strip().lower()
     if api_mode == "rest":
         base = str(transport.get("api_base_url") or "").strip()
         if not _is_valid_url(base):
-            return False, "api_base_url 無效或仍為範本值"
+            return False, tr("api_base_url 無效或仍為範本值", "api_base_url is invalid or still the template value")
     else:
         tmpl = str(transport.get("default_bank_url_template") or "").strip()
         if not _is_valid_url(tmpl):
-            return False, "default_bank_url_template 無效或仍為範本值"
+            return False, tr("default_bank_url_template 無效或仍為範本值", "default_bank_url_template is invalid or still the template value")
     return True, "ok"
 
 
@@ -143,7 +144,7 @@ def init_hindsight_config(agents_home: Path, *, apply: bool = False) -> dict[str
         return {
             "ok": False,
             "action": "init",
-            "error": "hindsight.json 已存在，拒絕覆寫；請先手動備份或使用 enable/disable",
+            "error": tr("hindsight.json 已存在，拒絕覆寫；請先手動備份或使用 enable/disable", "hindsight.json already exists; refusing to overwrite. Back it up first or use enable/disable"),
             "applied": False,
         }
     if not apply:
@@ -182,14 +183,14 @@ def disable_hindsight(
             "changed": False,
             "applied": False,
             "mode": "local_only",
-            "note": "設定檔不存在，本來就是 local_only 模式，無需變更",
+            "note": tr("設定檔不存在，本來就是 local_only 模式，無需變更", "No config file; already in local_only mode, nothing to change"),
         }
     try:
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     except Exception as exc:
-        return {"ok": False, "action": "disable", "error": f"讀取設定檔失敗: {type(exc).__name__}", "applied": False}
+        return {"ok": False, "action": "disable", "error": tr(f"讀取設定檔失敗: {type(exc).__name__}", f"Failed to read config file: {type(exc).__name__}"), "applied": False}
     if not isinstance(cfg, dict):
-        return {"ok": False, "action": "disable", "error": "設定檔格式無效", "applied": False}
+        return {"ok": False, "action": "disable", "error": tr("設定檔格式無效", "Invalid config file format"), "applied": False}
     if cfg.get("enabled") is False:
         return {"ok": True, "action": "disable", "changed": False, "applied": False, "mode": "local_only"}
     if not apply:
@@ -215,27 +216,27 @@ def enable_hindsight(
     cfg_path = agents_home / "conf" / "hindsight.json"
     if config_file is not None:
         if not config_file.is_file():
-            return {"ok": False, "action": "enable", "error": "指定的設定檔不存在", "applied": False}
+            return {"ok": False, "action": "enable", "error": tr("指定的設定檔不存在", "The specified config file does not exist"), "applied": False}
         try:
             cfg = json.loads(config_file.read_text(encoding="utf-8"))
         except Exception as exc:
-            return {"ok": False, "action": "enable", "error": f"讀取來源設定檔失敗: {type(exc).__name__}", "applied": False}
+            return {"ok": False, "action": "enable", "error": tr(f"讀取來源設定檔失敗: {type(exc).__name__}", f"Failed to read source config file: {type(exc).__name__}"), "applied": False}
     else:
         if not cfg_path.exists():
             return {
                 "ok": False,
                 "action": "enable",
-                "error": "本機尚無 hindsight.json，請先執行 hindsight init 或以 --config-file 提供設定檔路徑",
+                "error": tr("本機尚無 hindsight.json，請先執行 hindsight init 或以 --config-file 提供設定檔路徑", "No local hindsight.json; run hindsight init first or pass --config-file"),
                 "applied": False,
             }
         try:
             cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         except Exception as exc:
-            return {"ok": False, "action": "enable", "error": f"讀取設定檔失敗: {type(exc).__name__}", "applied": False}
+            return {"ok": False, "action": "enable", "error": tr(f"讀取設定檔失敗: {type(exc).__name__}", f"Failed to read config file: {type(exc).__name__}"), "applied": False}
 
     valid, msg = validate_hindsight_config(cfg)
     if not valid:
-        return {"ok": False, "action": "enable", "error": f"設定驗證失敗: {msg}", "applied": False}
+        return {"ok": False, "action": "enable", "error": tr(f"設定驗證失敗: {msg}", f"Config validation failed: {msg}"), "applied": False}
 
     if not apply:
         return {"ok": True, "action": "enable", "dry_run": True, "applied": False, "mode": "remote"}
@@ -249,13 +250,13 @@ def enable_hindsight(
     _tighten_file_permissions(cfg_path)
     out: dict[str, Any] = {"ok": True, "action": "enable", "applied": True, "mode": "remote"}
     if config_file is not None:
-        out["note"] = "已套用設定；請留意來源設定檔仍保留於原處"
+        out["note"] = tr("已套用設定；請留意來源設定檔仍保留於原處", "Config applied; note the source config file is still in its original location")
     return out
 
 
 def _mask(value: str) -> str:
     """預覽用遮蔽：只顯示是否已設定與長度，不顯示任何字元。"""
-    return f"（已設定，{len(value)} 字元）" if value else "（未設定）"
+    return tr(f"（已設定，{len(value)} 字元）", f"(set, {len(value)} chars)") if value else tr("（未設定）", "(not set)")
 
 
 def prompt_hindsight_config(
@@ -272,24 +273,24 @@ def prompt_hindsight_config(
     banks = dict(cfg.get("banks") or {}) if isinstance(cfg.get("banks"), dict) else {}
 
     def ask(prompt: str, default: str = "") -> str:
-        suffix = f"［{default}］" if default else ""
-        raw = input_fn(f"{prompt}{suffix}：").strip()
+        suffix = tr(f"［{default}］", f" [{default}]") if default else ""
+        raw = input_fn(f"{prompt}{suffix}{tr('：', ': ')}").strip()
         return raw or default
 
-    print_fn("Hindsight 遠端記憶連線設定（直接 Enter 採用［］內的值；輸入 q 取消）")
+    print_fn(tr("Hindsight 遠端記憶連線設定（直接 Enter 採用［］內的值；輸入 q 取消）", "Hindsight remote memory connection setup (press Enter to accept the value in [ ]; type q to cancel)"))
     while True:
-        mode = ask("1) 連線方式：mcp（MCP 端點）或 rest（REST API）", str(transport.get("api_mode") or "mcp")).lower()
+        mode = ask(tr("1) 連線方式：mcp（MCP 端點）或 rest（REST API）", "1) Connection type: mcp (MCP endpoint) or rest (REST API)"), str(transport.get("api_mode") or "mcp")).lower()
         if mode == "q":
             return None
         if mode in ("mcp", "rest"):
             break
-        print_fn("  請輸入 mcp 或 rest")
+        print_fn(tr("  請輸入 mcp 或 rest", "  Please enter mcp or rest"))
     transport["api_mode"] = mode
     if mode == "mcp":
-        prompt_url, key, cur = ("2) bank 端點網址（以 {bank_id} 代表 bank 名稱，例如 https://hs.example.net/mcp/{bank_id}/）",
+        prompt_url, key, cur = (tr("2) bank 端點網址（以 {bank_id} 代表 bank 名稱，例如 https://hs.example.net/mcp/{bank_id}/）", "2) Bank endpoint URL ({bank_id} stands for the bank name, e.g. https://hs.example.net/mcp/{bank_id}/)"),
                                 "default_bank_url_template", str(transport.get("default_bank_url_template") or ""))
     else:
-        prompt_url, key, cur = ("2) REST API 基底網址（例如 https://hs.example.net/v1）",
+        prompt_url, key, cur = (tr("2) REST API 基底網址（例如 https://hs.example.net/v1）", "2) REST API base URL (e.g. https://hs.example.net/v1)"),
                                 "api_base_url", str(transport.get("api_base_url") or ""))
     while True:
         url = ask(prompt_url, "" if "example.com" in cur else cur)
@@ -297,44 +298,44 @@ def prompt_hindsight_config(
             return None
         if _is_valid_url(url):
             break
-        print_fn("  網址須為 http:// 或 https:// 開頭的完整網址，且不可是範本值")
+        print_fn(tr("  網址須為 http:// 或 https:// 開頭的完整網址，且不可是範本值", "  The URL must be a full http:// or https:// URL and not the template value"))
     transport[key] = url
     while True:
-        shared = ask("3) 共用 bank 名稱", str(banks.get("shared") or "shared"))
+        shared = ask(tr("3) 共用 bank 名稱", "3) Shared bank name"), str(banks.get("shared") or "shared"))
         if shared.lower() == "q":
             return None
         if _BANK_NAME_RE.match(shared):
             break
-        print_fn("  bank 名稱只能包含英數字、底線、點與連字號（最多 64 字）")
+        print_fn(tr("  bank 名稱只能包含英數字、底線、點與連字號（最多 64 字）", "  Bank names may only contain letters, digits, underscores, dots and hyphens (max 64)"))
     banks["shared"] = shared
     has_cf = bool(auth.get("cf_access_client_id"))
     cur_auth = "cf" if has_cf else ("bearer" if auth.get("mcp_bearer_token") else "none")
     while True:
-        kind = ask("4) 驗證方式：none（不需要）／bearer（Bearer token）／cf（Cloudflare Access）", cur_auth).lower()
+        kind = ask(tr("4) 驗證方式：none（不需要）／bearer（Bearer token）／cf（Cloudflare Access）", "4) Authentication: none / bearer (Bearer token) / cf (Cloudflare Access)"), cur_auth).lower()
         if kind == "q":
             return None
         if kind in ("none", "bearer", "cf"):
             break
-        print_fn("  請輸入 none、bearer 或 cf")
+        print_fn(tr("  請輸入 none、bearer 或 cf", "  Please enter none, bearer or cf"))
     if kind == "none":
         auth = {k: v for k, v in auth.items() if k not in ("mcp_bearer_token", "cf_access_client_id", "cf_access_client_secret")}
     elif kind == "bearer":
-        token = secret_fn("   Bearer token（輸入不顯示；直接 Enter 沿用既有值）：").strip() or str(auth.get("mcp_bearer_token") or "")
+        token = secret_fn(tr("   Bearer token（輸入不顯示；直接 Enter 沿用既有值）：", "   Bearer token (hidden; press Enter to keep the existing value): ")).strip() or str(auth.get("mcp_bearer_token") or "")
         if not token:
-            print_fn("  未輸入 token，已取消")
+            print_fn(tr("  未輸入 token，已取消", "  No token entered; cancelled"))
             return None
         auth["mcp_bearer_token"] = token
         auth.pop("cf_access_client_id", None)
         auth.pop("cf_access_client_secret", None)
     else:
         cid = ask("   CF-Access-Client-Id", str(auth.get("cf_access_client_id") or ""))
-        csec = secret_fn("   CF-Access-Client-Secret（輸入不顯示；直接 Enter 沿用既有值）：").strip() or str(auth.get("cf_access_client_secret") or "")
+        csec = secret_fn(tr("   CF-Access-Client-Secret（輸入不顯示；直接 Enter 沿用既有值）：", "   CF-Access-Client-Secret (hidden; press Enter to keep the existing value): ")).strip() or str(auth.get("cf_access_client_secret") or "")
         if not cid or not csec:
-            print_fn("  Cloudflare Access 需同時提供 Client Id 與 Secret，已取消")
+            print_fn(tr("  Cloudflare Access 需同時提供 Client Id 與 Secret，已取消", "  Cloudflare Access needs both a Client Id and a Secret; cancelled"))
             return None
         auth["cf_access_client_id"] = cid
         auth["cf_access_client_secret"] = csec
-        tok = secret_fn("   另需 Bearer token 嗎？（輸入不顯示；直接 Enter 略過）：").strip()
+        tok = secret_fn(tr("   另需 Bearer token 嗎？（輸入不顯示；直接 Enter 略過）：", "   Also need a Bearer token? (hidden; press Enter to skip): ")).strip()
         if tok:
             auth["mcp_bearer_token"] = tok
     cfg["transport"] = transport
@@ -342,14 +343,14 @@ def prompt_hindsight_config(
     cfg["banks"] = banks
     cfg["enabled"] = True
 
-    print_fn("預覽（金鑰已遮蔽）：")
-    print_fn(f"  連線方式：{mode}")
-    print_fn(f"  網址：{url}")
-    print_fn(f"  共用 bank：{shared}")
-    print_fn(f"  驗證：{kind}" + "".join(f"，{k} {_mask(str(auth.get(k) or ''))}" for k in _SECRET_AUTH_KEYS if auth.get(k)))
-    confirm = input_fn("寫入並啟用？[y/N]：").strip().lower()
+    print_fn(tr("預覽（金鑰已遮蔽）：", "Preview (secrets masked):"))
+    print_fn(tr(f"  連線方式：{mode}", f"  Connection type: {mode}"))
+    print_fn(tr(f"  網址：{url}", f"  URL: {url}"))
+    print_fn(tr(f"  共用 bank：{shared}", f"  Shared bank: {shared}"))
+    print_fn(tr(f"  驗證：{kind}", f"  Authentication: {kind}") + "".join(f"{tr('，', ', ')}{k} {_mask(str(auth.get(k) or ''))}" for k in _SECRET_AUTH_KEYS if auth.get(k)))
+    confirm = input_fn(tr("寫入並啟用？[y/N]：", "Write and enable? [y/N]: ")).strip().lower()
     if confirm not in ("y", "yes"):
-        print_fn("已取消，未寫入任何檔案")
+        print_fn(tr("已取消，未寫入任何檔案", "Cancelled; nothing was written"))
         return None
     return cfg
 
@@ -364,7 +365,7 @@ def setup_hindsight(
     """寫入引導產生的設定（驗證、備份既有檔、原子寫入、權限 600）。輸出不含任何憑證。"""
     valid, msg = validate_hindsight_config(cfg)
     if not valid:
-        return {"ok": False, "action": "setup", "error": f"設定驗證失敗: {msg}", "applied": False}
+        return {"ok": False, "action": "setup", "error": tr(f"設定驗證失敗: {msg}", f"Config validation failed: {msg}"), "applied": False}
     cfg_path = agents_home / "conf" / "hindsight.json"
     if not apply:
         return {"ok": True, "action": "setup", "dry_run": True, "applied": False, "mode": "remote", "target": "conf/hindsight.json"}

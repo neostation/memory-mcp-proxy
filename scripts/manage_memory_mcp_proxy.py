@@ -3,7 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["cryptography>=42"]
 # ///
-"""Cross-platform lifecycle manager for the local Memory MCP Proxy (macOS LaunchAgent & Windows Scheduled Task)."""
+"""Cross-platform lifecycle manager for the local Memory MCP Proxy (macOS LaunchAgent, Windows Scheduled Task, Linux systemd user service)."""
 
 from __future__ import annotations
 

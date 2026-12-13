@@ -5,6 +5,7 @@
 # ///
 """
 security/pairing.py - 零信任設備身分、6 位數 SAS 審核與白名單管理
+English: zero-trust device identity, 6-digit SAS verification and allowlist.
 提供：
 1. 設備公私鑰指紋提取
 2. 對稱式 6 位數安全比對碼 (Short Authentication String, SAS) 生成

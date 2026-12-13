@@ -1,4 +1,7 @@
-"""記憶雙層隱私與憑證隔離守衛（第 1 層秘密阻斷/遮罩 + 第 2 層 Local-Only 隔離）。"""
+"""記憶雙層隱私與憑證隔離守衛（第 1 層秘密阻斷/遮罩 + 第 2 層 Local-Only 隔離）。
+
+English: two-layer privacy guard (secret blocking/masking and local-only isolation).
+"""
 
 from __future__ import annotations
 

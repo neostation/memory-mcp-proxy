@@ -8,6 +8,8 @@ import re
 import sys
 from typing import Dict, Mapping, Optional
 
+from .i18n import tr
+
 _DARWIN_SYSTEM_SYMLINKS = frozenset({"/var", "/tmp", "/etc"})
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 
@@ -133,29 +135,29 @@ class PolicyViolationError(RuntimeError):
 def normalize_rel_path(raw_path: str) -> str:
     """正規化相對路徑；若為絕對路徑、含 '..'、控制字元或 Windows 保留名稱則拋出例外。"""
     if not isinstance(raw_path, str) or not raw_path.strip():
-        raise PolicyViolationError("空白或無效的路徑")
+        raise PolicyViolationError(tr("空白或無效的路徑", "Empty or invalid path"))
     if "\x00" in raw_path:
-        raise PolicyViolationError("路徑含 NUL 字元")
+        raise PolicyViolationError(tr("路徑含 NUL 字元", "Path contains a NUL character"))
     if raw_path.startswith(("/", "\\")) or _DRIVE_PREFIX_RE.match(raw_path):
-        raise PolicyViolationError(f"拒絕絕對路徑或磁碟機前綴: {raw_path!r}")
+        raise PolicyViolationError(tr(f"拒絕絕對路徑或磁碟機前綴: {raw_path!r}", f"Absolute paths and drive prefixes are not allowed: {raw_path!r}"))
 
     unified = raw_path.replace("\\", "/")
     if "//" in unified:
-        raise PolicyViolationError(f"路徑含重複斜線: {raw_path!r}")
+        raise PolicyViolationError(tr(f"路徑含重複斜線: {raw_path!r}", f"Path contains repeated slashes: {raw_path!r}"))
 
     parts = unified.split("/")
     for seg in parts:
         if not seg or seg in (".", ".."):
-            raise PolicyViolationError(f"路徑含非法區段: {raw_path!r}")
+            raise PolicyViolationError(tr(f"路徑含非法區段: {raw_path!r}", f"Path contains an invalid segment: {raw_path!r}"))
         if ":" in seg:
-            raise PolicyViolationError(f"路徑區段含冒號（Windows 不相容）: {raw_path!r}")
+            raise PolicyViolationError(tr(f"路徑區段含冒號（Windows 不相容）: {raw_path!r}", f"Path segment contains a colon (incompatible with Windows): {raw_path!r}"))
         if seg.endswith(".") or seg.endswith(" "):
-            raise PolicyViolationError(f"路徑區段結尾不可為點或空白: {raw_path!r}")
+            raise PolicyViolationError(tr(f"路徑區段結尾不可為點或空白: {raw_path!r}", f"Path segments cannot end with a dot or space: {raw_path!r}"))
         stem = seg.split(".", 1)[0].upper()
         if stem in WINDOWS_RESERVED_NAMES:
-            raise PolicyViolationError(f"路徑含 Windows 保留裝置名稱: {raw_path!r}")
+            raise PolicyViolationError(tr(f"路徑含 Windows 保留裝置名稱: {raw_path!r}", f"Path contains a reserved Windows device name: {raw_path!r}"))
         if re.search(r"~\d+(?:\.|$)", seg):
-            raise PolicyViolationError(f"路徑含 Windows 8.3 短檔名形式: {raw_path!r}")
+            raise PolicyViolationError(tr(f"路徑含 Windows 8.3 短檔名形式: {raw_path!r}", f"Path contains a Windows 8.3 short name: {raw_path!r}"))
 
     return "/".join(parts)
 
@@ -207,9 +209,9 @@ def validate_managed_rel_path(rel_path: str) -> str:
     """驗證受管目標路徑同時通過正規化、非保護清單與白名單檢查。"""
     norm = normalize_rel_path(rel_path)
     if is_protected_rel_path(norm):
-        raise PolicyViolationError(f"拒絕寫入受保護路徑: {rel_path!r}")
+        raise PolicyViolationError(tr(f"拒絕寫入受保護路徑: {rel_path!r}", f"Refusing to write to a protected path: {rel_path!r}"))
     if not is_whitelisted_rel_path(norm):
-        raise PolicyViolationError(f"拒絕寫入白名單外路徑: {rel_path!r}")
+        raise PolicyViolationError(tr(f"拒絕寫入白名單外路徑: {rel_path!r}", f"Refusing to write outside the allowlist: {rel_path!r}"))
     return norm
 
 
@@ -235,21 +237,21 @@ def assert_no_symlink_components(target: Path, *, anchor: Optional[Path] = None)
     if anchor is not None:
         expanded_anchor = anchor.expanduser()
         if is_link_or_reparse(expanded_anchor):
-            raise PolicyViolationError(f"拒絕符號連結基準目錄: {expanded_anchor}")
+            raise PolicyViolationError(tr(f"拒絕符號連結基準目錄: {expanded_anchor}", f"Refusing a symlinked base directory: {expanded_anchor}"))
         try:
             rel = expanded_target.relative_to(expanded_anchor)
         except ValueError as exc:
-            raise PolicyViolationError(f"路徑 {expanded_target} 不在允許範圍 {expanded_anchor} 內") from exc
+            raise PolicyViolationError(tr(f"路徑 {expanded_target} 不在允許範圍 {expanded_anchor} 內", f"Path {expanded_target} is outside the allowed scope {expanded_anchor}")) from exc
         cur = expanded_anchor
         for part in rel.parts:
             cur = cur / part
             if is_link_or_reparse(cur):
-                raise PolicyViolationError(f"偵測到符號連結路徑區段: {cur}")
+                raise PolicyViolationError(tr(f"偵測到符號連結路徑區段: {cur}", f"Symlinked path segment detected: {cur}"))
         return
 
     # 無 anchor 時，從根目錄起逐段檢查至 target（僅在 macOS 略過 /var、/tmp、/etc 系統符號連結）
     if is_link_or_reparse(expanded_target):
-        raise PolicyViolationError(f"偵測到符號連結目標: {expanded_target}")
+        raise PolicyViolationError(tr(f"偵測到符號連結目標: {expanded_target}", f"Symlinked target detected: {expanded_target}"))
     abs_target = Path(os.path.abspath(str(expanded_target)))
     parts = abs_target.parts
     if not parts:
@@ -260,7 +262,7 @@ def assert_no_symlink_components(target: Path, *, anchor: Optional[Path] = None)
         if sys.platform == "darwin" and str(cur) in _DARWIN_SYSTEM_SYMLINKS:
             continue
         if is_link_or_reparse(cur):
-            raise PolicyViolationError(f"偵測到符號連結路徑區段: {cur}")
+            raise PolicyViolationError(tr(f"偵測到符號連結路徑區段: {cur}", f"Symlinked path segment detected: {cur}"))
 
 
 def validate_safe_target(base_dir: Path, rel_path: str, *, anchor: Optional[Path] = None) -> Path:

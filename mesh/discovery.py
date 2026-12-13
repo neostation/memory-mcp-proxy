@@ -5,6 +5,7 @@
 # ///
 """
 mesh/discovery.py - 純局域網 UDP 廣播探針與 Multi-Key HMAC 握手驗證
+English: LAN UDP broadcast discovery with multi-key HMAC handshake.
 實現零配置同 Key 自動發現與群組隔離：
 1. 時間戳記防重放 (Timestamp Window ±30s)
 2. Nonce 雜湊防重複攻擊

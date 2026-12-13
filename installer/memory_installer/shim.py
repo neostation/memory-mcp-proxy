@@ -14,6 +14,7 @@ from .apply import _clear_active_tx, _record_created_file_hash, _write_tx_state
 from .fs_ops import atomic_write_bytes, copy_file_atomic, mkdir_safe, read_file_once, resolve_checked_path, unlink_safe
 from .policy import PolicyViolationError, assert_no_symlink_components, is_link_or_reparse
 from .restore import create_exclusive_backup_dir, restore_from_backup, write_restore_artifacts
+from .i18n import tr
 from .script_builders import POSIX_SHIM_CONTENT, WINDOWS_SHIM_CONTENT
 
 SHIM_STATE_FILENAME = "installer_shim_state.json"
@@ -71,7 +72,7 @@ def execute_shim(
 
     path_entries = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
     in_path = str(bin_dir) in path_entries
-    path_advice = None if in_path else f"建議將 {bin_dir} 加入 PATH 環境變數（本工具不自動修改 shell 設定檔）"
+    path_advice = None if in_path else tr(f"建議將 {bin_dir} 加入 PATH 環境變數（本工具不自動修改 shell 設定檔）", f"Add {bin_dir} to your PATH (this tool does not edit shell config files)")
 
     if remove:
         if not shim_path.exists():
@@ -85,7 +86,7 @@ def execute_shim(
                 "shim_path": str(shim_path),
             }
         if not shim_path.is_file():
-            return {"ok": False, "mode": "shim", "exit_code": 2, "error": f"目標非一般檔案，拒絕移除: {shim_path}"}
+            return {"ok": False, "mode": "shim", "exit_code": 2, "error": tr(f"目標非一般檔案，拒絕移除: {shim_path}", f"Target is not a regular file; refusing to remove: {shim_path}")}
 
         state = _load_shim_state(state_path, anchor=home_dir)
         rec = state.get(str(shim_path))
@@ -99,7 +100,7 @@ def execute_shim(
                 "applied": False,
                 "exit_code": 2,
                 "shim_path": str(shim_path),
-                "error": "捷徑內容與記錄雜湊不符（可能經使用者修改或非本工具建立），已保留未刪除",
+                "error": tr("捷徑內容與記錄雜湊不符（可能經使用者修改或非本工具建立），已保留未刪除", "Shortcut content does not match the recorded hash (edited by the user or not created by this tool); kept"),
             }
         backup_raw = rec.get("backup_path") if isinstance(rec, dict) else None
         backup_sha = rec.get("backup_sha256") if isinstance(rec, dict) else None
@@ -159,7 +160,7 @@ def execute_shim(
     cur_mode: int = 0o755
     if exists:
         if not shim_path.is_file():
-            return {"ok": False, "mode": "shim", "exit_code": 2, "error": f"目標非一般檔案，拒絕覆蓋: {shim_path}"}
+            return {"ok": False, "mode": "shim", "exit_code": 2, "error": tr(f"目標非一般檔案，拒絕覆蓋: {shim_path}", f"Target is not a regular file; refusing to overwrite: {shim_path}")}
         _, cur_sha = read_file_once(shim_path, anchor=home_dir)
         cur_mode = shim_path.lstat().st_mode & 0o777
         if cur_sha == expected_sha:
@@ -178,7 +179,7 @@ def execute_shim(
                 "dry_run": not apply,
                 "exit_code": 2,
                 "shim_path": str(shim_path),
-                "error": "目標位置已有非本工具建立或經使用者修改之檔案，預設拒絕覆蓋（若確定取代請加上 --replace-shim）",
+                "error": tr("目標位置已有非本工具建立或經使用者修改之檔案，預設拒絕覆蓋（若確定取代請加上 --replace-shim）", "A file not created by this tool (or edited by the user) already exists there; refusing to overwrite by default (add --replace-shim to replace it)"),
                 "path_advice": path_advice,
             }
     else:

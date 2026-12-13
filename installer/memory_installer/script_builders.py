@@ -11,6 +11,8 @@ import re
 import shutil
 from typing import Dict, Tuple
 
+from .i18n import tr
+
 # 已知正確的 .NET 完全限定型別名單（附官方型別命名空間說明）
 # 新增 PowerShell 腳本型別引用時，必須同步更新此名單並於實機驗證。
 KNOWN_DOTNET_TYPES: Dict[str, Tuple[str, ...]] = {
@@ -35,49 +37,49 @@ EXTERNAL_SCRIPT_INVENTORY: Tuple[Dict[str, str], ...] = (
         "name": "build_acl_sid_query_script",
         "interpreter": "powershell",
         "source": "memory_installer/script_builders.py",
-        "verification": "靜態 .NET 型別白名單與括號／引號平衡；有 PowerShell 時執行 Parser::ParseInput 與型別解析",
+        "verification": tr("靜態 .NET 型別白名單與括號／引號平衡；有 PowerShell 時執行 Parser::ParseInput 與型別解析", "Static .NET type allowlist and bracket/quote balance; Parser::ParseInput and type resolution when PowerShell is available"),
     },
     {
         "name": "build_acl_remove_sid_script",
         "interpreter": "powershell",
         "source": "memory_installer/script_builders.py",
-        "verification": "靜態 .NET 型別白名單與括號／引號平衡、SID 嚴格驗證；有 PowerShell 時執行語法與型別解析",
+        "verification": tr("靜態 .NET 型別白名單與括號／引號平衡、SID 嚴格驗證；有 PowerShell 時執行語法與型別解析", "Static .NET type allowlist, bracket/quote balance and strict SID validation; syntax and type parsing when PowerShell is available"),
     },
     {
         "name": "build_acl_save_sddl_script",
         "interpreter": "powershell",
         "source": "memory_installer/script_builders.py",
-        "verification": "靜態括號／引號平衡與單引號跳脫；有 PowerShell 時執行語法解析",
+        "verification": tr("靜態括號／引號平衡與單引號跳脫；有 PowerShell 時執行語法解析", "Static bracket/quote balance and single-quote escaping; syntax parsing when PowerShell is available"),
     },
     {
         "name": "build_acl_restore_sddl_script",
         "interpreter": "powershell",
         "source": "memory_installer/script_builders.py",
-        "verification": "靜態括號／引號平衡與單引號／控制字元驗證；有 PowerShell 時執行語法解析",
+        "verification": tr("靜態括號／引號平衡與單引號／控制字元驗證；有 PowerShell 時執行語法解析", "Static bracket/quote balance and single-quote/control-character validation; syntax parsing when PowerShell is available"),
     },
     {
         "name": "install.ps1",
         "interpreter": "powershell",
         "source": "installer/install.ps1",
-        "verification": "靜態 .NET 型別白名單與括號／引號平衡；有 PowerShell 時執行 Parser::ParseInput 與型別解析",
+        "verification": tr("靜態 .NET 型別白名單與括號／引號平衡；有 PowerShell 時執行 Parser::ParseInput 與型別解析", "Static .NET type allowlist and bracket/quote balance; Parser::ParseInput and type resolution when PowerShell is available"),
     },
     {
         "name": "posix_shim",
         "interpreter": "sh",
         "source": "memory_installer/script_builders.py (POSIX_SHIM_CONTENT)",
-        "verification": "靜態 shebang 與 set -eu 檢查；有 sh 時執行 sh -n 語法檢查",
+        "verification": tr("靜態 shebang 與 set -eu 檢查；有 sh 時執行 sh -n 語法檢查", "Static shebang and set -eu check; sh -n syntax check when sh is available"),
     },
     {
         "name": "install.sh",
         "interpreter": "bash",
         "source": "installer/install.sh",
-        "verification": "靜態 shebang 與 set -euo pipefail 檢查；有 bash 時執行 bash -n 語法檢查",
+        "verification": tr("靜態 shebang 與 set -euo pipefail 檢查；有 bash 時執行 bash -n 語法檢查", "Static shebang and set -euo pipefail check; bash -n syntax check when bash is available"),
     },
     {
         "name": "windows_shim",
         "interpreter": "cmd",
         "source": "memory_installer/script_builders.py (WINDOWS_SHIM_CONTENT)",
-        "verification": "靜態 @echo off、CRLF 換行、括號／引號平衡與 exit /b 檢查；Windows 環境檢查可執行環境",
+        "verification": tr("靜態 @echo off、CRLF 換行、括號／引號平衡與 exit /b 檢查；Windows 環境檢查可執行環境", "Static @echo off, CRLF, bracket/quote balance and exit /b checks; runtime check on Windows"),
     },
 )
 
@@ -119,7 +121,7 @@ WINDOWS_SHIM_CONTENT = (
 def _validate_literal_no_ctrl(value: str, *, field: str) -> str:
     """拒絕包含 NUL 或換行控制字元的字串，避免破壞單行腳本結構。"""
     if any(ch in value for ch in ("\x00", "\r", "\n")):
-        raise ValueError(f"{field} 不可包含控制字元或換行")
+        raise ValueError(tr(f"{field} 不可包含控制字元或換行", f"{field} cannot contain control characters or line breaks"))
     return value
 
 
@@ -133,7 +135,7 @@ def validate_windows_sid(sid_str: str) -> str:
     """嚴格驗證 Windows SID 格式並回傳標準大寫字串。"""
     sid_clean = sid_str.strip().upper()
     if not _SID_PATTERN.match(sid_clean):
-        raise ValueError(f"無效的 SID: {sid_str}")
+        raise ValueError(tr(f"無效的 SID: {sid_str}", f"Invalid SID: {sid_str}"))
     return sid_clean
 
 

@@ -14,6 +14,7 @@ from .apply import _clear_active_tx, _record_created_file_hash, _write_tx_state
 from .fs_ops import atomic_write_bytes, copy_file_atomic, mkdir_safe, read_file_once, resolve_checked_path
 from .policy import PolicyViolationError, assert_no_symlink_components, is_link_or_reparse
 from .redact import redact_mapping, redact_text
+from .i18n import tr
 from .restore import create_exclusive_backup_dir, restore_from_backup, write_restore_artifacts
 
 TRIGGER_BEGIN = "<!-- BEGIN MEMORY_INSTALL_TRIGGER -->"
@@ -23,7 +24,7 @@ TRIGGER_STATE_FILENAME = "installer_trigger_state.json"
 _TRIGGER_LINES = (
     TRIGGER_BEGIN,
     "## 記憶安裝與維護觸發（Memory Install Trigger）",
-    "- **觸發語句**：「記憶安裝」、「記憶升級」、「記憶修復」、「記憶安裝狀態」。",
+    "- **觸發語句**：「記憶安裝」、「記憶升級」、「記憶修復」、「記憶安裝狀態」；English: \"install memory\", \"upgrade memory\", \"repair memory\", \"memory install status\"。",
     "- **預授權範圍**：僅限預覽與狀態查詢（`status` 與不帶 `--apply` 之 `auto`／`new`／`upgrade`／`update`／`repair` 乾跑）。",
     "- **變更控制**：任何含 `--apply` 或實質寫入／服務變更之操作皆屬受控變更，必須每次取得使用者明確確認，嚴禁預授權。",
     "- **macOS / Linux 呼叫**：`~/.local/bin/memory-installer <status|auto|new|upgrade|update|repair>` 或 `uv run --script ~/.agents/scripts/memory_install.py <模式>`。",
@@ -61,13 +62,13 @@ def _compute_trigger_update(
     b_count = raw_bytes.count(begin_b)
     e_count = raw_bytes.count(end_b)
     if b_count > 1 or e_count > 1 or b_count != e_count:
-        raise ValueError("AGENTS.md 內偵測到重複或不成對的 MEMORY_INSTALL_TRIGGER 區塊，拒絕修改")
+        raise ValueError(tr("AGENTS.md 內偵測到重複或不成對的 MEMORY_INSTALL_TRIGGER 區塊，拒絕修改", "Duplicate or unpaired MEMORY_INSTALL_TRIGGER blocks found in AGENTS.md; refusing to modify"))
 
     if b_count == 1:
         b_idx = raw_bytes.index(begin_b)
         e_idx = raw_bytes.index(end_b)
         if e_idx < b_idx:
-            raise ValueError("AGENTS.md 內的 MEMORY_INSTALL_TRIGGER 標記順序錯誤，拒絕修改")
+            raise ValueError(tr("AGENTS.md 內的 MEMORY_INSTALL_TRIGGER 標記順序錯誤，拒絕修改", "MEMORY_INSTALL_TRIGGER markers in AGENTS.md are out of order; refusing to modify"))
         e_end = e_idx + len(end_b)
         if remove:
             # D35：優先依插入記錄精確反向還原；若相鄰內容已變動則采保守移除
@@ -88,7 +89,7 @@ def _compute_trigger_update(
                     pass
 
             # 保守移除：僅移除區塊與本工具所加分隔，不吃掉使用者相鄰內容
-            note = "偵測到區塊附近內容或換行曾被編輯，已採保守移除（保留相鄰使用者內容）"
+            note = tr("偵測到區塊附近內容或換行曾被編輯，已採保守移除（保留相鄰使用者內容）", "Content or line breaks near the block were edited; removed conservatively (adjacent user content kept)")
             prefix = raw_bytes[:b_idx]
             suffix = raw_bytes[e_end:]
             if isinstance(recorded_insert, dict):
@@ -160,7 +161,7 @@ def execute_trigger(
             if os.name != "nt":
                 orig_mode = agents_md.lstat().st_mode & 0o777
         except Exception as exc:
-            return {"ok": False, "mode": "trigger", "exit_code": 2, "error": f"讀取 AGENTS.md 失敗: {exc}"}
+            return {"ok": False, "mode": "trigger", "exit_code": 2, "error": tr(f"讀取 AGENTS.md 失敗: {exc}", f"Failed to read AGENTS.md: {exc}")}
 
     trig_state = _load_trigger_state(state_path, anchor=home_dir)
     recorded_insert = trig_state.get(str(agents_md))
@@ -183,7 +184,7 @@ def execute_trigger(
             "dry_run": not apply,
             "exit_code": 0,
             "target": str(agents_md),
-            "sync_notice": "此變更會隨同步散布到其他設備",
+            "sync_notice": tr("此變更會隨同步散布到其他設備", "This change will spread to other devices through sync"),
         }, agents_home=agents_home if apply else None)
 
     tx_started_at_ns = time.time_ns()
@@ -243,7 +244,7 @@ def execute_trigger(
             "applied": True,
             "exit_code": 0,
             "target": str(agents_md),
-            "sync_notice": "此變更會隨同步散布到其他設備",
+            "sync_notice": tr("此變更會隨同步散布到其他設備", "This change will spread to other devices through sync"),
             "restore": restore_info,
         }
         if note:
@@ -274,6 +275,6 @@ def execute_trigger(
             "rolled_back": False,
             "rollback_incomplete": True,
             "exit_code": 3,
-            "error": redact_text(f"觸發區塊回滾未完成: {exc}", agents_home=agents_home),
+            "error": redact_text(tr(f"觸發區塊回滾未完成: {exc}", f"Trigger block rollback incomplete: {exc}"), agents_home=agents_home),
             "rollback": rb,
         }, agents_home=agents_home)

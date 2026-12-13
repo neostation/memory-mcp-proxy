@@ -5,6 +5,7 @@
 # ///
 """
 security/notify.py - 桌面版原生系統通知與審核彈窗
+English: native desktop notifications and approval prompts.
 支援：
 1. macOS 原生 osascript 系統彈窗對話框
 2. Windows Toast / PowerShell 彈窗

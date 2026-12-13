@@ -12,6 +12,7 @@ from . import DEFAULT_PROXY_PORT
 from . import read_installer_version
 from .clients import plan_clients
 from .fs_ops import resolve_checked_path
+from .i18n import tr
 
 VALID_MODES = ("auto", "new", "upgrade", "update", "repair", "ok", "restore")
 
@@ -42,7 +43,7 @@ def build_plan(
 ) -> Dict[str, Any]:
     """依環境偵測結果與指定模式建立執行計畫（預設僅供預覽）。"""
     if mode not in VALID_MODES:
-        raise ValueError(f"不支援的模式: {mode}")
+        raise ValueError(tr(f"不支援的模式: {mode}", f"Unsupported mode: {mode}"))
 
     effective_mode = env["recommended_mode"] if mode == "auto" else mode
     ahome = resolve_checked_path(agents_home or Path(env["agents_home"]))
@@ -99,9 +100,9 @@ def build_plan(
         "service_commands": service_commands,
         "service_definition_action": "preserve" if bool(env.get("existing_state", {}).get("has_proxy")) else "create",
         "service_definition_note": (
-            "將保留既有任務定義（不改寫執行檔或參數，避免影響防火牆放行規則）"
+            tr("將保留既有任務定義（不改寫執行檔或參數，避免影響防火牆放行規則）", "The existing task definition will be kept (executable and arguments unchanged, so firewall rules still apply)")
             if bool(env.get("existing_state", {}).get("has_proxy"))
-            else "將建立新的服務任務定義"
+            else tr("將建立新的服務任務定義", "A new service task definition will be created")
         ),
         "client_actions": client_actions,
         "indeterminate_reasons": list(env.get("indeterminate_reasons", [])) if effective_mode == "indeterminate" else [],
@@ -123,5 +124,5 @@ def build_plan(
             if strict_permissions
             else []
         ),
-        "clients_note": "已檢查四個客戶端（Claude Code、Codex、Gemini CLI、Antigravity）MCP 接線與全域政策匯入（預覽不讀取 token）",
+        "clients_note": tr("已檢查四個客戶端（Claude Code、Codex、Gemini CLI、Antigravity）MCP 接線與全域政策匯入（預覽不讀取 token）", "Checked MCP wiring and global policy import for four clients (Claude Code, Codex, Gemini CLI, Antigravity) (preview does not read tokens)"),
     }

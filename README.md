@@ -45,7 +45,7 @@ memory-mcp-proxy 是在本機執行的 [MCP](https://modelcontextprotocol.io/) �
 
 3. 重新啟動 AI 助理即可使用。確認服務：`./install.sh status`。
 
-`auto` 會自動判斷要新安裝、升級、更新或修復。新安裝時會詢問並建立預設的 `~/.agents/AGENTS.md`（已存在則不動）。
+`auto` 會自動判斷要新安裝、升級、更新或修復。安裝程式依系統語言顯示正體中文或英文，可用 `--lang zh-TW` 或 `--lang en` 指定。新安裝時會詢問並建立預設的 `~/.agents/AGENTS.md`（已存在則不動）。
 
 ### 資料位置
 
@@ -70,9 +70,19 @@ memory-mcp-proxy 是在本機執行的 [MCP](https://modelcontextprotocol.io/) �
 1. 第一台產生群組金鑰：`./install.sh pair --generate-key --group <群組> --apply`
 2. 用離線等可信方式把 `~/.agents/conf/<群組>.key` 複製到其他設備（不要經由聊天傳送），在該設備匯入：`./install.sh pair --key-file <金鑰檔> --apply`
 3. 兩台各自執行 `./install.sh pair --group <群組> --interactive --apply`，依畫面輸入對端指紋、核對 SAS 後核准。
-4. 對 AI 助理說「記憶同步」確認結果。
+4. 對 AI 助理說「記憶同步」（或英文 "Sync memory"）確認結果。
 
 設備之間需互通 UDP 49200 與 TCP 49201。
+
+## 常用說法
+
+預設的 `AGENTS.md` 讓 AI 助理認得下列說法（中英文皆可），不需額外確認：
+
+| 說法 | 動作 |
+|---|---|
+| 「記住：…」／"Remember: …" | 寫入記憶 |
+| 「查記憶：…」／"Recall: …" | 查詢記憶 |
+| 「記憶同步」／"Sync memory" | 立即與其他設備同步 |
 
 ## MCP 工具
 
@@ -95,6 +105,12 @@ memory-mcp-proxy 是在本機執行的 [MCP](https://modelcontextprotocol.io/) �
 ## 開發
 
 開發環境、測試與規範（含多個 AI 代理並行開發的做法）見 [AGENTS.md](AGENTS.md)；參與方式見 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+## 相依套件與致謝
+
+- [cryptography](https://github.com/pyca/cryptography)（Apache-2.0／BSD）：設備間加密，由 uv 於安裝時取得，不隨本專案散布。
+- [Model Context Protocol](https://modelcontextprotocol.io/)：AI 助理與本服務之間的通訊協定。
+- [Hindsight](https://github.com/hindsightai/hindsight)（MIT）：選用的遠端記憶服務。
 
 ## 授權
 

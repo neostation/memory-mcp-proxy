@@ -19,6 +19,7 @@ import urllib.request
 from . import DEFAULT_PROXY_PORT
 from .clients import load_unfixable_acl_paths, probe_clients
 from .fs_ops import read_file_once, resolve_checked_path
+from .i18n import tr
 from .redact import redact_mapping
 from .restore import list_incomplete_backups
 
@@ -244,18 +245,18 @@ def probe_environment(
     if has_proxy:
         if running_version is None:
             drift_status = "indeterminate"
-            drift_reason = "無法取得執行中服務版本，無法判定版本是否一致"
+            drift_reason = tr("無法取得執行中服務版本，無法判定版本是否一致", "Cannot get the running service version; cannot tell whether versions match")
             drift_action = "inspect_service"
         elif installed_proxy_version is not None and installed_proxy_version != running_version:
             drift_status = "drift"
             drift_action = "update_and_restart"
             if is_version_older(running_version, installed_proxy_version):
-                drift_reason = f"磁碟檔案已是新版（{installed_proxy_version}），但服務仍執行舊版（{running_version}）"
+                drift_reason = tr(f"磁碟檔案已是新版（{installed_proxy_version}），但服務仍執行舊版（{running_version}）", f"Files on disk are the new version ({installed_proxy_version}) but the service still runs the old version ({running_version})")
             else:
-                drift_reason = f"磁碟檔案為舊版（{installed_proxy_version}），但服務執行新版（{running_version}）"
+                drift_reason = tr(f"磁碟檔案為舊版（{installed_proxy_version}），但服務執行新版（{running_version}）", f"Files on disk are the old version ({installed_proxy_version}) but the service runs the new version ({running_version})")
         elif manifest is not None and not files_match:
             drift_status = "hash_mismatch"
-            drift_reason = f"版本一致但已安裝檔案雜湊與清冊不符（{len(file_mismatches)} 項）"
+            drift_reason = tr(f"版本一致但已安裝檔案雜湊與清冊不符（{len(file_mismatches)} 項）", f"Versions match but installed file hashes differ from the manifest ({len(file_mismatches)} items)")
             drift_action = "update_and_restart"
         else:
             drift_status = "consistent"
@@ -267,26 +268,26 @@ def probe_environment(
         recommended_mode = "upgrade"
     elif installed_proxy_version is None:
         recommended_mode = "indeterminate"
-        indeterminate_reasons.append("無法解析已安裝的 PROXY_VERSION")
+        indeterminate_reasons.append(tr("無法解析已安裝的 PROXY_VERSION", "Cannot parse the installed PROXY_VERSION"))
     elif drift_status == "drift":
         recommended_mode = "indeterminate"
-        indeterminate_reasons.append(f"版本漂移：{drift_reason}，建議使用 update 模式更新並重啟")
+        indeterminate_reasons.append(tr(f"版本漂移：{drift_reason}，建議使用 update 模式更新並重啟", f"Version drift: {drift_reason}; use update mode to update and restart"))
     elif payload_version and is_version_older(installed_proxy_version, payload_version):
         recommended_mode = "update"
     elif payload_version and is_version_newer(installed_proxy_version, payload_version):
         recommended_mode = "indeterminate"
         indeterminate_reasons.append(
-            f"已安裝版本（{installed_proxy_version}）高於清冊版本（{payload_version}），疑似降版，無法自動判定"
+            tr(f"已安裝版本（{installed_proxy_version}）高於清冊版本（{payload_version}），疑似降版，無法自動判定", f"Installed version ({installed_proxy_version}) is newer than the manifest ({payload_version}); looks like a downgrade, cannot decide automatically")
         )
     elif not proxy_health.get("ok"):
         recommended_mode = "indeterminate"
-        indeterminate_reasons.append("Proxy 健康檢查未通過")
+        indeterminate_reasons.append(tr("Proxy 健康檢查未通過", "Proxy health check failed"))
     elif running_version is None:
         recommended_mode = "indeterminate"
-        indeterminate_reasons.append("無法取得執行中服務版本，無法判定版本是否一致")
+        indeterminate_reasons.append(tr("無法取得執行中服務版本，無法判定版本是否一致", "Cannot get the running service version; cannot tell whether versions match"))
     elif manifest is not None and not files_match:
         recommended_mode = "indeterminate"
-        indeterminate_reasons.append(f"已安裝檔案雜湊與清冊不符（{len(file_mismatches)} 項）")
+        indeterminate_reasons.append(tr(f"已安裝檔案雜湊與清冊不符（{len(file_mismatches)} 項）", f"Installed file hashes differ from the manifest ({len(file_mismatches)} items)"))
     elif clients_status.get("needs_repair"):
         unfixable_paths = load_unfixable_acl_paths(ahome)
         missing_items = clients_status.get("missing_wiring", [])
@@ -301,27 +302,27 @@ def probe_environment(
         )
         if all_unfixable_acl:
             recommended_mode = "ok_with_warnings"
-            acl_warnings.append("部分設定檔權限過寬且先前自動收緊未通過驗證，請依診斷手動處理（不重複進入自動修復迴圈）")
+            acl_warnings.append(tr("部分設定檔權限過寬且先前自動收緊未通過驗證，請依診斷手動處理（不重複進入自動修復迴圈）", "Some config files have overly broad permissions and an earlier automatic tightening failed verification; fix them manually per the diagnostics (no automatic retry loop)"))
         elif all_acl_only:
             recommended_mode = "ok_with_warnings"
-            acl_warnings.append("部分設定檔權限過寬（僅警告，不自動收緊；可加 --strict-permissions 收緊）")
+            acl_warnings.append(tr("部分設定檔權限過寬（僅警告，不自動收緊；可加 --strict-permissions 收緊）", "Some config files have overly broad permissions (warning only; add --strict-permissions to tighten)"))
         else:
             recommended_mode = "repair"
     elif clients_status.get("has_indeterminate"):
         recommended_mode = "indeterminate"
         for item in clients_status.get("indeterminate_clients", []):
-            indeterminate_reasons.append(f"客戶端 {item.get('client')} 狀態無法判定")
+            indeterminate_reasons.append(tr(f"客戶端 {item.get('client')} 狀態無法判定", f"Cannot determine the state of client {item.get('client')}"))
     elif manifest is None:
         recommended_mode = "indeterminate"
-        indeterminate_reasons.append("缺少 payload_manifest.json，無法驗證已安裝檔案雜湊")
+        indeterminate_reasons.append(tr("缺少 payload_manifest.json，無法驗證已安裝檔案雜湊", "payload_manifest.json missing; cannot verify installed file hashes"))
     else:
         recommended_mode = "ok"
 
     custom_config_locations = {} if is_isolated_home(home) else detect_custom_config_env_vars()
-    clients_note = "已檢查四個客戶端（Claude Code、Codex、Gemini CLI、Antigravity）MCP 接線與全域政策匯入（預覽不讀取 token）"
+    clients_note = tr("已檢查四個客戶端（Claude Code、Codex、Gemini CLI、Antigravity）MCP 接線與全域政策匯入（預覽不讀取 token）", "Checked MCP wiring and global policy import for four clients (Claude Code, Codex, Gemini CLI, Antigravity) (preview does not read tokens)")
     if custom_config_locations:
         locs_desc = "、".join(f"{k}={v}" for k, v in sorted(custom_config_locations.items()))
-        clients_note += f"；偵測到自訂設定位置（將依此位置操作）：{locs_desc}"
+        clients_note += tr(f"；偵測到自訂設定位置（將依此位置操作）：{locs_desc}", f"; custom config locations detected (will be used): {locs_desc}")
 
     result = {
         "os": "Windows" if is_windows else ("macOS" if plat == "darwin" else "Linux"),

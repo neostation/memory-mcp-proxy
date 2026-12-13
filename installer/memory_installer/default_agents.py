@@ -10,6 +10,8 @@ from __future__ import annotations
 import re
 from typing import Callable, Iterable, List, Optional, Sequence, Tuple
 
+from .i18n import tr
+
 Route = Tuple[str, str]
 
 # 預設子代理路由（名稱, 說明）；順序即輸出順序
@@ -76,9 +78,9 @@ _HEADER = """# AGENTS.md - Unified Agent Master Policy
   - Security Filter: Use `agentignore_check` to validate paths against global `~/.agents/agentignore` and project `.agentignore` (supports `!` whitelist).
   - Diagnostics: `memory_status`.
 - [MEMORY_PHRASES] **Natural-Language Triggers (Pre-Authorized, No Extra Confirmation):**
-  - 「記住：…」 / 「幫我記住…」 -> call `memory_retain` immediately and output the receipt.
-  - 「查記憶：…」 / 「之前記過…」 -> call `memory_recall` (or `memory_reflect` for synthesis).
-  - 「記憶同步」 / 「記憶同步 <群組>」 -> call `memory_sync` immediately (single-sided; peer stays passive).
+  - 「記住：…」 / 「幫我記住…」 / "Remember: …" / "Remember that …" -> call `memory_retain` immediately and output the receipt.
+  - 「查記憶：…」 / 「之前記過…」 / "Recall: …" / "What did I note about …" -> call `memory_recall` (or `memory_reflect` for synthesis).
+  - 「記憶同步」 / 「記憶同步 <群組>」 / "Sync memory" / "Sync memory <group>" -> call `memory_sync` immediately (single-sided; peer stays passive).
 - [MEMORY_STRICT_OVERRIDE] **PROHIBITED PATTERNS:** Never write durable memories as `.md` files or external note-app notes (e.g. Obsidian) (the agent's own memory is `memory_retain`), and **never call raw `hindsight-memory` `retain`, `sync_retain`, or `delete_*` directly** (enforced by local ACL veto on `memory-mcp-proxy`). **Exception (host built-in memory):** an agent's own CLI or Desktop app may read and write the standalone memory files that the app itself manages in its own directory. This is the app's native mechanism, not a substitute for `memory_retain`: facts the user wants kept across agents and devices still go through `memory_retain`; never write such files into the project tree, `~/.agents/`, or an Obsidian vault.
 - [RECEIPT_FORMAT] After durable memory submission, output the exact transparent Memory Gateway Receipt in a ```text code block:
 ```text
@@ -86,7 +88,7 @@ _HEADER = """# AGENTS.md - Unified Agent Master Policy
 ├─ 💾 Layer 1 (Machine Core) : 成功寫入（<檔案路徑與本機驗證狀態>）
 └─ 🌐 Layer 2 (Hindsight Index): 同步成功（操作 ID: <operation_id>，範疇: <scope>）
 ```
-- [MEMORY_SYNC_TRIGGER] **Pre-Authorized Single-Sided Sync:** When the user says「記憶同步」,「記憶同步 <群組名>」, or「接收記憶同步」, immediately call the `memory_sync` MCP tool (passing the group name if specified) without asking for secondary confirmation. Peer devices keep passive UDP `49200` / TCP `49201` listeners and background auto-sync running automatically. Local secrets (`conf/*.key`, `security/mcp_proxy.token`) are strictly isolated per device. Always report group, synced peers, counts, and any `.sync-conflict` files.
+- [MEMORY_SYNC_TRIGGER] **Pre-Authorized Single-Sided Sync:** When the user says「記憶同步」,「記憶同步 <群組名>」,「接收記憶同步」, "Sync memory", "Sync memory <group>", or "Receive memory sync", immediately call the `memory_sync` MCP tool (passing the group name if specified) without asking for secondary confirmation. Peer devices keep passive UDP `49200` / TCP `49201` listeners and background auto-sync running automatically. Local secrets (`conf/*.key`, `security/mcp_proxy.token`) are strictly isolated per device. Always report group, synced peers, counts, and any `.sync-conflict` files.
 
 ---
 
@@ -124,11 +126,11 @@ Every subagent developer instruction defines a YAML `SOUL_PROFILE` block (`soul_
 def validate_route(name: str, desc: str) -> Optional[str]:
     """回傳錯誤訊息；合法時回傳 None。"""
     if not ROUTE_NAME_RE.match(name):
-        return f"路由名稱「{name}」不合法：須以小寫英文字母開頭，只能含小寫英文、數字與底線（2～41 字）"
+        return tr(f"路由名稱「{name}」不合法：須以小寫英文字母開頭，只能含小寫英文、數字與底線（2～41 字）", f"Invalid route name \"{name}\": must start with a lowercase letter and contain only lowercase letters, digits and underscores (2-41 chars)")
     if not desc.strip():
-        return f"路由「{name}」缺少說明"
+        return tr(f"路由「{name}」缺少說明", f"Route \"{name}\" has no description")
     if "\n" in desc or "\r" in desc:
-        return f"路由「{name}」的說明不可換行"
+        return tr(f"路由「{name}」的說明不可換行", f"The description of route \"{name}\" cannot contain line breaks")
     return None
 
 
@@ -141,7 +143,7 @@ def build_default_agents_md(routes: Sequence[Route] = DEFAULT_ROUTES) -> str:
         if err:
             raise ValueError(err)
         if name in seen:
-            raise ValueError(f"路由「{name}」重複")
+            raise ValueError(tr(f"路由「{name}」重複", f"Duplicate route \"{name}\""))
         seen.add(name)
         lines.append(f"- [ROUTING] `{name}`: {desc.strip()}")
     body = "\n".join(lines) if lines else "<!-- 目前沒有設定子代理路由 -->"
@@ -156,7 +158,7 @@ def parse_route_spec(spec: str) -> Route:
     """解析「名稱: 說明」或「名稱=說明」。"""
     m = re.match(r"^\s*([^:=]+?)\s*[:=]\s*(.+?)\s*$", spec)
     if not m:
-        raise ValueError(f"無法解析路由「{spec}」，格式應為「名稱: 說明」")
+        raise ValueError(tr(f"無法解析路由「{spec}」，格式應為「名稱: 說明」", f"Cannot parse route \"{spec}\"; expected \"name: description\""))
     name, desc = m.group(1), m.group(2)
     err = validate_route(name, desc)
     if err:
@@ -173,13 +175,13 @@ def resolve_routes(keep: Optional[Iterable[str]] = None, extra: Iterable[str] = 
         keep_list = [k.strip() for k in keep if k.strip()]
         unknown = [k for k in keep_list if k not in defaults]
         if unknown:
-            raise ValueError(f"未知的預設路由：{', '.join(unknown)}（可用：{', '.join(defaults)}）")
+            raise ValueError(tr(f"未知的預設路由：{', '.join(unknown)}（可用：{', '.join(defaults)}）", f"Unknown default route(s): {', '.join(unknown)} (available: {', '.join(defaults)})"))
         chosen = [(k, defaults[k]) for k, _ in DEFAULT_ROUTES if k in keep_list]
     names = {n for n, _ in chosen}
     for spec in extra:
         name, desc = parse_route_spec(spec)
         if name in names:
-            raise ValueError(f"路由「{name}」重複")
+            raise ValueError(tr(f"路由「{name}」重複", f"Duplicate route \"{name}\""))
         names.add(name)
         chosen.append((name, desc))
     return chosen
@@ -187,29 +189,29 @@ def resolve_routes(keep: Optional[Iterable[str]] = None, extra: Iterable[str] = 
 
 def prompt_routes(input_fn: Callable[[str], str], print_fn: Callable[[str], None]) -> List[Route]:
     """引導式問答：列出預設路由，讓使用者輸入要移除的編號，再逐筆新增自訂路由。"""
-    print_fn("將為新安裝建立預設 ~/.agents/AGENTS.md。第 4 節的子代理路由預設如下：")
+    print_fn(tr("將為新安裝建立預設 ~/.agents/AGENTS.md。第 4 節的子代理路由預設如下：", "A default ~/.agents/AGENTS.md will be created for this new install. Default subagent routes (section 4):"))
     for idx, (name, desc) in enumerate(DEFAULT_ROUTES, start=1):
-        print_fn(f"  {idx:>2}) {name}：{desc}")
+        print_fn(f"  {idx:>2}) {name}{tr('：', ': ')}{desc}")
     chosen: List[Route] = list(DEFAULT_ROUTES)
     while True:
-        raw = input_fn("要移除的編號（逗號分隔；直接 Enter 全部保留）：").strip()
+        raw = input_fn(tr("要移除的編號（逗號分隔；直接 Enter 全部保留）：", "Numbers to remove (comma-separated; press Enter to keep all): ")).strip()
         if not raw:
             break
         try:
             nums = sorted({int(x) for x in re.split(r"[,\s，]+", raw) if x})
         except ValueError:
-            print_fn("  請輸入數字編號，例如：3,11")
+            print_fn(tr("  請輸入數字編號，例如：3,11", "  Please enter numbers, e.g. 3,11"))
             continue
         if any(n < 1 or n > len(DEFAULT_ROUTES) for n in nums):
-            print_fn(f"  編號須介於 1～{len(DEFAULT_ROUTES)}")
+            print_fn(tr(f"  編號須介於 1～{len(DEFAULT_ROUTES)}", f"  Numbers must be between 1 and {len(DEFAULT_ROUTES)}"))
             continue
         drop = {DEFAULT_ROUTES[n - 1][0] for n in nums}
         chosen = [r for r in DEFAULT_ROUTES if r[0] not in drop]
         break
     names = {n for n, _ in chosen}
-    print_fn("可新增自訂路由，格式「名稱: 說明」（名稱用小寫英文與底線）；直接 Enter 結束。")
+    print_fn(tr("可新增自訂路由，格式「名稱: 說明」（名稱用小寫英文與底線）；直接 Enter 結束。", "You can add custom routes as \"name: description\" (lowercase letters and underscores); press Enter to finish."))
     while True:
-        raw = input_fn("新增路由：").strip()
+        raw = input_fn(tr("新增路由：", "Add route: ")).strip()
         if not raw:
             break
         try:
@@ -218,10 +220,10 @@ def prompt_routes(input_fn: Callable[[str], str], print_fn: Callable[[str], None
             print_fn(f"  {exc}")
             continue
         if name in names:
-            print_fn(f"  路由「{name}」已存在")
+            print_fn(tr(f"  路由「{name}」已存在", f"  Route \"{name}\" already exists"))
             continue
         names.add(name)
         chosen.append((name, desc))
-    print_fn("最終路由：" + ("、".join(n for n, _ in chosen) if chosen else "（無）"))
-    print_fn("之後也可直接編輯 ~/.agents/AGENTS.md 第 4 節增減路由。")
+    print_fn(tr("最終路由：", "Final routes: ") + (tr("、", ", ").join(n for n, _ in chosen) if chosen else tr("（無）", "(none)")))
+    print_fn(tr("之後也可直接編輯 ~/.agents/AGENTS.md 第 4 節增減路由。", "You can also edit section 4 of ~/.agents/AGENTS.md later to add or remove routes."))
     return chosen

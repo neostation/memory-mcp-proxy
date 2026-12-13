@@ -55,7 +55,7 @@ PROXY_INSTRUCTIONS = (
     "Use ONLY these 9 tools: "
     "(1) memory_recall / memory_reflect for Layer 1 memory.db and Layer 2 Hindsight reads; "
     "(2) memory_retain for durable memory persistence (Layer 1 privacy & .agentignore gate, SQLite commit, Hindsight outbox); "
-    "(3) memory_sync for immediate single-sided cross-device P2P sync on '記憶同步' "
+    "(3) memory_sync for immediate single-sided cross-device P2P sync on '記憶同步' or 'sync memory' "
     "(background listener/auto-sync stay active automatically; pass background=true to return at once) "
     "and memory_sync_status to read the live sync progress bar; "
     "(4) project_scaffold / project_health when creating or onboarding a project missing init.sh, init.py, feature_list.json, or progress.md; "

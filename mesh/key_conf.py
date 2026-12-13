@@ -1,4 +1,5 @@
 """~/.agents/conf/*.key 純文字群組金鑰與主機對應設定管理模組。
+English: plain-text group key files and host mapping in ~/.agents/conf/*.key.
 
 格式規則（極簡純文字，無 JSON 語法錯誤風險）：
 - 檔名（不含 .key）即為群組名稱，例如 home.key -> 群組 "home"。

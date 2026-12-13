@@ -10,6 +10,7 @@ import secrets
 import tempfile
 from typing import Optional, Tuple
 
+from .i18n import tr
 from .policy import PolicyViolationError, assert_no_symlink_components, is_link_or_reparse, is_stat_link_or_reparse
 
 
@@ -17,16 +18,16 @@ def _translate_windows_os_error(exc: OSError, target: Path) -> OSError:
     """D47/D48：將 Windows 佔用、唯讀與長路徑系統錯誤轉為明確的結構化訊息。"""
     winerr = getattr(exc, "winerror", None)
     if winerr == 32:
-        return PermissionError(exc.errno, f"檔案正被其他程序佔用（共用違規）: {target}")
+        return PermissionError(exc.errno, tr(f"檔案正被其他程序佔用（共用違規）: {target}", f"File is in use by another process (sharing violation): {target}"))
     if winerr == 5 or isinstance(exc, PermissionError):
         return PermissionError(
             exc.errno,
-            f"拒絕存取目標檔案（可能為唯讀屬性或被其他程序佔用，安裝器不靜默移除唯讀）: {target}",
+            tr(f"拒絕存取目標檔案（可能為唯讀屬性或被其他程序佔用，安裝器不靜默移除唯讀）: {target}", f"Access to the target file was denied (it may be read-only or in use; the installer does not silently clear read-only): {target}"),
         )
     if winerr in (3, 206) or exc.errno == errno.ENAMETOOLONG or (os.name == "nt" and len(str(target)) >= 260):
         return OSError(
             exc.errno,
-            f"路徑超過系統預設長度上限（請縮短路徑或啟用系統長路徑支援）: {target}",
+            tr(f"路徑超過系統預設長度上限（請縮短路徑或啟用系統長路徑支援）: {target}", f"Path exceeds the system length limit (shorten it or enable long path support): {target}"),
         )
     return exc
 
@@ -101,13 +102,13 @@ def read_file_once(
             data = fh.read()
     else:
         if is_link_or_reparse(path):
-            raise PolicyViolationError(f"拒絕讀取符號連結檔案: {path}")
+            raise PolicyViolationError(tr(f"拒絕讀取符號連結檔案: {path}", f"Refusing to read a symlinked file: {path}"))
         data = path.read_bytes()
 
     digest = hashlib.sha256(data).hexdigest()
     if expected_sha256 is not None and digest != expected_sha256:
         raise PolicyViolationError(
-            f"檔案雜湊驗證失敗: {path}（預期 {expected_sha256[:12]}...，實際 {digest[:12]}...）"
+            tr(f"檔案雜湊驗證失敗: {path}（預期 {expected_sha256[:12]}...，實際 {digest[:12]}...）", f"File hash verification failed: {path} (expected {expected_sha256[:12]}..., got {digest[:12]}...)")
         )
     return data, digest
 
@@ -144,7 +145,7 @@ def atomic_write_bytes(
             try:
                 st = os.lstat(target.name, dir_fd=parent_fd)
                 if is_stat_link_or_reparse(st):
-                    raise PolicyViolationError(f"寫入前偵測到符號連結目標: {target}")
+                    raise PolicyViolationError(tr(f"寫入前偵測到符號連結目標: {target}", f"Symlinked target detected before writing: {target}"))
             except FileNotFoundError:
                 pass
             os.replace(tmp_name, target.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
@@ -226,7 +227,7 @@ def mkdir_safe(target: Path, *, anchor: Optional[Path] = None, mode: Optional[in
     assert_no_symlink_components(target, anchor=anchor)
     if target.exists():
         if not target.is_dir():
-            raise PolicyViolationError(f"目標已存在但非目錄: {target}")
+            raise PolicyViolationError(tr(f"目標已存在但非目錄: {target}", f"Target exists but is not a directory: {target}"))
         return False
 
     if os.name != "nt" and anchor is not None:
@@ -284,7 +285,7 @@ def chmod_safe(target: Path, mode: int, *, anchor: Optional[Path] = None) -> Non
     try:
         st = os.lstat(target.name, dir_fd=parent_fd)
         if is_stat_link_or_reparse(st):
-            raise PolicyViolationError(f"拒絕變更符號連結權限: {target}")
+            raise PolicyViolationError(tr(f"拒絕變更符號連結權限: {target}", f"Refusing to change permissions of a symlink: {target}"))
         os.chmod(target.name, mode, dir_fd=parent_fd)
     finally:
         os.close(parent_fd)
@@ -296,13 +297,13 @@ def unlink_safe(target: Path, *, anchor: Optional[Path] = None) -> bool:
     if not target.exists():
         return False
     if not target.is_file():
-        raise PolicyViolationError(f"拒絕刪除非一般檔案: {target}")
+        raise PolicyViolationError(tr(f"拒絕刪除非一般檔案: {target}", f"Refusing to delete a non-regular file: {target}"))
     if os.name != "nt":
         parent_fd = _open_dir_chain_nofollow(target.parent, anchor=anchor)
         try:
             st = os.lstat(target.name, dir_fd=parent_fd)
             if is_stat_link_or_reparse(st):
-                raise PolicyViolationError(f"拒絕刪除符號連結: {target}")
+                raise PolicyViolationError(tr(f"拒絕刪除符號連結: {target}", f"Refusing to delete a symlink: {target}"))
             os.unlink(target.name, dir_fd=parent_fd)
             os.fsync(parent_fd)
             return True

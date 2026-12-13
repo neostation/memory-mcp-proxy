@@ -5,6 +5,7 @@
 # ///
 """
 mesh/transport.py - P2P 端對端加密傳輸與白名單驗證通道
+English: end-to-end encrypted P2P transport with allowlist verification.
 提供：
 1. 端對端對稱加密 (AEAD: AES-256-GCM / HMAC-SHA256 完整性校驗)
 2. 白名單指紋過濾 (拒絕任何未經 SAS 審核的設備)

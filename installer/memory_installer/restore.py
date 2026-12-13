@@ -15,6 +15,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import memory_installer as _pkg
 from . import DEFAULT_PROXY_PORT
 from . import INSTALLER_ROOT
+from .i18n import tr
 from .fs_ops import (
     atomic_write_bytes,
     chmod_safe,
@@ -81,7 +82,7 @@ def create_exclusive_backup_dir(backups_root: Path, version: str, *, anchor: Pat
             return cand
         except FileExistsError:
             continue
-    raise RuntimeError("無法建立獨佔備份目錄（重試次數已達上限）")
+    raise RuntimeError(tr("無法建立獨佔備份目錄（重試次數已達上限）", "Could not create an exclusive backup directory (retry limit reached)"))
 
 
 def _resolve_scope_rel(target: Path, *, agents_home: Path, home_dir: Path) -> Tuple[str, str]:
@@ -105,7 +106,7 @@ def _resolve_entry_file() -> Path:
         cand = INSTALLER_ROOT / name
         if cand.is_file() and not is_link_or_reparse(cand):
             return cand
-    raise FileNotFoundError(f"找不到安裝器入口檔（搜尋目錄: {INSTALLER_ROOT}）")
+    raise FileNotFoundError(tr(f"找不到安裝器入口檔（搜尋目錄: {INSTALLER_ROOT}）", f"Installer entry file not found (searched: {INSTALLER_ROOT})"))
 
 
 def _copy_installer_snapshot(backup_dir: Path) -> Tuple[str, Dict[str, str]]:
@@ -355,7 +356,7 @@ def _validate_manifest_entry_target(
     allow_shim_targets: bool = False,
 ) -> Tuple[Path, str]:
     if scope not in ("agents_home", "home_dir"):
-        raise BackupManifestError(f"備份清冊含無效 scope: {scope!r}")
+        raise BackupManifestError(tr(f"備份清冊含無效 scope: {scope!r}", f"Backup manifest has an invalid scope: {scope!r}"))
     norm_rel = normalize_rel_path(target_rel)
     low = norm_rel.lower()
     base = agents_home if scope == "agents_home" else home_dir
@@ -383,19 +384,19 @@ def _validate_manifest_entry_target(
         trigger_md_ok = allow_trigger_agents_md and sub_low == "agents.md"
         if is_created_file:
             if not pair_key_ok and not trigger_md_ok and sub_low not in ALLOWED_CREATED_PROTECTED_EXCEPTIONS and not is_whitelisted_rel_path(sub_agents_rel):
-                raise BackupManifestError(f"新建清單含不允許的路徑: {sub_agents_rel!r}")
+                raise BackupManifestError(tr(f"新建清單含不允許的路徑: {sub_agents_rel!r}", f"Created-files list contains a disallowed path: {sub_agents_rel!r}"))
         elif not is_created_dir:
             if not pair_key_ok and not trigger_md_ok and is_protected_rel_path(sub_agents_rel):
-                raise BackupManifestError(f"備份清冊試圖還原或修改受保護路徑: {sub_agents_rel!r}")
+                raise BackupManifestError(tr(f"備份清冊試圖還原或修改受保護路徑: {sub_agents_rel!r}", f"Backup manifest tries to restore or modify a protected path: {sub_agents_rel!r}"))
             if not pair_key_ok and not trigger_md_ok and not is_whitelisted_rel_path(sub_agents_rel) and sub_low not in ("scripts/memory_gateway_hub.py",):
-                raise BackupManifestError(f"備份清冊還原路徑不在白名單內: {sub_agents_rel!r}")
+                raise BackupManifestError(tr(f"備份清冊還原路徑不在白名單內: {sub_agents_rel!r}", f"Backup manifest restore path is not allowlisted: {sub_agents_rel!r}"))
     else:
         shim_ok = allow_shim_targets and low in (".local/bin/memory-installer", ".local/bin/memory-installer.cmd")
         if is_created_file and not shim_ok and low not in ALLOWED_HOME_CREATED_TARGETS:
-            raise BackupManifestError(f"家目錄範圍新建清單含不允許的路徑: {norm_rel!r}")
+            raise BackupManifestError(tr(f"家目錄範圍新建清單含不允許的路徑: {norm_rel!r}", f"Home-scope created-files list contains a disallowed path: {norm_rel!r}"))
         if not is_created_file and not is_created_dir:
             if not (shim_ok or low.startswith("clients/") or low in ALLOWED_HOME_CREATED_TARGETS or low.startswith(".claude/") or low.startswith(".codex/") or low.startswith(".gemini/") or low.startswith("library/launchagents/") or low == ".config/systemd/user/com.agents.memory-mcp-proxy.service"):
-                raise BackupManifestError(f"家目錄範圍還原路徑不在白名單內: {norm_rel!r}")
+                raise BackupManifestError(tr(f"家目錄範圍還原路徑不在白名單內: {norm_rel!r}", f"Home-scope restore path is not allowlisted: {norm_rel!r}"))
 
     return target, low
 
@@ -427,33 +428,33 @@ def load_and_validate_backup_manifest(
     """D16/D21/D22：確認 SNAPSHOT_COMPLETE、清冊自校驗、安裝器入口與所有模組雜湊、備份檔雜湊。"""
     assert_no_symlink_components(backup_dir, anchor=agents_home)
     if not is_snapshot_complete(backup_dir):
-        raise BackupManifestError(f"備份快照尚未完成（缺少 {SNAPSHOT_COMPLETE_MARKER}），拒絕使用: {backup_dir}")
+        raise BackupManifestError(tr(f"備份快照尚未完成（缺少 {SNAPSHOT_COMPLETE_MARKER}），拒絕使用: {backup_dir}", f"Backup snapshot incomplete (missing {SNAPSHOT_COMPLETE_MARKER}); refusing to use: {backup_dir}"))
 
     manifest_path = backup_dir / "backup_manifest.json"
     if is_link_or_reparse(manifest_path) or not manifest_path.is_file():
-        raise BackupManifestError(f"找不到備份清冊: {manifest_path}")
+        raise BackupManifestError(tr(f"找不到備份清冊: {manifest_path}", f"Backup manifest not found: {manifest_path}"))
 
     manifest_bytes, _ = read_file_once(manifest_path, anchor=backup_dir)
     try:
         manifest = json.loads(manifest_bytes.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise BackupManifestError(f"無法解析備份清冊: {exc}") from exc
+        raise BackupManifestError(tr(f"無法解析備份清冊: {exc}", f"Cannot parse backup manifest: {exc}")) from exc
 
     if not isinstance(manifest, dict) or not isinstance(manifest.get("self_sha256"), str):
-        raise BackupManifestError("備份清冊結構無效或缺少 self_sha256")
+        raise BackupManifestError(tr("備份清冊結構無效或缺少 self_sha256", "Backup manifest is malformed or missing self_sha256"))
 
     actual_self_sha = _sha256_bytes(_canonical_manifest_bytes(manifest))
     if actual_self_sha != manifest["self_sha256"]:
-        raise BackupManifestError("備份清冊自校驗雜湊驗證失敗（檔案可能遭竄改），拒絕還原")
+        raise BackupManifestError(tr("備份清冊自校驗雜湊驗證失敗（檔案可能遭竄改），拒絕還原", "Backup manifest self-check hash failed (file may have been tampered with); refusing to restore"))
 
     marker_sha = read_file_once(backup_dir / SNAPSHOT_COMPLETE_MARKER, anchor=backup_dir)[0].decode("utf-8").strip()
     if marker_sha != manifest["self_sha256"]:
-        raise BackupManifestError("快照完成標記與清冊雜湊不一致，拒絕還原")
+        raise BackupManifestError(tr("快照完成標記與清冊雜湊不一致，拒絕還原", "Snapshot completion marker does not match the manifest hash; refusing to restore"))
 
     copy_files = manifest.get("installer_copy_files") or {}
     entry_name = manifest.get("installer_entry_name")
     if not isinstance(entry_name, str) or not entry_name or entry_name not in copy_files:
-        raise BackupManifestError("備份清冊缺少有效的 installer_entry_name")
+        raise BackupManifestError(tr("備份清冊缺少有效的 installer_entry_name", "Backup manifest has no valid installer_entry_name"))
 
     for copy_rel, copy_sha in copy_files.items():
         norm_copy = normalize_rel_path(str(copy_rel))
@@ -461,7 +462,7 @@ def load_and_validate_backup_manifest(
         try:
             read_file_once(cpath, anchor=backup_dir, expected_sha256=str(copy_sha))
         except (PolicyViolationError, OSError) as exc:
-            raise BackupManifestError(f"備份內安裝器副本驗證失敗（{norm_copy}）: {exc}") from exc
+            raise BackupManifestError(tr(f"備份內安裝器副本驗證失敗（{norm_copy}）: {exc}", f"Installer copy in the backup failed verification ({norm_copy}): {exc}")) from exc
 
     allow_pair_key = manifest.get("tx_kind") == "pair"
     allow_trigger_agents_md = manifest.get("tx_kind") == "trigger"
@@ -469,19 +470,19 @@ def load_and_validate_backup_manifest(
     validated_restores: List[Tuple[Path, Path, str]] = []
     for item in manifest.get("restores", []):
         if not isinstance(item, dict):
-            raise BackupManifestError("備份清冊 restores 項目格式錯誤")
+            raise BackupManifestError(tr("備份清冊 restores 項目格式錯誤", "Backup manifest restores entry is malformed"))
         bak_rel = normalize_rel_path(str(item.get("backup", "")))
         bak_path = backup_dir / Path(*bak_rel.split("/"))
         assert_no_symlink_components(bak_path, anchor=backup_dir)
         if not bak_path.is_file():
-            raise BackupManifestError(f"備份檔遺失: {bak_rel}")
+            raise BackupManifestError(tr(f"備份檔遺失: {bak_rel}", f"Backup file missing: {bak_rel}"))
         expected_bak_sha = item.get("sha256")
         if not isinstance(expected_bak_sha, str) or len(expected_bak_sha) != 64:
-            raise BackupManifestError(f"備份項目缺少有效 sha256: {bak_rel}")
+            raise BackupManifestError(tr(f"備份項目缺少有效 sha256: {bak_rel}", f"Backup entry has no valid sha256: {bak_rel}"))
         try:
             read_file_once(bak_path, anchor=backup_dir, expected_sha256=expected_bak_sha)
         except PolicyViolationError as exc:
-            raise BackupManifestError(f"備份檔雜湊驗證失敗（{bak_rel}）: {exc}") from exc
+            raise BackupManifestError(tr(f"備份檔雜湊驗證失敗（{bak_rel}）: {exc}", f"Backup file hash verification failed ({bak_rel}): {exc}")) from exc
 
         target, _ = _validate_manifest_entry_target(
             str(item.get("scope", "")),
@@ -498,7 +499,7 @@ def load_and_validate_backup_manifest(
     validated_created_files: List[Tuple[Path, Optional[str]]] = []
     for item in manifest.get("created_files", []):
         if not isinstance(item, dict):
-            raise BackupManifestError("備份清冊 created_files 項目格式錯誤")
+            raise BackupManifestError(tr("備份清冊 created_files 項目格式錯誤", "Backup manifest created_files entry is malformed"))
         scope = str(item.get("scope", ""))
         t_rel = str(item.get("target", ""))
         target, _ = _validate_manifest_entry_target(
@@ -519,7 +520,7 @@ def load_and_validate_backup_manifest(
     validated_created_dirs: List[Path] = []
     for item in manifest.get("created_dirs", []):
         if not isinstance(item, dict):
-            raise BackupManifestError("備份清冊 created_dirs 項目格式錯誤")
+            raise BackupManifestError(tr("備份清冊 created_dirs 項目格式錯誤", "Backup manifest created_dirs entry is malformed"))
         target, _ = _validate_manifest_entry_target(
             str(item.get("scope", "")),
             str(item.get("target", "")),
@@ -532,7 +533,7 @@ def load_and_validate_backup_manifest(
     validated_dir_modes: List[Tuple[Path, int]] = []
     for item in manifest.get("dir_modes", []):
         if not isinstance(item, dict) or not isinstance(item.get("mode"), int):
-            raise BackupManifestError("備份清冊 dir_modes 項目格式錯誤")
+            raise BackupManifestError(tr("備份清冊 dir_modes 項目格式錯誤", "Backup manifest dir_modes entry is malformed"))
         target, _ = _validate_manifest_entry_target(
             str(item.get("scope", "")),
             str(item.get("target", "")),
@@ -545,13 +546,13 @@ def load_and_validate_backup_manifest(
     validated_file_perm_restores: List[Tuple[Path, Optional[int], Optional[str]]] = []
     for item in manifest.get("file_perm_restores", []):
         if not isinstance(item, dict):
-            raise BackupManifestError("備份清冊 file_perm_restores 項目格式錯誤")
+            raise BackupManifestError(tr("備份清冊 file_perm_restores 項目格式錯誤", "Backup manifest file_perm_restores entry is malformed"))
         fmode = item.get("mode")
         fsddl = item.get("sddl")
         if fmode is not None and not isinstance(fmode, int):
-            raise BackupManifestError("備份清冊 file_perm_restores.mode 格式錯誤")
+            raise BackupManifestError(tr("備份清冊 file_perm_restores.mode 格式錯誤", "Backup manifest file_perm_restores.mode is malformed"))
         if fsddl is not None and not isinstance(fsddl, str):
-            raise BackupManifestError("備份清冊 file_perm_restores.sddl 格式錯誤")
+            raise BackupManifestError(tr("備份清冊 file_perm_restores.sddl 格式錯誤", "Backup manifest file_perm_restores.sddl is malformed"))
         target, _ = _validate_manifest_entry_target(
             str(item.get("scope", "")),
             str(item.get("target", "")),
@@ -702,8 +703,8 @@ def restore_from_backup(
                     continue
                 if is_link_or_reparse(cpath):
                     kept_modified_paths.add(cpath)
-                    attention_needed.append({"path": str(cpath), "reason": "目標為符號連結，保留並標記回滾未完成"})
-                    failed_steps.append(f"unverified_created_symlink({cpath}): 目標為符號連結")
+                    attention_needed.append({"path": str(cpath), "reason": tr("目標為符號連結，保留並標記回滾未完成", "Target is a symlink; kept and marked as rollback incomplete")})
+                    failed_steps.append(tr(f"unverified_created_symlink({cpath}): 目標為符號連結", f"unverified_created_symlink({cpath}): target is a symlink"))
                     continue
                 if not expected_sha:
                     st = cpath.lstat()
@@ -712,13 +713,13 @@ def restore_from_backup(
                             removed_paths.append(str(cpath))
                     else:
                         kept_modified_paths.add(cpath)
-                        attention_needed.append({"path": str(cpath), "reason": "缺少建立時雜湊紀錄且無法確認為本次交易建立，保留供人工確認"})
-                        failed_steps.append(f"unverified_created_file_retained({cpath}): 缺少建立時雜湊紀錄且修改時間早於交易開始")
+                        attention_needed.append({"path": str(cpath), "reason": tr("缺少建立時雜湊紀錄且無法確認為本次交易建立，保留供人工確認", "No creation hash recorded and cannot confirm it was created by this transaction; kept for manual review")})
+                        failed_steps.append(tr(f"unverified_created_file_retained({cpath}): 缺少建立時雜湊紀錄且修改時間早於交易開始", f"unverified_created_file_retained({cpath}): no creation hash recorded and modified before the transaction started"))
                     continue
                 _, cur_sha = read_file_once(cpath, anchor=resolved_home)
                 if cur_sha != expected_sha:
                     kept_modified_paths.add(cpath)
-                    attention_needed.append({"path": str(cpath), "reason": "建立後曾被修改，已保留供人工留意"})
+                    attention_needed.append({"path": str(cpath), "reason": tr("建立後曾被修改，已保留供人工留意", "Modified after creation; kept for manual review")})
                     continue
                 if unlink_safe(cpath, anchor=resolved_home):
                     removed_paths.append(str(cpath))
@@ -772,7 +773,7 @@ def restore_from_backup(
                 try:
                     if fsddl is not None:
                         if not restore_windows_acl_sddl(fpath, fsddl, acl_runner=run_acl):
-                            failed_steps.append(f"restore_file_acl({fpath}): 還原 Windows ACL 失敗")
+                            failed_steps.append(tr(f"restore_file_acl({fpath}): 還原 Windows ACL 失敗", f"restore_file_acl({fpath}): failed to restore Windows ACL"))
                     elif fmode is not None and os.name != "nt":
                         chmod_safe(fpath, fmode, anchor=resolved_home)
                 except Exception as exc:
@@ -794,7 +795,7 @@ def restore_from_backup(
                     kp == cdir or cdir in kp.parents for kp in kept_modified_paths
                 )
                 if not has_kept_inside:
-                    failed_steps.append(f"remove_created_dir({cdir}): 目錄非空或無法移除")
+                    failed_steps.append(tr(f"remove_created_dir({cdir}): 目錄非空或無法移除", f"remove_created_dir({cdir}): directory not empty or cannot be removed"))
 
         # 6. D18：依安裝前快照還原服務狀態
         if service_was_installed and service_runner is not None:
@@ -836,7 +837,7 @@ def restore_from_backup(
             "removed_files": removed_paths,
             "attention_needed": attention_needed,
             "service_restarted": restarted,
-            "error": "回滾未完成，請依備份位置人工處理",
+            "error": tr("回滾未完成，請依備份位置人工處理", "Rollback incomplete; handle it manually using the backup location"),
         }
 
     return {

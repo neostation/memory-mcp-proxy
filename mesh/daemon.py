@@ -5,6 +5,7 @@
 # ///
 """
 mesh/daemon.py - 原生局域網 P2P 多設備增量同步與 Syncthing 風格防衝突引擎
+English: LAN peer-to-peer incremental sync engine with conflict-safe merging.
 整合：
 1. Multi-Key 群組隔離與同 Key 自動免配對加入（~/.agents/conf/*.key）
 2. UDP Broadcast / 指定 IP 單播探索與 HMAC 驗證

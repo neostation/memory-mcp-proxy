@@ -35,6 +35,7 @@ from .fs_ops import (
 from .payload import load_and_verify_payload_buffers
 from .policy import assert_no_symlink_components, normalize_rel_path, validate_managed_rel_path, is_link_or_reparse
 from .probe import default_health_checker, evaluate_health_payload, find_uv_binary
+from .i18n import tr
 from .redact import redact_external_output, redact_mapping, redact_text
 from .restore import (
     BackupManifestError,
@@ -132,7 +133,7 @@ def default_service_runner(action: str, opts: Dict[str, Any]) -> Dict[str, Any]:
     home_dir = Path(opts["home_dir"]) if opts.get("home_dir") else agents_home.parent
     mgr = agents_home / "scripts" / "manage_memory_mcp_proxy.py"
     if not mgr.is_file() or is_link_or_reparse(mgr):
-        return {"ok": False, "error": f"找不到服務管理腳本: {mgr}"}
+        return {"ok": False, "error": tr(f"找不到服務管理腳本: {mgr}", f"Service management script not found: {mgr}")}
 
     explicit_py = opts.get("python_exe")
     uv_bin = find_uv_binary(home_dir)
@@ -143,7 +144,7 @@ def default_service_runner(action: str, opts: Dict[str, Any]) -> Dict[str, Any]:
     elif importlib.util.find_spec("cryptography") is not None:
         prefix = [sys.executable]
     else:
-        return {"ok": False, "exit_code": 2, "error": "缺少 uv 且目前 Python 無 cryptography>=42，無法執行服務管理"}
+        return {"ok": False, "exit_code": 2, "error": tr("缺少 uv 且目前 Python 無 cryptography>=42，無法執行服務管理", "uv is missing and the current Python lacks cryptography>=42; cannot manage the service")}
 
     cmd = [*prefix, str(mgr), action, "--agents-home", str(agents_home)]
     if opts.get("home_dir"):
@@ -242,9 +243,9 @@ def _detect_service_registered(
         try:
             st = runner("status", svc_opts)
         except Exception as exc:
-            raise RuntimeError(f"服務狀態查詢失敗，無法判定是否已安裝: {exc}") from exc
+            raise RuntimeError(tr(f"服務狀態查詢失敗，無法判定是否已安裝: {exc}", f"Service status query failed; cannot tell whether it is installed: {exc}")) from exc
         if isinstance(st, dict) and st.get("ok") is False:
-            raise RuntimeError(f"服務狀態查詢失敗，無法判定是否已安裝: {st.get('error', 'unknown')}")
+            raise RuntimeError(tr(f"服務狀態查詢失敗，無法判定是否已安裝: {st.get('error', 'unknown')}", f"Service status query failed; cannot tell whether it is installed: {st.get('error', 'unknown')}"))
         if isinstance(st, dict) and bool(st.get("installed")):
             # macOS 回報 plist_path，Linux 回報 systemd unit_path（INST-06）
             p_raw = st.get("plist_path") or st.get("unit_path")
@@ -319,7 +320,7 @@ def execute_apply(
             "mode": "indeterminate",
             "applied": False,
             "exit_code": 2,
-            "error": "無法判定環境狀態，請檢視原因並明確指定模式（例如 update、repair 或 restore）",
+            "error": tr("無法判定環境狀態，請檢視原因並明確指定模式（例如 update、repair 或 restore）", "Cannot determine the environment state; review the reasons and specify a mode explicitly (e.g. update, repair or restore)"),
             "reasons": plan.get("indeterminate_reasons", []),
         }
 
@@ -329,7 +330,7 @@ def execute_apply(
             "mode": "ok",
             "applied": False,
             "status": "unchanged",
-            "clients_note": "客戶端接線尚未檢查（屬 INST-02 範圍）",
+            "clients_note": tr("客戶端接線尚未檢查（屬 INST-02 範圍）", "Client wiring not checked yet"),
             "exit_code": 0,
         }
 
@@ -340,7 +341,7 @@ def execute_apply(
             "applied": False,
             "status": "ok_with_warnings",
             "warnings": list(plan.get("warnings", [])),
-            "clients_note": "部分設定檔權限過寬且先前自動收緊未通過驗證，請依診斷手動處理（不重複進入自動修復迴圈）",
+            "clients_note": tr("部分設定檔權限過寬且先前自動收緊未通過驗證，請依診斷手動處理（不重複進入自動修復迴圈）", "Some config files have overly broad permissions and an earlier automatic tightening failed verification; fix them manually per the diagnostics (no automatic retry loop)"),
             "exit_code": 0,
         }, agents_home=agents_home)
 
@@ -354,7 +355,7 @@ def execute_apply(
                     "ok": False,
                     "mode": "restore",
                     "exit_code": 3,
-                    "error": "未提交交易日誌指向的備份目錄遺失或無效，請人工檢查",
+                    "error": tr("未提交交易日誌指向的備份目錄遺失或無效，請人工檢查", "The backup directory referenced by the uncommitted transaction log is missing or invalid; please check manually"),
                     "uncommitted_transaction": uncommitted,
                 }, agents_home=agents_home)
             tx_bdir = resolve_checked_path(Path(bdir_raw))
@@ -364,7 +365,7 @@ def execute_apply(
                         "ok": False,
                         "mode": "restore",
                         "exit_code": 2,
-                        "error": "未提交交易日誌指定的備份與手動指定的 --backup-dir 不符，拒絕覆蓋",
+                        "error": tr("未提交交易日誌指定的備份與手動指定的 --backup-dir 不符，拒絕覆蓋", "The backup in the uncommitted transaction log does not match --backup-dir; refusing to overwrite"),
                         "uncommitted_backup_dir": str(tx_bdir),
                         "requested_backup_dir": str(target_backup),
                     }, agents_home=agents_home)
@@ -372,7 +373,7 @@ def execute_apply(
         if target_backup is None:
             target_backup = find_latest_backup(agents_home)
         if target_backup is None:
-            return {"ok": False, "mode": "restore", "exit_code": 2, "error": "找不到可用的備份目錄"}
+            return {"ok": False, "mode": "restore", "exit_code": 2, "error": tr("找不到可用的備份目錄", "No usable backup directory found")}
         try:
             res = restore_from_backup(
                 target_backup,
@@ -391,7 +392,7 @@ def execute_apply(
                 "applied": False,
                 "rollback_incomplete": True,
                 "exit_code": 3,
-                "error": f"回滾未完成（備份清冊驗證失敗）: {exc}",
+                "error": tr(f"回滾未完成（備份清冊驗證失敗）: {exc}", f"Rollback incomplete (backup manifest verification failed): {exc}"),
             }, agents_home=agents_home)
         except Exception as exc:
             return redact_mapping({
@@ -400,7 +401,7 @@ def execute_apply(
                 "applied": False,
                 "rollback_incomplete": True,
                 "exit_code": 3,
-                "error": f"回滾未完成: {exc}",
+                "error": tr(f"回滾未完成: {exc}", f"Rollback incomplete: {exc}"),
             }, agents_home=agents_home)
         if res.get("ok"):
             _clear_active_tx(agents_home)
@@ -427,7 +428,7 @@ def execute_apply(
             "mode": mode,
             "applied": False,
             "exit_code": 2,
-            "error": "上次安裝被中斷，請先改用 restore 模式還原後再繼續",
+            "error": tr("上次安裝被中斷，請先改用 restore 模式還原後再繼續", "The previous install was interrupted; run restore mode first, then continue"),
             "uncommitted_transaction": uncommitted,
             "restore_preview": restore_preview,
         }, agents_home=agents_home)
@@ -450,7 +451,7 @@ def execute_apply(
                         rel_target = inst_file.resolve().relative_to(home_dir.resolve())
                         _ = rel_target
                     except ValueError:
-                        return redact_mapping({"ok": False, "mode": "repair", "exit_code": 2, "error": f"拒絕符號連結客戶端指令檔: {inst_file}"}, agents_home=agents_home)
+                        return redact_mapping({"ok": False, "mode": "repair", "exit_code": 2, "error": tr(f"拒絕符號連結客戶端指令檔: {inst_file}", f"Refusing a symlinked client instruction file: {inst_file}")}, agents_home=agents_home)
 
         tx_started_at_ns = time.time_ns()
         backup_dir = create_exclusive_backup_dir(agents_home / "backups", str(plan.get("version", "1.3.0")), anchor=home_dir)
@@ -520,7 +521,7 @@ def execute_apply(
                     "rolled_back": False,
                     "rollback_incomplete": True,
                     "exit_code": 3,
-                    "error": client_res.get("error") or "存取控制處於未知狀態，需人工處理",
+                    "error": client_res.get("error") or tr("存取控制處於未知狀態，需人工處理", "Access control is in an unknown state; manual action needed"),
                     "clients": client_res,
                     "restore": restore_info,
                 }, agents_home=agents_home)
@@ -537,7 +538,7 @@ def execute_apply(
                 "clients": client_res,
                 "warnings": client_res.get("warnings", []),
                 "attention_needed": client_res.get("attention_needed", []),
-                "clients_note": "已套用四個客戶端（Claude Code、Codex、Gemini CLI、Antigravity）MCP 接線與全域政策匯入",
+                "clients_note": tr("已套用四個客戶端（Claude Code、Codex、Gemini CLI、Antigravity）MCP 接線與全域政策匯入", "Applied MCP wiring and global policy import for four clients (Claude Code, Codex, Gemini CLI, Antigravity)"),
                 "restore": restore_info,
             }, agents_home=agents_home)
         except Exception as exc:
@@ -551,7 +552,7 @@ def execute_apply(
                     "rollback_incomplete": False,
                     "no_changes": True,
                     "exit_code": 1,
-                    "error": redact_text(f"事前備份失敗（未做任何變更）: {exc}", agents_home=agents_home),
+                    "error": redact_text(tr(f"事前備份失敗（未做任何變更）: {exc}", f"Pre-change backup failed (nothing changed): {exc}"), agents_home=agents_home),
                 }, agents_home=agents_home)
             try:
                 rb = restore_from_backup(
@@ -584,19 +585,19 @@ def execute_apply(
                 "rolled_back": False,
                 "rollback_incomplete": True,
                 "exit_code": 3,
-                "error": redact_text(f"回滾未完成: {exc}", agents_home=agents_home),
+                "error": redact_text(tr(f"回滾未完成: {exc}", f"Rollback incomplete: {exc}"), agents_home=agents_home),
                 "rollback": rb,
             }, agents_home=agents_home)
 
     # mode in ("new", "upgrade", "update")
     if payload_root is None:
-        return {"ok": False, "mode": mode, "exit_code": 2, "error": "找不到 payload 目錄，請以 --payload 指定"}
+        return {"ok": False, "mode": mode, "exit_code": 2, "error": tr("找不到 payload 目錄，請以 --payload 指定", "Payload directory not found; specify it with --payload")}
 
     manifest, verified_buffers = load_and_verify_payload_buffers(payload_root)
 
     usage_target = agents_home if agents_home.exists() else home_dir
     if shutil.disk_usage(usage_target).free < MIN_REQUIRED_FREE_BYTES:
-        return {"ok": False, "mode": mode, "exit_code": 2, "error": "磁碟可用空間不足（至少需 10 MiB）"}
+        return {"ok": False, "mode": mode, "exit_code": 2, "error": tr("磁碟可用空間不足（至少需 10 MiB）", "Not enough free disk space (at least 10 MiB needed)")}
 
     skeleton_dirs = (
         agents_home,
@@ -754,10 +755,10 @@ def execute_apply(
             _write_tx_state(agents_home, backup_dir, state="stopping_service", mode=mode)
             stop_res = runner("stop", svc_opts)
             if not stop_res.get("ok"):
-                raise RuntimeError(f"停止現有服務失敗: {stop_res.get('error', 'unknown')}")
+                raise RuntimeError(tr(f"停止現有服務失敗: {stop_res.get('error', 'unknown')}", f"Failed to stop the existing service: {stop_res.get('error', 'unknown')}"))
             old_stopped_pid = stop_res.get("stopped_pid") or stop_res.get("pid")
             if service_runner is None and old_stopped_pid is not None and not _wait_port_released(port, timeout_seconds=3.0):
-                raise RuntimeError(f"停止服務後連接埠 {port} 仍被舊行程占用，中止更新並回滾")
+                raise RuntimeError(tr(f"停止服務後連接埠 {port} 仍被舊行程占用，中止更新並回滾", f"Port {port} is still held by the old process after stopping; aborting and rolling back"))
 
         if fault_hook:
             fault_hook("before_write")
@@ -804,19 +805,19 @@ def execute_apply(
         if not token_existed and token_path.is_file() and not is_link_or_reparse(token_path):
             _record_created_file_hash(backup_dir, token_path, agents_home=agents_home, home_dir=home_dir)
         if not tok_res.get("ok"):
-            raise RuntimeError(f"服務步驟 ensure-token 失敗: {tok_res.get('error', 'unknown')}")
+            raise RuntimeError(tr(f"服務步驟 ensure-token 失敗: {tok_res.get('error', 'unknown')}", f"Service step ensure-token failed: {tok_res.get('error', 'unknown')}"))
 
         inst_opts = {**svc_opts, "preserve_existing_definition": bool(service_was_installed)}
         inst_res = runner("install", inst_opts)
         if not inst_res.get("ok"):
-            raise RuntimeError(f"服務步驟 install 失敗: {inst_res.get('error', 'unknown')}")
+            raise RuntimeError(tr(f"服務步驟 install 失敗: {inst_res.get('error', 'unknown')}", f"Service step install failed: {inst_res.get('error', 'unknown')}"))
 
         _write_tx_state(agents_home, backup_dir, state="starting_service", mode=mode)
         if fault_hook:
             fault_hook("before_start")
         start_res = runner("start", svc_opts)
         if not start_res.get("ok"):
-            raise RuntimeError(f"服務步驟 start 失敗: {start_res.get('error', 'unknown')}")
+            raise RuntimeError(tr(f"服務步驟 start 失敗: {start_res.get('error', 'unknown')}", f"Service step start failed: {start_res.get('error', 'unknown')}"))
 
         _write_tx_state(agents_home, backup_dir, state="verifying", mode=mode)
         if fault_hook:
@@ -827,17 +828,17 @@ def execute_apply(
             health_checker=checker,
         )
         if not health.get("ok"):
-            raise RuntimeError(f"Proxy 健康檢查逾時或失敗: {health.get('error', 'unknown')}")
+            raise RuntimeError(tr(f"Proxy 健康檢查逾時或失敗: {health.get('error', 'unknown')}", f"Proxy health check timed out or failed: {health.get('error', 'unknown')}"))
         if old_stopped_pid is not None and start_res.get("pid") is not None:
             try:
                 if int(start_res["pid"]) == int(old_stopped_pid):
-                    raise RuntimeError("新行程 PID 與停止前相同，疑似仍為舊行程")
+                    raise RuntimeError(tr("新行程 PID 與停止前相同，疑似仍為舊行程", "The new process PID equals the old one; the old process may still be running"))
             except (TypeError, ValueError):
                 pass
         expected_ver = manifest.get("version")
         running_ver = health.get("version")
         if expected_ver and running_ver and str(running_ver) != str(expected_ver):
-            raise RuntimeError(f"健康檢查回報版本 ({running_ver}) 與套用版本 ({expected_ver}) 不符，疑似仍為舊行程")
+            raise RuntimeError(tr(f"健康檢查回報版本 ({running_ver}) 與套用版本 ({expected_ver}) 不符，疑似仍為舊行程", f"Health check reports version ({running_ver}) but ({expected_ver}) was applied; the old process may still be running"))
         expected_code_sha = (
             (manifest.get("files") or {}).get("scripts/memory_mcp_proxy.py", {}).get("sha256")
             if isinstance(manifest, dict)
@@ -848,9 +849,9 @@ def execute_apply(
         if expected_code_sha and (running_ver or health.get("code_sha256")):
             running_code_sha = health.get("code_sha256")
             if not running_code_sha:
-                raise RuntimeError("健康檢查未回傳程式碼指紋 (code_sha256)，疑似仍為舊版行程")
+                raise RuntimeError(tr("健康檢查未回傳程式碼指紋 (code_sha256)，疑似仍為舊版行程", "Health check returned no code fingerprint (code_sha256); an old version may still be running"))
             if str(running_code_sha).lower() != str(expected_code_sha).lower():
-                raise RuntimeError("健康檢查程式碼指紋與套用清冊不符，疑似仍為舊行程")
+                raise RuntimeError(tr("健康檢查程式碼指紋與套用清冊不符，疑似仍為舊行程", "Health check code fingerprint does not match the applied manifest; the old process may still be running"))
 
         client_res = apply_clients(
             home_dir,
@@ -867,7 +868,7 @@ def execute_apply(
             strict_permissions=strict_permissions,
         )
         if not client_res.get("ok"):
-            raise RuntimeError(str(client_res.get("error") or "客戶端接線失敗"))
+            raise RuntimeError(str(client_res.get("error") or tr("客戶端接線失敗", "Client wiring failed")))
 
         if strict_permissions and plan.get("permission_tightening_plan"):
             import stat as _stat
@@ -889,7 +890,7 @@ def execute_apply(
                     )
                     os.chmod(tp, 0o600)
                     if _stat.S_IMODE(tp.stat().st_mode) & 0o077 != 0:
-                        raise RuntimeError(f"嚴格權限收緊驗證失敗: {tp}")
+                        raise RuntimeError(tr(f"嚴格權限收緊驗證失敗: {tp}", f"Strict permission tightening failed verification: {tp}"))
                 else:
                     from .script_builders import (
                         build_acl_remove_sid_script,
@@ -911,7 +912,7 @@ def execute_apply(
 
                     rc_s, out_s, err_s = _run_ps(build_acl_save_sddl_script(str(tp)))
                     if rc_s != 0 or not (out_s or "").strip():
-                        raise RuntimeError(f"保存 Windows SDDL 失敗: {err_s.strip()}")
+                        raise RuntimeError(tr(f"保存 Windows SDDL 失敗: {err_s.strip()}", f"Failed to save Windows SDDL: {err_s.strip()}"))
                     orig_sddl = out_s.strip()
                     acl_records.append({"path": str(tp), "sddl": orig_sddl})
                     (backup_dir / "acl_backup.json").write_text(
@@ -921,21 +922,21 @@ def execute_apply(
 
                     rc_inh, _, err_inh = _run_ps(f'icacls "{str(tp)}" /inheritance:d')
                     if rc_inh != 0:
-                        raise RuntimeError(f"停用 Windows ACL 繼承失敗: {err_inh.strip()}")
+                        raise RuntimeError(tr(f"停用 Windows ACL 繼承失敗: {err_inh.strip()}", f"Failed to disable Windows ACL inheritance: {err_inh.strip()}"))
                     rc_q, out_q, err_q = _run_ps(build_acl_sid_query_script(str(tp)))
                     if rc_q != 0:
-                        raise RuntimeError(f"查詢 Windows ACL SID 失敗: {err_q.strip()}")
+                        raise RuntimeError(tr(f"查詢 Windows ACL SID 失敗: {err_q.strip()}", f"Failed to query Windows ACL SIDs: {err_q.strip()}"))
                     excess_sids = _extract_excess_allow_sids(out_q)
                     for sid in excess_sids:
                         rc_r, _, err_r = _run_ps(build_acl_remove_sid_script(str(tp), sid))
                         if rc_r != 0:
-                            raise RuntimeError(f"移除 Windows ACL SID ({sid}) 失敗: {err_r.strip()}")
+                            raise RuntimeError(tr(f"移除 Windows ACL SID ({sid}) 失敗: {err_r.strip()}", f"Failed to remove Windows ACL SID ({sid}): {err_r.strip()}"))
                     rc_v, out_v, err_v = _run_ps(build_acl_sid_query_script(str(tp)))
                     if rc_v != 0:
-                        raise RuntimeError(f"驗證 Windows ACL 失敗: {err_v.strip()}")
+                        raise RuntimeError(tr(f"驗證 Windows ACL 失敗: {err_v.strip()}", f"Failed to verify Windows ACL: {err_v.strip()}"))
                     rem = _extract_excess_allow_sids(out_v)
                     if rem:
-                        raise RuntimeError(f"嚴格權限收緊驗證失敗，仍含過寬 SID: {rem}")
+                        raise RuntimeError(tr(f"嚴格權限收緊驗證失敗，仍含過寬 SID: {rem}", f"Strict permission tightening failed verification; overly broad SIDs remain: {rem}"))
 
         _write_tx_state(agents_home, backup_dir, state="committed", mode=mode)
         _clear_active_tx(agents_home)
@@ -968,7 +969,7 @@ def execute_apply(
                 "rollback_incomplete": False,
                 "no_changes": True,
                 "exit_code": 1,
-                "error": redact_text(f"事前備份失敗（未做任何變更）: {exc}", agents_home=agents_home),
+                "error": redact_text(tr(f"事前備份失敗（未做任何變更）: {exc}", f"Pre-change backup failed (nothing changed): {exc}"), agents_home=agents_home),
             }, agents_home=agents_home)
         acl_rollback_errors: List[str] = []
         acl_bk = backup_dir / "acl_backup.json"
@@ -996,9 +997,9 @@ def execute_apply(
                             )
                             rc_rb, err_rb = prb.returncode, prb.stderr
                         if rc_rb != 0:
-                            acl_rollback_errors.append(f"Windows SDDL 還原失敗 ({rp}): {err_rb.strip()}")
+                            acl_rollback_errors.append(tr(f"Windows SDDL 還原失敗 ({rp}): {err_rb.strip()}", f"Failed to restore Windows SDDL ({rp}): {err_rb.strip()}"))
             except OSError as acl_exc:
-                acl_rollback_errors.append(f"ACL 還原失敗: {acl_exc}")
+                acl_rollback_errors.append(tr(f"ACL 還原失敗: {acl_exc}", f"ACL restore failed: {acl_exc}"))
         try:
             rollback_res = restore_from_backup(
                 backup_dir,
@@ -1040,7 +1041,7 @@ def execute_apply(
             "rolled_back": False,
             "rollback_incomplete": True,
             "exit_code": 3,
-            "error": redact_text(f"回滾未完成: {exc}", agents_home=agents_home),
+            "error": redact_text(tr(f"回滾未完成: {exc}", f"Rollback incomplete: {exc}"), agents_home=agents_home),
             "rollback": rollback_res,
             "restore": restore_info if "restore_info" in locals() else None,
         }, agents_home=agents_home)

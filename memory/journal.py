@@ -5,6 +5,7 @@
 # ///
 """
 memory/journal.py - 裝置隔離的 Append-Only 增量記憶日誌管理器
+English: per-device append-only memory journal (event sourcing).
 實現 Event Sourcing 事件溯源：每台裝置只寫自己的專屬日誌，保證跨設備同步零衝突 (Zero Conflict)。
 支援 PEP 723 規格與 uv run 極速跨平台執行。
 """

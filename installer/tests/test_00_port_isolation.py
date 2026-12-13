@@ -20,6 +20,9 @@ def _pick_free_port() -> int:
 if not os.environ.get("MEMORY_MCP_PROXY_PORT", "").strip():
     os.environ["MEMORY_MCP_PROXY_PORT"] = str(_pick_free_port())
 
+# 安裝器訊息語言固定為正體中文：測試比對中文訊息，不受執行環境 LANG 影響
+os.environ.setdefault("MEMORY_INSTALLER_LANG", "zh-TW")
+
 # LINUX-01：部分測試為子行程自行組出全新環境變數（不繼承 os.environ），上面的設定帶不進去，
 # 子行程會回到預設 49210 而觸及本機正式服務。凡明確傳入 env 卻缺少該變數者，於此統一補上。
 import subprocess as _subprocess
@@ -32,6 +35,10 @@ def _popen_init_with_port(self, *args, **kwargs):
     if env is not None and "MEMORY_MCP_PROXY_PORT" not in env:
         env = dict(env)
         env["MEMORY_MCP_PROXY_PORT"] = os.environ["MEMORY_MCP_PROXY_PORT"]
+        kwargs["env"] = env
+    if env is not None and "MEMORY_INSTALLER_LANG" not in env:
+        env = dict(env)
+        env["MEMORY_INSTALLER_LANG"] = os.environ["MEMORY_INSTALLER_LANG"]
         kwargs["env"] = env
     _orig_popen_init(self, *args, **kwargs)
 

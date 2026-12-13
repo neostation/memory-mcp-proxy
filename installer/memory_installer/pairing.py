@@ -23,6 +23,7 @@ from .fs_ops import (
     resolve_checked_path,
 )
 from .policy import PolicyViolationError, assert_no_symlink_components, is_allowed_pair_key_rel_path, is_link_or_reparse
+from .i18n import tr
 from .redact import redact_mapping, redact_text
 from .restore import create_exclusive_backup_dir, restore_from_backup, write_restore_artifacts
 
@@ -46,38 +47,38 @@ def assert_no_cli_secret_flags(argv: Sequence[str]) -> None:
     for arg in argv:
         flag = arg.split("=", 1)[0]
         if flag in FORBIDDEN_SECRET_FLAGS:
-            raise ValueError(f"安全限制：禁止於命令列傳入 {flag} 明文密鑰，請改用 --key-file <路徑>")
+            raise ValueError(tr(f"安全限制：禁止於命令列傳入 {flag} 明文密鑰，請改用 --key-file <路徑>", f"Security: passing a plaintext secret via {flag} on the command line is not allowed; use --key-file <path>"))
 
 
 def validate_group_name(group: str) -> str:
     if not isinstance(group, str) or not _GROUP_NAME_RE.fullmatch(group):
-        raise ValueError(f"群組名稱格式無效: {group!r}")
+        raise ValueError(tr(f"群組名稱格式無效: {group!r}", f"Invalid group name: {group!r}"))
     return group
 
 
 def _normalize_peer(peer: str) -> str:
     if not isinstance(peer, str) or not _PEER_FP_RE.fullmatch(peer.strip()):
-        raise ValueError("對端設備指紋必須是 8 位十六進位字元")
+        raise ValueError(tr("對端設備指紋必須是 8 位十六進位字元", "The peer fingerprint must be 8 hexadecimal characters"))
     return peer.strip().upper()
 
 
 def _normalize_sas(sas: str) -> str:
     digits = sas.replace(" ", "").strip()
     if not re.fullmatch(r"[0-9]{6}", digits):
-        raise ValueError("SAS 必須是 6 位數字")
+        raise ValueError(tr("SAS 必須是 6 位數字", "The SAS must be 6 digits"))
     return digits
 
 
 def _validate_key_bytes(raw: bytes) -> None:
     if len(raw) > _MAX_KEY_FILE_BYTES:
-        raise ValueError("金鑰檔超過 16 KiB 上限")
+        raise ValueError(tr("金鑰檔超過 16 KiB 上限", "The key file exceeds the 16 KiB limit"))
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise ValueError("金鑰檔必須為 UTF-8 純文字") from exc
+        raise ValueError(tr("金鑰檔必須為 UTF-8 純文字", "The key file must be UTF-8 plain text")) from exc
     effective = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
     if not effective:
-        raise ValueError("金鑰檔缺少有效密鑰行")
+        raise ValueError(tr("金鑰檔缺少有效密鑰行", "The key file has no valid key line"))
 
 
 def _generate_key_bytes(group: str) -> bytes:
@@ -127,7 +128,7 @@ def execute_pair(
     prompt_fn = input_fn or input
 
     if key_file is not None and generate_key:
-        return {"ok": False, "mode": "pair", "exit_code": 2, "error": "--key-file 與 --generate-key 不可同時使用"}
+        return {"ok": False, "mode": "pair", "exit_code": 2, "error": tr("--key-file 與 --generate-key 不可同時使用", "--key-file and --generate-key cannot be used together")}
 
     try:
         resolved_group = validate_group_name(
@@ -138,7 +139,7 @@ def execute_pair(
 
     rel_key = f"conf/{resolved_group}.key"
     if not is_allowed_pair_key_rel_path(rel_key):
-        return {"ok": False, "mode": "pair", "exit_code": 2, "error": f"拒絕寫入非法的金鑰目標路徑: {rel_key}"}
+        return {"ok": False, "mode": "pair", "exit_code": 2, "error": tr(f"拒絕寫入非法的金鑰目標路徑: {rel_key}", f"Refusing to write to an invalid key path: {rel_key}")}
 
     conf_dir = agents_home / "conf"
     target_key = conf_dir / f"{resolved_group}.key"
@@ -156,7 +157,7 @@ def execute_pair(
             new_key_bytes, new_key_sha = read_file_once(checked_kf)
             _validate_key_bytes(new_key_bytes)
         except (PolicyViolationError, ValueError, OSError) as exc:
-            return {"ok": False, "mode": "pair", "exit_code": 2, "error": f"讀取 --key-file 失敗: {exc}"}
+            return {"ok": False, "mode": "pair", "exit_code": 2, "error": tr(f"讀取 --key-file 失敗: {exc}", f"Failed to read --key-file: {exc}")}
     elif generate_key:
         new_key_bytes = _generate_key_bytes(resolved_group)
         new_key_sha = hashlib.sha256(new_key_bytes).hexdigest()
@@ -167,9 +168,9 @@ def execute_pair(
         try:
             _, existing_sha = read_file_once(target_key, anchor=home_dir)
         except Exception as exc:
-            return {"ok": False, "mode": "pair", "exit_code": 2, "error": f"讀取既有群組金鑰失敗: {exc}"}
+            return {"ok": False, "mode": "pair", "exit_code": 2, "error": tr(f"讀取既有群組金鑰失敗: {exc}", f"Failed to read the existing group key: {exc}")}
     elif new_key_bytes is None:
-        return {"ok": False, "mode": "pair", "exit_code": 2, "error": f"找不到群組金鑰 {target_key}，請提供 --key-file 或 --generate-key"}
+        return {"ok": False, "mode": "pair", "exit_code": 2, "error": tr(f"找不到群組金鑰 {target_key}，請提供 --key-file 或 --generate-key", f"Group key {target_key} not found; provide --key-file or --generate-key")}
 
     key_action = "none"
     if new_key_bytes is not None:
@@ -184,7 +185,7 @@ def execute_pair(
                 "ok": False,
                 "mode": "pair",
                 "exit_code": 2,
-                "error": f"群組金鑰 {rel_key} 已存在且內容不同；若確定取代請明確加上 --replace-key",
+                "error": tr(f"群組金鑰 {rel_key} 已存在且內容不同；若確定取代請明確加上 --replace-key", f"Group key {rel_key} already exists with different content; add --replace-key to replace it"),
             }
 
     # 非互動模式（非純產生首台金鑰時）必須明確提供 peer 與 sas
@@ -208,7 +209,7 @@ def execute_pair(
                 "ok": False,
                 "mode": "pair",
                 "exit_code": 2,
-                "error": "非互動配對模式必須同時明確提供 --peer（對端指紋）與 --sas（人工核對後之 6 位數驗證碼）",
+                "error": tr("非互動配對模式必須同時明確提供 --peer（對端指紋）與 --sas（人工核對後之 6 位數驗證碼）", "Non-interactive pairing requires both --peer (peer fingerprint) and --sas (the 6-digit code after manual verification)"),
             }
 
     if not apply:
@@ -223,7 +224,7 @@ def execute_pair(
             "key_action": key_action,
             "peer": norm_peer,
             "interactive": interactive,
-            "trust_note": "核准屬於信任邏輯變更，不納入自動回滾；此步驟需以既有信任管理機制撤銷",
+            "trust_note": tr("核准屬於信任邏輯變更，不納入自動回滾；此步驟需以既有信任管理機制撤銷", "Approval changes trust and is not rolled back automatically; revoke it with your existing trust management"),
         })
 
     # 套用階段 1：群組金鑰複製／取代（納入交易與備份，可回滾）
@@ -281,7 +282,7 @@ def execute_pair(
             if not gen_only:
                 info_check = runner("pair-info", {**svc_opts, "group": resolved_group})
                 if not info_check.get("ok"):
-                    raise RuntimeError(f"取得配對資訊失敗: {info_check.get('error', 'unknown')}")
+                    raise RuntimeError(tr(f"取得配對資訊失敗: {info_check.get('error', 'unknown')}", f"Failed to get pairing info: {info_check.get('error', 'unknown')}"))
             if fault_hook:
                 fault_hook("after_pair_info")
             _write_tx_state(agents_home, backup_dir, state="committed", mode="pair")
@@ -311,7 +312,7 @@ def execute_pair(
                 "rolled_back": False,
                 "rollback_incomplete": True,
                 "exit_code": 3,
-                "error": redact_text(f"配對金鑰回滾未完成: {exc}", agents_home=agents_home),
+                "error": redact_text(tr(f"配對金鑰回滾未完成: {exc}", f"Pairing key rollback did not complete: {exc}"), agents_home=agents_home),
                 "rollback": rb,
             }, agents_home=agents_home)
 
@@ -325,7 +326,7 @@ def execute_pair(
             "key_target": str(target_key),
             "key_action": key_action,
             "key_generated": True,
-            "message": "已產生群組金鑰，請以離線方式交給其他設備（不顯示金鑰內容）",
+            "message": tr("已產生群組金鑰，請以離線方式交給其他設備（不顯示金鑰內容）", "Group key generated; hand it to other devices offline (key content not shown)"),
             "restore": restore_info,
         }, agents_home=agents_home)
 
@@ -333,9 +334,9 @@ def execute_pair(
     if interactive and not norm_peer:
         base_info = runner("pair-info", {**svc_opts, "group": resolved_group})
         if not base_info.get("ok"):
-            return {"ok": False, "mode": "pair", "exit_code": 1, "error": base_info.get("error", "pair-info 失敗")}
+            return {"ok": False, "mode": "pair", "exit_code": 1, "error": base_info.get("error", tr("pair-info 失敗", "pair-info failed"))}
         try:
-            norm_peer = _normalize_peer(prompt_fn(f"本機指紋={base_info.get('fingerprint')} key_id={base_info.get('key_id')}，請輸入對端指紋: "))
+            norm_peer = _normalize_peer(prompt_fn(tr(f"本機指紋={base_info.get('fingerprint')} key_id={base_info.get('key_id')}，請輸入對端指紋: ", f"Local fingerprint={base_info.get('fingerprint')} key_id={base_info.get('key_id')}; enter the peer fingerprint: ")))
         except ValueError as exc:
             return {"ok": False, "mode": "pair", "exit_code": 2, "error": str(exc)}
 
@@ -350,8 +351,8 @@ def execute_pair(
             "key_action": key_action,
             "peer": norm_peer,
             "approve_status": "already_approved",
-            "message": "該對端設備已核准，略過重複核准",
-            "trust_note": "核准屬於信任邏輯變更，不納入自動回滾；此步驟需以既有信任管理機制撤銷",
+            "message": tr("該對端設備已核准，略過重複核准", "This peer is already approved; skipping"),
+            "trust_note": tr("核准屬於信任邏輯變更，不納入自動回滾；此步驟需以既有信任管理機制撤銷", "Approval changes trust and is not rolled back automatically; revoke it with your existing trust management"),
             "restore": restore_info,
         }, agents_home=agents_home)
 
@@ -361,7 +362,7 @@ def execute_pair(
             "ok": False,
             "mode": "pair",
             "exit_code": 1,
-            "error": peer_info.get("error", "計算 SAS 失敗"),
+            "error": peer_info.get("error", tr("計算 SAS 失敗", "Failed to compute SAS")),
             "restore": restore_info,
         }, agents_home=agents_home)
 
@@ -369,11 +370,11 @@ def execute_pair(
     try:
         expected_sas_digits = _normalize_sas(expected_sas_raw)
     except ValueError:
-        return {"ok": False, "mode": "pair", "exit_code": 1, "error": "管理腳本回傳無效的 SAS 格式"}
+        return {"ok": False, "mode": "pair", "exit_code": 1, "error": tr("管理腳本回傳無效的 SAS 格式", "The management script returned an invalid SAS")}
 
     if interactive and not norm_sas:
         try:
-            norm_sas = _normalize_sas(prompt_fn(f"本機算出 SAS={expected_sas_raw}，請輸入對端裝置顯示的 6 位數 SAS: "))
+            norm_sas = _normalize_sas(prompt_fn(tr(f"本機算出 SAS={expected_sas_raw}，請輸入對端裝置顯示的 6 位數 SAS: ", f"Local SAS={expected_sas_raw}; enter the 6-digit SAS shown on the peer device: ")))
         except ValueError as exc:
             return {"ok": False, "mode": "pair", "exit_code": 2, "error": str(exc)}
 
@@ -386,7 +387,7 @@ def execute_pair(
             "exit_code": 2,
             "group": resolved_group,
             "peer": norm_peer,
-            "error": "SAS 核對不一致，已拒絕核准（未呼叫 pair-approve）",
+            "error": tr("SAS 核對不一致，已拒絕核准（未呼叫 pair-approve）", "SAS mismatch; approval refused (pair-approve was not called)"),
             "restore": restore_info,
         }, agents_home=agents_home)
 
@@ -399,8 +400,8 @@ def execute_pair(
             "ok": False,
             "mode": "pair",
             "exit_code": 1,
-            "error": approve_res.get("error", "pair-approve 失敗"),
-            "trust_note": "核准屬於信任邏輯變更，不納入自動回滾；此步驟需以既有信任管理機制撤銷",
+            "error": approve_res.get("error", tr("pair-approve 失敗", "pair-approve failed")),
+            "trust_note": tr("核准屬於信任邏輯變更，不納入自動回滾；此步驟需以既有信任管理機制撤銷", "Approval changes trust and is not rolled back automatically; revoke it with your existing trust management"),
             "restore": restore_info,
         }, agents_home=agents_home)
 
@@ -416,6 +417,6 @@ def execute_pair(
         "local_fingerprint": peer_info.get("fingerprint"),
         "peer": norm_peer,
         "approve_status": approve_res.get("status", "approved"),
-        "trust_note": "核准屬於信任邏輯變更，不納入自動回滾；此步驟需以既有信任管理機制撤銷",
+        "trust_note": tr("核准屬於信任邏輯變更，不納入自動回滾；此步驟需以既有信任管理機制撤銷", "Approval changes trust and is not rolled back automatically; revoke it with your existing trust management"),
         "restore": restore_info,
     }, agents_home=agents_home)

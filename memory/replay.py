@@ -5,6 +5,7 @@
 # ///
 """
 memory/replay.py - 本地記憶收斂重播引擎 (Replay Engine)
+English: idempotent replay of device journals into the local SQLite memory.db.
 追蹤 checkpoints.json 水位線，將來自各設備的增量日誌自動、冪等 (Idempotent) 地寫入本機 SQLite memory.db。
 支援 PEP 723 規格與 uv run 極速跨平台執行。
 """

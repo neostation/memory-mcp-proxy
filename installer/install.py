@@ -3,7 +3,10 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""memory_mcp_proxy 跨平台安裝／升級／修復引導入口（預設僅預覽，--apply 才寫入）。"""
+"""memory_mcp_proxy 跨平台安裝／升級／修復引導入口（預設僅預覽，--apply 才寫入）。
+
+English: cross-platform install / upgrade / repair entry point (preview by default; --apply writes).
+"""
 
 import json
 import sys
@@ -15,8 +18,8 @@ if sys.version_info < (3, 11):
             {
                 "ok": False,
                 "exit_code": 2,
-                "error": "需要 Python 3.11 以上版本，目前為 %s" % sys.version.split()[0],
-                "hint": "請安裝 uv（https://astral.sh/uv）或升級 Python 3.11+。",
+                "error": "Python 3.11+ is required; found %s / 需要 Python 3.11 以上版本，目前為 %s" % (sys.version.split()[0], sys.version.split()[0]),
+                "hint": "Install uv (https://astral.sh/uv) or upgrade to Python 3.11+ / 請安裝 uv 或升級 Python 3.11+。",
             },
             ensure_ascii=False,
             indent=2,
@@ -24,6 +27,15 @@ if sys.version_info < (3, 11):
         + "\n"
     )
     raise SystemExit(2)
+
+import os
+
+# --lang 須早於任何安裝器模組匯入（部分說明文字於匯入時決定語言）
+for _i, _a in enumerate(sys.argv[1:], start=1):
+    if _a.startswith("--lang="):
+        os.environ["MEMORY_INSTALLER_LANG"] = _a.split("=", 1)[1]
+    elif _a == "--lang" and _i + 1 < len(sys.argv):
+        os.environ["MEMORY_INSTALLER_LANG"] = sys.argv[_i + 1]
 
 import argparse
 from pathlib import Path
@@ -48,6 +60,7 @@ from memory_installer.plan import VALID_MODES, build_plan  # noqa: E402
 from memory_installer.policy import PolicyViolationError  # noqa: E402
 from memory_installer.probe import probe_environment  # noqa: E402
 from memory_installer.redact import redact_mapping, redact_text  # noqa: E402
+from memory_installer.i18n import set_language, tr  # noqa: E402
 from memory_installer.hindsight import (  # noqa: E402
     disable_hindsight,
     enable_hindsight,
@@ -84,12 +97,14 @@ def _run_hindsight_setup(args: argparse.Namespace, agents_home: Path) -> Dict[st
     if not args.apply:
         return {
             "ok": True, "mode": "hindsight", "action": "setup", "dry_run": True, "applied": False,
-            "note": "加上 --apply 後會依序詢問：連線方式（mcp／rest）、端點網址、共用 bank、驗證方式與金鑰（不回顯），預覽確認後才寫入 conf/hindsight.json",
+            "note": tr("加上 --apply 後會依序詢問：連線方式（mcp／rest）、端點網址、共用 bank、驗證方式與金鑰（不回顯），預覽確認後才寫入 conf/hindsight.json",
+                       "With --apply you will be asked, in order: connection type (mcp/rest), endpoint URL, shared bank, authentication and secret (not echoed); conf/hindsight.json is written only after you confirm the preview"),
         }
     if args.json or not stdin_is_interactive():
         return {
             "ok": False, "mode": "hindsight", "action": "setup", "applied": False,
-            "error": "引導式設定需要互動終端機；非互動環境請改用 --hindsight-action enable --config-file <設定檔>",
+            "error": tr("引導式設定需要互動終端機；非互動環境請改用 --hindsight-action enable --config-file <設定檔>",
+                        "Guided setup needs an interactive terminal; in non-interactive environments use --hindsight-action enable --config-file <file>"),
         }
     import getpass
     import time
@@ -105,7 +120,7 @@ def _run_hindsight_setup(args: argparse.Namespace, agents_home: Path) -> Dict[st
         cfg = prompt_hindsight_config(input, getpass.getpass, lambda msg: print(msg, file=sys.stderr), existing)
     except (EOFError, KeyboardInterrupt):
         return {"ok": False, "mode": "hindsight", "action": "setup", "applied": False, "cancelled": True,
-                "error": "輸入中斷，已取消，未寫入任何檔案"}
+                "error": tr("輸入中斷，已取消，未寫入任何檔案", "Input interrupted; cancelled, nothing was written")}
     if cfg is None:
         return {"ok": True, "mode": "hindsight", "action": "setup", "applied": False, "cancelled": True}
     backup_dir = agents_home / "backups" / f"hindsight-setup-{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}Z"
@@ -114,44 +129,46 @@ def _run_hindsight_setup(args: argparse.Namespace, agents_home: Path) -> Dict[st
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="memory_mcp_proxy 安裝／升級／修復引導（預設 dry-run 預覽，--apply 才寫入）"
+        description=tr("memory_mcp_proxy 安裝／升級／修復引導（預設 dry-run 預覽，--apply 才寫入）",
+                       "memory_mcp_proxy install / upgrade / repair guide (dry-run preview by default; --apply writes changes)")
     )
     parser.add_argument(
         "command",
         nargs="?",
         default="auto",
         choices=MODES_WITH_STATUS,
-        help="執行模式（預設 auto）",
+        help=tr("執行模式（預設 auto）", "Mode to run (default: auto)"),
     )
-    parser.add_argument("--mode", dest="mode_flag", choices=MODES_WITH_STATUS, default=None, help="以旗標指定模式")
-    parser.add_argument("--apply", action="store_true", help="實際寫入磁碟並套用變更（預設僅預覽）")
-    parser.add_argument("--home-dir", type=Path, default=None, help="覆寫使用者家目錄（測試隔離用）")
-    parser.add_argument("--agents-home", type=Path, default=None, help="覆寫 .agents 目錄（預設 <home>/.agents）")
-    parser.add_argument("--payload", type=Path, default=None, help="指定 payload 目錄路徑")
-    parser.add_argument("--backup-dir", type=Path, default=None, help="restore 模式指定備份目錄")
-    parser.add_argument("--port", type=int, default=DEFAULT_PROXY_PORT, help=f"Proxy 監聽埠（預設 {DEFAULT_PROXY_PORT}）")
-    parser.add_argument("--clients", type=str, default="", help="逗號分隔目標客戶端（claude,codex,gemini,antigravity）")
-    parser.add_argument("--wait-health", type=float, default=10.0, help="啟動後等待 /health 秒數（預設 10）")
-    parser.add_argument("--python", dest="python_exe", type=Path, default=None, help="指定具備 Python 3.11+ 與 cryptography 的直譯器路徑")
-    parser.add_argument("--key-file", type=Path, default=None, help="群組金鑰檔路徑（配對使用）")
-    parser.add_argument("--generate-key", action="store_true", help="首台設備產生隨機群組金鑰")
-    parser.add_argument("--group", type=str, default=None, help="覆寫群組名稱（預設取金鑰檔名主體）")
-    parser.add_argument("--replace-key", action="store_true", help="若群組金鑰已存在且內容不同，先備份再取代")
-    parser.add_argument("--peer", type=str, default=None, help="對端設備指紋（8 位十六進位）")
-    parser.add_argument("--sas", type=str, default=None, help="人工核對後之 6 位數 SAS 驗證碼")
-    parser.add_argument("--name", dest="peer_name", type=str, default="peer-device", help="對端設備顯示名稱")
-    parser.add_argument("--interactive", action="store_true", help="互動式輸入對端指紋與 SAS")
-    parser.add_argument("--remove", action="store_true", help="移除捷徑或觸發區塊")
-    parser.add_argument("--replace-shim", action="store_true", help="若捷徑目標已有其他檔案，先備份原檔再取代")
-    parser.add_argument("--platform", dest="platform_override", choices=("auto", "posix", "win32"), default="auto", help="指定目標平台（shim 測試用）")
-    parser.add_argument("--hindsight-action", choices=("status", "init", "setup", "enable", "disable", "check"), default="status", help="hindsight 模式子動作（setup：引導式設定連線）")
-    parser.add_argument("--config-file", type=Path, default=None, help="hindsight enable 匯入之設定檔路徑")
-    parser.add_argument("--hindsight", dest="hindsight_policy", choices=("keep", "enable", "disable"), default="keep", help="安裝/升級時 Hindsight 模式政策（預設 keep）")
-    parser.add_argument("--strict-permissions", action="store_true", default=False, help="嚴格權限模式：僅在明確指定時收緊含 token 之設定檔權限（預設只警告）")
-    parser.add_argument("--agents-routes", type=str, default=None, help="新安裝預設 AGENTS.md：要保留的預設子代理路由（逗號分隔；預設全部保留；給空字串則不保留）")
-    parser.add_argument("--agents-add-route", action="append", default=[], help="新安裝預設 AGENTS.md：新增自訂路由「名稱: 說明」（可重複）")
-    parser.add_argument("--no-default-agents-md", action="store_true", help="新安裝時不建立預設 AGENTS.md")
-    parser.add_argument("--json", action="store_true", help="以 JSON 格式輸出結果")
+    parser.add_argument("--mode", dest="mode_flag", choices=MODES_WITH_STATUS, default=None, help=tr("以旗標指定模式", "Specify the mode as a flag"))
+    parser.add_argument("--apply", action="store_true", help=tr("實際寫入磁碟並套用變更（預設僅預覽）", "Actually write and apply changes (default: preview only)"))
+    parser.add_argument("--home-dir", type=Path, default=None, help=tr("覆寫使用者家目錄（測試隔離用）", "Override the home directory (for isolated testing)"))
+    parser.add_argument("--agents-home", type=Path, default=None, help=tr("覆寫 .agents 目錄（預設 <home>/.agents）", "Override the .agents directory (default: <home>/.agents)"))
+    parser.add_argument("--payload", type=Path, default=None, help=tr("指定 payload 目錄路徑", "Path to the payload directory"))
+    parser.add_argument("--backup-dir", type=Path, default=None, help=tr("restore 模式指定備份目錄", "Backup directory for restore mode"))
+    parser.add_argument("--port", type=int, default=DEFAULT_PROXY_PORT, help=tr(f"Proxy 監聽埠（預設 {DEFAULT_PROXY_PORT}）", f"Proxy listen port (default: {DEFAULT_PROXY_PORT})"))
+    parser.add_argument("--clients", type=str, default="", help=tr("逗號分隔目標客戶端（claude,codex,gemini,antigravity）", "Comma-separated target clients (claude,codex,gemini,antigravity)"))
+    parser.add_argument("--wait-health", type=float, default=10.0, help=tr("啟動後等待 /health 秒數（預設 10）", "Seconds to wait for /health after start (default: 10)"))
+    parser.add_argument("--python", dest="python_exe", type=Path, default=None, help=tr("指定具備 Python 3.11+ 與 cryptography 的直譯器路徑", "Path to a Python 3.11+ interpreter with cryptography installed"))
+    parser.add_argument("--key-file", type=Path, default=None, help=tr("群組金鑰檔路徑（配對使用）", "Group key file path (for pairing)"))
+    parser.add_argument("--generate-key", action="store_true", help=tr("首台設備產生隨機群組金鑰", "Generate a random group key on the first device"))
+    parser.add_argument("--group", type=str, default=None, help=tr("覆寫群組名稱（預設取金鑰檔名主體）", "Override the group name (default: key file name stem)"))
+    parser.add_argument("--replace-key", action="store_true", help=tr("若群組金鑰已存在且內容不同，先備份再取代", "If a different group key already exists, back it up and replace it"))
+    parser.add_argument("--peer", type=str, default=None, help=tr("對端設備指紋（8 位十六進位）", "Peer device fingerprint (8 hex digits)"))
+    parser.add_argument("--sas", type=str, default=None, help=tr("人工核對後之 6 位數 SAS 驗證碼", "6-digit SAS code after manual verification"))
+    parser.add_argument("--name", dest="peer_name", type=str, default="peer-device", help=tr("對端設備顯示名稱", "Display name for the peer device"))
+    parser.add_argument("--interactive", action="store_true", help=tr("互動式輸入對端指紋與 SAS", "Enter the peer fingerprint and SAS interactively"))
+    parser.add_argument("--remove", action="store_true", help=tr("移除捷徑或觸發區塊", "Remove the shortcut or trigger block"))
+    parser.add_argument("--replace-shim", action="store_true", help=tr("若捷徑目標已有其他檔案，先備份原檔再取代", "If another file exists at the shortcut path, back it up and replace it"))
+    parser.add_argument("--platform", dest="platform_override", choices=("auto", "posix", "win32"), default="auto", help=tr("指定目標平台（shim 測試用）", "Target platform (for shim testing)"))
+    parser.add_argument("--hindsight-action", choices=("status", "init", "setup", "enable", "disable", "check"), default="status", help=tr("hindsight 模式子動作（setup：引導式設定連線）", "Hindsight sub-action (setup: guided connection setup)"))
+    parser.add_argument("--config-file", type=Path, default=None, help=tr("hindsight enable 匯入之設定檔路徑", "Config file to import for hindsight enable"))
+    parser.add_argument("--hindsight", dest="hindsight_policy", choices=("keep", "enable", "disable"), default="keep", help=tr("安裝/升級時 Hindsight 模式政策（預設 keep）", "Hindsight policy during install/upgrade (default: keep)"))
+    parser.add_argument("--strict-permissions", action="store_true", default=False, help=tr("嚴格權限模式：僅在明確指定時收緊含 token 之設定檔權限（預設只警告）", "Strict permissions: tighten permissions of config files holding tokens (default: warn only)"))
+    parser.add_argument("--agents-routes", type=str, default=None, help=tr("新安裝預設 AGENTS.md：要保留的預設子代理路由（逗號分隔；預設全部保留；給空字串則不保留）", "Default AGENTS.md for new installs: subagent routes to keep (comma-separated; default all; empty string keeps none)"))
+    parser.add_argument("--agents-add-route", action="append", default=[], help=tr("新安裝預設 AGENTS.md：新增自訂路由「名稱: 說明」（可重複）", "Default AGENTS.md for new installs: add a custom route \"name: description\" (repeatable)"))
+    parser.add_argument("--no-default-agents-md", action="store_true", help=tr("新安裝時不建立預設 AGENTS.md", "Do not create a default AGENTS.md on new installs"))
+    parser.add_argument("--json", action="store_true", help=tr("以 JSON 格式輸出結果", "Output results as JSON"))
+    parser.add_argument("--lang", choices=("zh-TW", "en"), default=None, help=tr("顯示語言（預設依系統語言自動判斷）", "Display language (default: detected from the system)"))
     return parser
 
 
@@ -175,6 +192,12 @@ def run_cli(
         emit_json({"ok": False, "exit_code": 2, "error": str(exc)}, stream=sys.stderr)
         return 2
 
+    # --lang 須在建立參數說明前生效
+    for i, a in enumerate(raw_argv):
+        if a.startswith("--lang="):
+            set_language(a.split("=", 1)[1])
+        elif a == "--lang" and i + 1 < len(raw_argv):
+            set_language(raw_argv[i + 1])
     parser = _build_parser()
     args = parser.parse_args(raw_argv)
     import os as _os
@@ -310,7 +333,8 @@ def run_cli(
 
     warnings: List[str] = []
     if not env.get("uv_ok"):
-        warnings.append("未偵測到 uv；預覽與狀態模式仍可執行，但安裝／升級／更新服務需具備 uv 或以 --python 指定含 cryptography 的 Python。")
+        warnings.append(tr("未偵測到 uv；預覽與狀態模式仍可執行，但安裝／升級／更新服務需具備 uv 或以 --python 指定含 cryptography 的 Python。",
+                           "uv not found; preview and status still work, but install/upgrade/update needs uv or --python pointing to a Python with cryptography."))
 
     if mode == "status":
         emit_json({"ok": True, "mode": "status", "warnings": warnings, "environment": env})
@@ -329,9 +353,9 @@ def run_cli(
     )
 
     # D7：會安裝、啟動或更新服務的模式在 --apply 前強制檢查 uv 或 --python（含 cryptography）
-    service_runtime = "服務環境由 uv 負責管理（PEP 723 依賴自動解析）"
+    service_runtime = tr("服務環境由 uv 負責管理（PEP 723 依賴自動解析）", "Service runtime managed by uv (PEP 723 dependencies resolved automatically)")
     if args.python_exe is not None:
-        service_runtime = f"使用指定 Python 直譯器執行服務: {args.python_exe}"
+        service_runtime = tr(f"使用指定 Python 直譯器執行服務: {args.python_exe}", f"Service runs with the specified Python interpreter: {args.python_exe}")
 
     if args.apply and plan["effective_mode"] in SERVICE_MODES:
         has_valid_python = args.python_exe is not None and _python_has_cryptography(args.python_exe.expanduser())
@@ -340,7 +364,8 @@ def run_cli(
                 {
                     "ok": False,
                     "exit_code": 2,
-                    "error": f"指定的 Python 直譯器（{args.python_exe}）不符要求（需 Python 3.11+ 且具備 cryptography>=42），未做任何變更。",
+                    "error": tr(f"指定的 Python 直譯器（{args.python_exe}）不符要求（需 Python 3.11+ 且具備 cryptography>=42），未做任何變更。",
+                                f"The specified Python interpreter ({args.python_exe}) does not qualify (needs Python 3.11+ with cryptography>=42); nothing was changed."),
                 },
                 stream=sys.stderr,
             )
@@ -350,8 +375,10 @@ def run_cli(
                 {
                     "ok": False,
                     "exit_code": 2,
-                    "error": "未偵測到 uv，且未以 --python 指定具備 cryptography>=42 的 Python 3.11+（未做任何變更，不自動下載）。",
-                    "hint": "請先安裝 uv：curl -LsSf https://astral.sh/uv/install.sh | sh（macOS/Linux）或 irm https://astral.sh/uv/install.ps1 | iex（Windows）",
+                    "error": tr("未偵測到 uv，且未以 --python 指定具備 cryptography>=42 的 Python 3.11+（未做任何變更，不自動下載）。",
+                                "uv not found and no --python with cryptography>=42 given (nothing changed, nothing downloaded)."),
+                    "hint": tr("請先安裝 uv：curl -LsSf https://astral.sh/uv/install.sh | sh（macOS/Linux）或 irm https://astral.sh/uv/install.ps1 | iex（Windows）",
+                               "Install uv first: curl -LsSf https://astral.sh/uv/install.sh | sh (macOS/Linux) or irm https://astral.sh/uv/install.ps1 | iex (Windows)"),
                 },
                 stream=sys.stderr,
             )
@@ -371,7 +398,7 @@ def run_cli(
                 routes = resolve_routes(keep=keep, extra=args.agents_add_route)
             default_agents_md = build_default_agents_md(routes)
         except (ValueError, EOFError) as exc:
-            emit_json({"ok": False, "exit_code": 2, "error": f"預設 AGENTS.md 設定無效：{exc}（未做任何變更）"}, stream=sys.stderr)
+            emit_json({"ok": False, "exit_code": 2, "error": tr(f"預設 AGENTS.md 設定無效：{exc}（未做任何變更）", f"Invalid default AGENTS.md settings: {exc} (nothing changed)")}, stream=sys.stderr)
             return 2
         agents_md_info = {"will_create": True, "path": str(agents_home / "AGENTS.md"), "routes": [n for n, _ in routes]}
 
@@ -418,7 +445,7 @@ def run_cli(
         if not hs_res.get("ok"):
             result["ok"] = False
             result["exit_code"] = 2
-            result["error"] = hs_res.get("error", "hindsight 設定失敗")
+            result["error"] = hs_res.get("error", tr("hindsight 設定失敗", "Hindsight configuration failed"))
 
     emit_json(
         {"warnings": warnings, "service_runtime": service_runtime, "environment": env, **result},
