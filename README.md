@@ -1,6 +1,221 @@
-# memory_mcp_proxy
+# memory-mcp-proxy
 
-從本機 memory-mcp-proxy 1.3.0 擷取的獨立程式碼，包含 MCP 服務、記憶儲存、Hindsight 用戶端、P2P mesh 與管理腳本；未包含舊 memory_v2 專案或既有記憶資料。
+**讓多個 AI 程式助理共用同一份本機記憶，並在你自己的多台電腦之間點對點加密同步。**
+
+memory-mcp-proxy 是一個在本機執行的 [MCP](https://modelcontextprotocol.io/)（Model Context Protocol）服務。Claude Code、Codex、Gemini CLI、Antigravity 等 AI 助理都連到同一個服務，透過它讀寫記憶、檢查哪些檔案不可讀取、建立專案骨架；記憶與規範檔再由服務在你的設備之間直接同步，不經過任何雲端伺服器。
+
+- 版本：1.3.0
+- 平台：macOS、Windows、Linux（systemd 使用者服務）
+- 需求：Python 3.11 以上；建議使用 [uv](https://docs.astral.sh/uv/) 管理執行環境
+- 依賴：核心只用 Python 標準函式庫；設備間加密同步另需 `cryptography>=42`（由 uv 自動解析）
+
+---
+
+## 功能
+
+### 統一記憶
+
+- **寫入**（`memory_retain`）：先經隱私與 `.agentignore` 檢查，再以原子交易寫入本機 SQLite（FTS5 全文索引）與日誌；可選擇同時排入遠端 Hindsight 的離線佇列。
+- **讀取**（`memory_recall`、`memory_reflect`）：本機優先的全文檢索，可選擇加入遠端 Hindsight 結果並彙整。
+- **狀態**（`memory_status`）：健康狀態、待送佇列、點對點同步診斷。
+
+### 設備間點對點同步
+
+- **同一群組金鑰的設備**會在區域網路上自動探索（UDP 49200）並以 TCP 49201 交換資料，背景定時同步；也可用 `memory_sync` 立即觸發。
+- **加密與防重放**：AES-GCM 加密，封包帶時間戳，並記錄 nonce 防止重放。
+- **配對**：新設備需經指紋、key_id 與 SAS 人工核對才會被信任。
+- **同步內容**：記憶資料庫、技能（skills）、規範檔等可攜檔案；本機金鑰、權杖與路徑設定一律不同步。
+- **衝突處理**：三方合併，無法自動合併時保留 `.sync-conflict` 副本，不會默默覆蓋。
+- **可排除與刪除標記**：可設定不同步的技能或路徑；刪除的技能會留下標記，避免被其他設備同步回來。
+- **斷電持久性**：重要狀態寫入前後都做 `fsync`，中斷後可依待恢復紀錄修復。
+
+### 安全防護
+
+- **`.agentignore` 檢查**（`agentignore_check`）：依全域與專案的忽略規則（支援 `!` 白名單）判斷路徑是否受保護。
+- **隱私閘門**：寫入記憶前攔截疑似密鑰、權杖、私鑰等內容。
+- **本機服務權杖**：只接受本機連線（127.0.0.1），並需要權杖驗證。
+- **ACL 否決**：禁止助理直接呼叫遠端 Hindsight 的寫入與刪除 API，一律經過本服務。
+
+### 專案骨架（零 hook）
+
+- `project_health`／`project_scaffold`：檢查並建立新專案的 `init.sh`、`feature_list.json`、`progress.md` 等基本檔案，不需要在各助理安裝 shell hook。
+
+### 安裝引導
+
+- 一個安裝程式涵蓋新安裝、從舊架構升級、同架構更新、修復客戶端設定、還原。
+- **預設只預覽**，加上 `--apply` 才實際寫入。
+- 每次寫入前自動備份並產生還原腳本，失敗時自動回滾並重啟舊服務。
+- 自動為 Claude Code、Codex、Gemini CLI、Antigravity 寫入 MCP 連線設定。
+- 新安裝時可產生預設的全域 `AGENTS.md`（代理行為規範），並以問答方式調整子代理路由。
+
+---
+
+## MCP 工具一覽
+
+| 工具 | 用途 |
+|---|---|
+| `memory_retain` | 寫入持久記憶（隱私檢查 → 本機交易寫入 → 選用的 Hindsight 佇列） |
+| `memory_recall` | 檢索記憶（本機全文索引為主，可選擇加入 Hindsight） |
+| `memory_reflect` | 檢索並彙整多筆記憶 |
+| `memory_sync` | 立即與同群組設備同步（單向觸發，對端保持被動） |
+| `memory_sync_status` | 查看同步進度 |
+| `memory_status` | 服務健康、佇列、點對點同步診斷 |
+| `agentignore_check` | 檢查路徑是否受 `.agentignore` 保護 |
+| `project_health` | 檢查專案是否缺少基本骨架檔 |
+| `project_scaffold` | 建立專案骨架檔 |
+
+服務位址為 `http://127.0.0.1:49210/mcp`（連接埠可用 `--port` 或環境變數 `MEMORY_MCP_PROXY_PORT` 調整）。
+
+---
+
+## 安裝
+
+### 1. 事前準備
+
+- Python 3.11 以上。
+- 建議安裝 [uv](https://docs.astral.sh/uv/getting-started/installation/)。uv 會自動準備 `cryptography` 等依賴；沒有 uv 時，需以 `--python` 指定已安裝 `cryptography>=42` 的 Python。
+- 安裝程式**預設不會自動下載任何東西**。缺少 uv 時會提示官方安裝方式；只有加上 `--install-uv`（PowerShell 為 `-InstallUv`）或在互動提示時回答同意，才會執行 uv 官方安裝程式。
+
+### 2. 取得安裝包
+
+下載發行包 `memory-installer-<版本>-<commit>.zip` 並解壓縮。建議先比對 `SHA256SUMS` 確認檔案完整：
+
+```sh
+shasum -a 256 -c SHA256SUMS          # macOS / Linux（於發行包所在目錄）
+```
+
+```powershell
+Get-FileHash .\memory-installer-*.zip -Algorithm SHA256   # Windows，再與 SHA256SUMS 對照
+```
+
+解壓縮後的目錄內含 `install.sh`、`install.ps1`、`install.py` 與 `payload/`（要部署的程式與檔案清單）。
+
+### 3. 預覽，再套用
+
+以下指令都在解壓縮後的目錄執行。**先不加 `--apply` 看預覽**，確認要做的變更後再加上 `--apply`。
+
+macOS / Linux：
+
+```sh
+./install.sh auto              # 預覽：自動判斷該新安裝、升級、更新或修復
+./install.sh auto --apply      # 實際套用
+```
+
+Windows（PowerShell）：
+
+```powershell
+.\install.ps1 auto
+.\install.ps1 auto --apply
+```
+
+也可以直接用 uv 執行：`uv run --script install.py auto --apply`。
+
+#### 安裝模式
+
+| 模式 | 用途 |
+|---|---|
+| `auto` | 依現況自動選擇下列模式（建議） |
+| `new` | 全新安裝 |
+| `upgrade` | 從舊架構升級到目前架構 |
+| `update` | 同架構更新到新版檔案 |
+| `repair` | 修復各 AI 助理的 MCP 連線設定 |
+| `ok` | 已是最新，不做變更 |
+| `restore` | 依備份還原（搭配 `--backup-dir`） |
+| `status` | 顯示目前安裝狀態 |
+
+其他輔助模式：`pair`（群組金鑰與設備配對）、`shim`（建立 `memory-installer` 快捷指令）、`trigger`（在 `AGENTS.md` 加入安裝觸發說明）、`hindsight`（遠端 Hindsight 設定）。
+
+#### 常用選項
+
+| 選項 | 說明 |
+|---|---|
+| `--apply` | 實際寫入；未加時只預覽 |
+| `--clients claude,codex,gemini,antigravity` | 只處理指定的 AI 助理 |
+| `--port <埠>` | 服務連接埠（預設 49210） |
+| `--python <路徑>` | 不使用 uv 時，指定具備 `cryptography>=42` 的 Python |
+| `--strict-permissions` | 收緊含權杖設定檔的權限（預設只警告） |
+| `--hindsight keep\|enable\|disable` | 安裝時一併設定遠端 Hindsight |
+| `--json` | 以 JSON 輸出結果 |
+
+### 4. 新安裝的預設 AGENTS.md
+
+新安裝且 `~/.agents/AGENTS.md` 不存在時，安裝程式會建立一份預設的全域代理規範。內容包括：語言與變更原則、資料庫安全、記憶服務使用方式、子代理路由、技能與變更控制、提示注入防護。
+
+- **互動終端機**：會列出預設的子代理路由，讓你輸入要移除的編號，並可逐筆新增自訂路由（格式「名稱: 說明」）。
+- **非互動安裝**：
+  - `--agents-routes debug,ai_expert`：只保留指定的預設路由（給空字串則不保留）
+  - `--agents-add-route "my_agent: 我的專用子代理"`：新增自訂路由（可重複）
+  - `--no-default-agents-md`：不建立
+- 已存在的 `AGENTS.md` 不會被覆蓋；升級、更新、修復也都不會碰它。之後可直接編輯檔案調整。
+
+### 5. 驗證安裝
+
+```sh
+memory-installer status          # 需先以 shim 模式建立快捷指令；或改用 ./install.sh status
+curl -s http://127.0.0.1:49210/health
+```
+
+健康檢查回傳 `"status": "ok"` 即表示服務運作中。各 AI 助理重新啟動後即可使用上述 MCP 工具。
+
+### 6. 還原
+
+每次 `--apply` 都會在 `~/.agents/backups/installer-<版本>-<時間戳>/` 留下備份與還原腳本：
+
+```sh
+~/.agents/backups/installer-<版本>-<時間戳>/restore.sh
+```
+
+```powershell
+& "$env:USERPROFILE\.agents\backups\installer-<版本>-<時間戳>\restore.ps1"
+```
+
+或使用安裝程式：`./install.sh restore --backup-dir <備份目錄> --apply`。
+
+### 服務形式
+
+| 平台 | 服務形式 |
+|---|---|
+| macOS | LaunchAgent（`~/Library/LaunchAgents/com.agents.memory-mcp-proxy.plist`） |
+| Windows | 排程工作 `AgentsMemoryMcpProxy`（登入時啟動） |
+| Linux | systemd 使用者服務（`~/.config/systemd/user/com.agents.memory-mcp-proxy.service`） |
+
+升級時會保留你對服務定義所做的修改，不會重寫。
+
+---
+
+## 多台設備同步
+
+1. **第一台設備**產生群組金鑰：`./install.sh pair --generate-key --group <群組> --apply`。
+2. **安全地交付金鑰**：把同一份 `~/.agents/conf/<群組>.key` 用離線或其他可信方式交給其他設備。不要透過聊天或記憶系統傳送。
+3. **兩台互相核對並核准**：依下方「[新裝置配對](#新裝置配對)」的步驟核對指紋與 SAS，兩端各自核准。
+4. **確認同步**：對任一台的 AI 助理說「記憶同步」，或呼叫 `memory_sync`，確認同步結果。
+
+設備之間需要能在區域網路互通 UDP 49200 與 TCP 49201。
+
+---
+
+## 專案結構
+
+| 目錄 | 內容 |
+|---|---|
+| `scripts/` | MCP 服務主程式、服務管理腳本、診斷工具與測試 |
+| `mesh/` | 點對點同步：探索、加密傳輸、三方合併、排除與刪除標記 |
+| `memory/` | 記憶儲存、隱私閘門、日誌重放 |
+| `security/` | 設備身分與配對 |
+| `installer/` | 安裝引導、payload 建置工具與測試 |
+
+## 開發與測試
+
+```sh
+uv run --no-project --python 3.13 --with 'cryptography>=42' python -m unittest discover -s scripts -p 'test_*.py'
+(cd installer && uv run --no-project --python 3.13 python -m unittest discover -s tests)
+```
+
+測試全部在暫存目錄中隔離執行。跑全套時會先載入 `test_00_port_isolation.py`，把服務連接埠導向空閒的假埠，不會碰到本機正在執行的服務；單獨執行某個測試檔時，請自行設定 `MEMORY_MCP_PROXY_PORT` 為其他連接埠。
+
+---
+
+# 進階說明與已知限制
 
 ## Mesh 加密依賴與相容性
 
@@ -30,7 +245,7 @@ v3 的時間窗以 `MEMORY_MCP_REPLAY_WINDOW_S` 設定，預設 300 秒、範圍
 
 正式 Proxy 的背景 UDP 監聽器不會呼叫 `MeshDaemon` 的桌面 SAS 視窗；LaunchAgent 或 Windows 排程工作的可見桌面也取決於登入工作階段。請使用下列終端機配對，不要等待彈窗。先在每台安裝 Python 3.11 以上及 [uv](https://docs.astral.sh/uv/getting-started/installation/)，並依本機維運流程設定 LaunchAgent 或 Windows 排程工作，確認服務啟動與 P2P 健康狀態。啟動服務會建立裝置身分。
 
-1. 透過經核准的 SSH 包裝腳本或離線方式，把同一份 `conf/<群組>.key` 安全交給新裝置；不要透過聊天或記憶系統傳遞金鑰。限制檔案權限，並保留既有設定備份。
+1. 以離線或其他可信方式，把同一份 `conf/<群組>.key` 安全交給新裝置；不要透過聊天或記憶系統傳遞金鑰。限制檔案權限，並保留既有設定備份。
 2. 在兩台各自執行 `uv run --script scripts/manage_memory_mcp_proxy.py pair-info --group <群組>`。確認兩端 `key_id` 相同，並透過獨立可信管道確認彼此的 `fingerprint`。
 3. 在兩端分別執行 `uv run --script scripts/manage_memory_mcp_proxy.py pair-info --group <群組> --peer <對端指紋>`，比較兩端 `sas`。SAS 僅由公開指紋計算，不能代替獨立核實指紋及 key_id。
 4. 僅在以上資料均吻合時，兩端各自執行 `uv run --script scripts/manage_memory_mcp_proxy.py pair-approve --peer <對端指紋> --sas '<六位數>' --name '<設備名稱>'`。拒絕時不執行核准；先前已核准的設備須用既有信任管理機制撤銷。加 `--dry-run` 可預覽而不寫入。兩端均須核准，然後檢查同步狀態。
