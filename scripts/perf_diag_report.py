@@ -91,6 +91,11 @@ def _split_side_sessions(events: list[dict[str, Any]], side: str) -> list[list[d
     for ev in events:
         if ev["side"] != side:
             continue
+        # TOOL-01：管理層的 replay 在 daemon 記下 total 之後才發生；緊接在 total 後、下一次同步
+        # 開始前的 replay 屬於上一次同步，不得自成一段（否則 --last N 會把它當成最新一次同步）
+        if not current and sessions and ev["step"] == "replay":
+            sessions[-1].append(ev)
+            continue
         current.append(ev)
         if ev["step"] == "total":
             sessions.append(current)

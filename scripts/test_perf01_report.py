@@ -92,6 +92,28 @@ class TestPerfDiagReport(unittest.TestCase):
             self.assertEqual(sessions[0][0][-1]["ts"], 200.1)
             self.assertEqual(main([str(log_file), "--last", "1"]), 0)
 
+    def test_trailing_management_replay_belongs_to_previous_sync(self) -> None:
+        """TOOL-01：total 之後的管理層 replay 歸回該次同步；daemon 內巢狀的 replay 維持原段。"""
+        with tempfile.TemporaryDirectory() as td:
+            log_file = Path(td) / "perf_diag.jsonl"
+            rows = [
+                {"ts": 100.0, "pid": 1, "side": "client", "step": "discover", "ms": 10.0},
+                {"ts": 100.1, "pid": 1, "side": "client", "step": "total", "ms": 12.0},
+                {"ts": 100.2, "pid": 1, "side": "client", "step": "replay", "ms": 3.0},
+                {"ts": 200.0, "pid": 1, "side": "client", "step": "discover", "ms": 20.0},
+                {"ts": 200.05, "pid": 1, "side": "client", "step": "replay", "ms": 1.0},
+                {"ts": 200.1, "pid": 1, "side": "client", "step": "total", "ms": 22.0},
+                {"ts": 200.2, "pid": 1, "side": "client", "step": "replay", "ms": 4.0},
+            ]
+            log_file.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            events, _ = load_perf_events([log_file])
+            sessions = split_sync_sessions(events)
+            self.assertEqual(len(sessions), 2, "尾端 replay 不得自成一次同步")
+            self.assertEqual([e["step"] for e in sessions[0][0]], ["discover", "total", "replay"])
+            self.assertEqual([e["step"] for e in sessions[1][0]], ["discover", "replay", "total", "replay"])
+            last = split_sync_sessions(events, last_n=1)
+            self.assertEqual(last[0][0][0]["ts"], 200.0, "--last 1 應為最新一次完整同步")
+
     def test_server_process_export_order_and_client_nested(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             log_file = Path(td) / "perf_diag.jsonl"
