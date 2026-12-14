@@ -167,7 +167,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--strict-permissions", action="store_true", default=False, help=tr("嚴格權限模式：僅在明確指定時收緊含 token 之設定檔權限（預設只警告）", "Strict permissions: tighten permissions of config files holding tokens (default: warn only)"))
     parser.add_argument("--agents-routes", type=str, default=None, help=tr("新安裝預設 AGENTS.md：要保留的預設子代理路由（逗號分隔；預設全部保留；給空字串則不保留）", "Default AGENTS.md for new installs: subagent routes to keep (comma-separated; default all; empty string keeps none)"))
     parser.add_argument("--agents-add-route", action="append", default=[], help=tr("新安裝預設 AGENTS.md：新增自訂路由「名稱: 說明」（可重複）", "Default AGENTS.md for new installs: add a custom route \"name: description\" (repeatable)"))
-    parser.add_argument("--link", action="store_true", help=tr("skills 模式：收進共用目錄後，把助理的 skills 目錄換成連到 ~/.agents/skills 的捷徑（原目錄先備份）", "skills mode: after merging, replace each assistant's skills folder with a link to ~/.agents/skills (original backed up first)"))
+    parser.add_argument("--link", action="store_true", help=tr("skills 模式：在各助理的 skills 目錄為每個共用 skill 建立捷徑（不動助理原有 skill）", "skills mode: add a link to each shared skill in every assistant's skills folder (existing skills untouched)"))
+    parser.add_argument("--share", type=str, default="", help=tr("skills 模式：要分享到共用目錄的 skill 名稱（逗號分隔，需搭配 --from）", "skills mode: skill names to share into the shared folder (comma-separated; use with --from)"))
+    parser.add_argument("--from", dest="share_from", type=str, default=None, help=tr("skills 模式：--share 的來源助理（claude、codex、gemini、antigravity）", "skills mode: source assistant for --share (claude, codex, gemini, antigravity)"))
+    parser.add_argument("--include-managed", action="store_true", help=tr("skills 模式：連由助理自行管理的內建 skills 目錄也處理（預設略過）", "skills mode: also handle assistant-managed built-in skills folders (skipped by default)"))
     parser.add_argument("--no-default-agents-md", action="store_true", help=tr("新安裝時不建立預設 AGENTS.md", "Do not create a default AGENTS.md on new installs"))
     parser.add_argument("--json", action="store_true", help=tr("以 JSON 格式輸出結果", "Output results as JSON"))
     parser.add_argument("--lang", choices=("zh-TW", "en"), default=None, help=tr("顯示語言（預設依系統語言自動判斷）", "Display language (default: detected from the system)"))
@@ -279,7 +282,9 @@ def run_cli(
     if mode == "skills":
         sel = [c.strip() for c in args.clients.split(",") if c.strip()] if args.clients else None
         try:
-            sk_res = execute_skills(home_dir=home_dir, agents_home=agents_home, apply=bool(args.apply), link=bool(args.link), clients=sel)
+            sk_res = execute_skills(home_dir=home_dir, agents_home=agents_home, apply=bool(args.apply), link=bool(args.link),
+                                    share=args.share.split(",") if args.share else None, share_from=args.share_from,
+                                    include_managed=bool(args.include_managed), clients=sel)
         except (OSError, PolicyViolationError) as exc:
             sk_res = {"ok": False, "mode": "skills", "applied": False, "exit_code": 1, "error": str(exc)}
         emit_json(sk_res, stream=sys.stdout if sk_res.get("ok") else sys.stderr)
@@ -447,19 +452,15 @@ def run_cli(
         return 1
     if agents_md_info is not None:
         result["default_agents_md"] = agents_md_info
-    # 新安裝成功後（互動終端機）詢問是否把各助理的 skills 收進共用目錄；預設否
+    # 新安裝成功後（互動終端機）若共用目錄已有 skill，詢問是否在各助理目錄建立共用 skill 連結；預設否
     if (result.get("ok") and args.apply and plan.get("effective_mode") == "new" and not args.json
             and stdin_is_interactive()):
         preview = execute_skills(home_dir=home_dir, agents_home=agents_home, apply=False, link=True)
-        candidates = [a for a in preview.get("agents", []) if a.get("state") == "directory"]
-        if candidates:
+        if preview.get("will_link"):
             print(tr(BENEFITS_ZH, BENEFITS_EN), file=sys.stderr)
-            for a in candidates:
-                c = a.get("counts", {})
-                print(tr(f"  - {a['client']}：獨有 {c.get('only_here', 0)}、相同 {c.get('same', 0)}、同名不同 {c.get('different', 0)}",
-                         f"  - {a['client']}: unique {c.get('only_here', 0)}, identical {c.get('same', 0)}, conflicting {c.get('different', 0)}"), file=sys.stderr)
+            print(tr(f"  將建立 {len(preview['will_link'])} 個捷徑", f"  {len(preview['will_link'])} link(s) would be created"), file=sys.stderr)
             try:
-                ans = input(tr("要收進共用目錄並改為連結嗎？[y/N]：", "Move them into the shared folder and link? [y/N]: ")).strip().lower()
+                ans = input(tr("要在各助理目錄加入共用 skills 的捷徑嗎？[y/N]：", "Add links to the shared skills in each assistant's folder? [y/N]: ")).strip().lower()
             except (EOFError, KeyboardInterrupt):
                 ans = ""
             if ans in ("y", "yes"):

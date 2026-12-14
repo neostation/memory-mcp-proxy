@@ -79,18 +79,18 @@ Devices must reach each other on UDP 49200 and TCP 49201.
 
 ## Sharing skills
 
-`~/.agents/skills` is the skills folder shared by all your AI assistants, and it syncs to your other devices with your memory. It starts empty on a new install; each assistant's existing skills stay in its own folder (e.g. `~/.claude/skills`, `~/.codex/skills`, `~/.gemini/antigravity/skills`).
-
-Why share: every assistant uses the same skills without installing them separately, they sync to your other devices, and there is only one copy to maintain, so versions never drift apart.
+Each AI assistant keeps its own skills folder (e.g. `~/.claude/skills`, `~/.codex/skills`, `~/.gemini/antigravity/skills`) and can also use the skills in the shared `~/.agents/skills`. A shared skill is installed once, works in every assistant, and syncs to your other devices. The shared folder starts empty on a new install.
 
 ```sh
-./install.sh skills --link            # preview: which skills each assistant has, which are already shared, which conflict
-./install.sh skills --link --apply    # apply: copy unique skills into the shared folder, then link each assistant's folder to it
+./install.sh skills --link                         # preview: which shared-skill links would be added to each assistant
+./install.sh skills --link --apply                 # apply: add a link to each shared skill in every assistant's folder
+./install.sh skills --share my-skill --from claude --apply   # share Claude's my-skill (the original becomes a link)
 ```
 
-- Identical skills are skipped. **Skills with the same name but different content are never handled automatically**, and that assistant's folder is not linked; compare them and keep one.
-- The original folder is backed up to `~/.agents/backups/skills-<time>/`; run `restore_skills.py` there to restore.
-- Without `--link`, skills are only copied and assistant folders are left alone. A new install also asks once (default: no).
+- An assistant's own skills are never moved or deleted; no link is added where a skill with the same name exists, and differing ones are listed for you to resolve.
+- Skills folders managed by the assistant itself (e.g. Antigravity's built-in Google Cloud skills, which contain a hidden manifest file) are skipped by default; add `--include-managed` if you really want to.
+- When new shared skills arrive from another device, run `skills --link --apply` again to make them appear in each assistant.
+- Every apply leaves `restore_skills.py` in `~/.agents/backups/skills-<time>/`; run it to restore.
 - The default `AGENTS.md` tells assistants to check both places for an existing skill before installing a new one, and to ask whether to install it shared or for the current assistant only, so nothing is installed twice.
 
 ## Phrases your assistant understands

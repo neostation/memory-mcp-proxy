@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.2 (2026-12-14)
+
+### 變更
+- `skills` 模式改為「各助理保留自有 skills＋共用 skills 逐一連結」：不再把助理的 skills 目錄整個換成連結；`--link` 在各助理目錄為每個共用 skill 建立單一連結；`--share <名稱> --from <助理>` 把指定 skill 收進共用目錄並原處改為連結。
+- 偵測由助理自行管理的 skills 目錄（頂層有隱藏 `*manifest*` 清單檔，例如 Antigravity 內建 skills），預設不寫入；`--include-managed` 可覆寫。
+- 預設 `AGENTS.md` 的 `[SKILL_INSTALL]` 規則配合調整。
+
 ## 1.3.1 (2026-12-14)
 
 ### 新增

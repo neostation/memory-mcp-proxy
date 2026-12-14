@@ -76,19 +76,19 @@ memory-mcp-proxy 是在本機執行的 [MCP](https://modelcontextprotocol.io/) �
 
 ## Skills（技能）共用
 
-`~/.agents/skills` 是所有 AI 助理共用的 skills 目錄，會隨記憶同步到你的其他設備。新安裝時這個目錄是空的；各助理原本的 skills 仍留在各自目錄（例如 `~/.claude/skills`、`~/.codex/skills`、`~/.gemini/antigravity/skills`）。
-
-收進共用目錄的好處：所有助理共用同一份、不用各裝一次；會同步到其他設備；只維護一份，不會出現同一個 skill 的不同版本。
+每個 AI 助理都保留自己的 skills 目錄（例如 `~/.claude/skills`、`~/.codex/skills`、`~/.gemini/antigravity/skills`），另外可以使用共用目錄 `~/.agents/skills` 裡的 skills。共用的 skill 只需安裝一次，所有助理都能用，並會隨記憶同步到你的其他設備。新安裝時共用目錄是空的。
 
 ```sh
-./install.sh skills --link            # 預覽：各助理有哪些 skill、哪些已在共用目錄、哪些同名但內容不同
-./install.sh skills --link --apply    # 套用：獨有的複製進共用目錄，再把助理目錄換成連到共用目錄的捷徑
+./install.sh skills --link                         # 預覽：各助理目錄將加入哪些共用 skill 的捷徑
+./install.sh skills --link --apply                 # 套用：在各助理目錄為每個共用 skill 建立捷徑
+./install.sh skills --share my-skill --from claude --apply   # 把 Claude 的 my-skill 分享到共用目錄（原處改為捷徑）
 ```
 
-- 兩邊同名且內容相同的會略過；**同名但內容不同的不會自動處理**，該助理目錄也不會改成捷徑，請自行比對後保留一份。
-- 原目錄會先備份到 `~/.agents/backups/skills-<時間>/`，執行其中的 `restore_skills.py` 即可還原。
-- 不加 `--link` 時只複製、不改動助理目錄。新安裝時安裝程式也會詢問一次（預設否）。
-- 預設 `AGENTS.md` 會要求 AI 助理安裝新 skill 前先檢查兩邊是否已有同名 skill，並詢問你要裝到共用目錄還是只給目前的助理，不會重複安裝。
+- 助理原有的 skill 不會被搬動或刪除；已有同名 skill 的助理不會再加捷徑，同名但內容不同的會列出來讓你自行處理。
+- 由助理自行管理的內建 skills 目錄（例如 Antigravity 內建的 Google Cloud skills，目錄內有隱藏清單檔）預設不寫入，需要時加 `--include-managed`。
+- 從其他設備同步來的新共用 skill，再執行一次 `skills --link --apply` 即會出現在各助理中。
+- 每次套用都會在 `~/.agents/backups/skills-<時間>/` 留下 `restore_skills.py`，執行即可還原。
+- 預設 `AGENTS.md` 會要求 AI 助理安裝新 skill 前先檢查兩邊是否已有同名 skill，並詢問你要裝成共用還是只給目前的助理，不會重複安裝。
 
 ## 常用說法
 
