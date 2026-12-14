@@ -194,7 +194,7 @@ class TestFeat05FaultMatrix(unittest.TestCase):
                     os.chmod(target_file, 0o000)
                     expected_reason = "read_error_paused"
                 if fault in ("F4", "F1+F4"):
-                    proc = _hold_lock_subprocess(mgr._lock_file, Path(tmp) / "ready.flag", duration=3.0)
+                    proc = _hold_lock_subprocess(mgr._lock_file, Path(tmp) / "ready.flag", duration=30.0)  # 慢速環境（CI）也要在操作期間持有鎖；操作後即強制結束
                     expected_reason = "lock_busy"
                 if fault in ("F5", "F6", "F2+F6"):
                     os.chmod(mgr.conf_dir, 0o555)
