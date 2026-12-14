@@ -90,6 +90,35 @@ memory-mcp-proxy 是在本機執行的 [MCP](https://modelcontextprotocol.io/) �
 - 每次套用都會在 `~/.agents/backups/skills-<時間>/` 留下 `restore_skills.py`，執行即可還原。
 - 預設 `AGENTS.md` 會要求 AI 助理安裝新 skill 前先檢查兩邊是否已有同名 skill，並詢問你要裝成共用還是只給目前的助理，不會重複安裝。
 
+## 專案骨架（project_health／project_scaffold）
+
+讓 AI 助理在每個新專案都有一致的起點：一份進度紀錄、一份功能清單，以及可快速確認骨架完整的檢查腳本。不需要在各助理安裝任何 hook，由 MCP 工具直接處理。
+
+| 檔案 | 用途 |
+|---|---|
+| `progress.md` | 進度紀錄：做了什麼、下一步，方便換助理或換設備時接手 |
+| `feature_list.json` | 功能／任務清單（初始為 `{"features": []}`） |
+| `init.sh`、`init.py` | 檢查骨架檔是否齊全（`./init.sh` 或 `python3 init.py`） |
+
+**怎麼用**
+
+- 直接對 AI 助理說「檢查專案骨架」或「建立專案骨架」（英文："check the project scaffold"、"create the project scaffold"）。
+- 使用預設 `AGENTS.md` 時，助理在缺少上述檔案的新專案開始寫程式前，會自動先檢查並建立。
+- 也可指定工具參數：
+
+```json
+{"name": "project_health",   "arguments": {"project_root": "/path/to/project"}}
+{"name": "project_scaffold", "arguments": {"project_root": "/path/to/project", "dry_run": true}}
+```
+
+**行為與安全**
+
+- `project_health` 只讀不寫：回報已有與缺少的檔案，以及全域與專案 `.agentignore` 的規則數。
+- `project_scaffold` **只建立缺少的檔案，絕不覆寫既有檔案**；`dry_run: true` 只預覽。
+- `project_root` 必須是已存在的資料夾，不接受符號連結。
+- 這些檔案是本機工作狀態；不想提交到版本控制時，請自行加進專案的 `.gitignore`。
+- 多個 AI 助理並行（例如在 Herdr 中）時可加 `"herdr": true`，會額外建立交接檔 `docs/handoff.md` 並只把這個檔案加進 `.gitignore`；一般單一助理使用時不要加。
+
 ## 常用說法
 
 預設的 `AGENTS.md` 讓 AI 助理認得下列說法（中英文皆可），不需額外確認：

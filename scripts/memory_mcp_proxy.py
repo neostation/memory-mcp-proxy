@@ -1116,7 +1116,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "project_scaffold",
         "description": (
             "Initialize missing Harness foundation files (init.sh, init.py, feature_list.json, progress.md) "
-            "in a project directory without overwriting existing files. With herdr=true also creates .herdr/handoff.md and ignores .herdr/."
+            "in a project directory without overwriting existing files. With herdr=true also creates docs/handoff.md and adds it (only that file) to .gitignore."
         ),
         "inputSchema": {
             "type": "object",
@@ -1131,7 +1131,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "herdr": {
                     "type": "boolean",
-                    "description": "Set true only when the caller runs inside a Herdr pane (HC_TERMINAL_ID set, or HERDR_ENV=1); enables .herdr/handoff.md and .gitignore handling.",
+                    "description": "Set true only when the caller runs inside a Herdr pane (HC_TERMINAL_ID set, or HERDR_ENV=1); enables docs/handoff.md and .gitignore handling.",
                 },
             },
             "required": ["project_root"],
@@ -1150,7 +1150,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "herdr": {
                     "type": "boolean",
-                    "description": "Set true only when the caller runs inside a Herdr pane (HC_TERMINAL_ID set, or HERDR_ENV=1); also requires .herdr/handoff.md.",
+                    "description": "Set true only when the caller runs inside a Herdr pane (HC_TERMINAL_ID set, or HERDR_ENV=1); also requires docs/handoff.md.",
                 },
             },
             "required": ["project_root"],

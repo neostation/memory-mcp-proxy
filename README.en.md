@@ -93,6 +93,35 @@ Each AI assistant keeps its own skills folder (e.g. `~/.claude/skills`, `~/.code
 - Every apply leaves `restore_skills.py` in `~/.agents/backups/skills-<time>/`; run it to restore.
 - The default `AGENTS.md` tells assistants to check both places for an existing skill before installing a new one, and to ask whether to install it shared or for the current assistant only, so nothing is installed twice.
 
+## Project scaffold (project_health / project_scaffold)
+
+Gives AI assistants the same starting point in every new project: a progress log, a feature list, and a quick check script. No hooks are installed in any assistant; the MCP tools handle it.
+
+| File | Purpose |
+|---|---|
+| `progress.md` | Progress log: what was done and what's next, so another assistant or device can pick up |
+| `feature_list.json` | Feature/task list (starts as `{"features": []}`) |
+| `init.sh`, `init.py` | Check that the scaffold files are present (`./init.sh` or `python3 init.py`) |
+
+**How to use**
+
+- Ask your AI assistant to "check the project scaffold" or "create the project scaffold".
+- With the default `AGENTS.md`, assistants check and create it automatically before coding in a new project that lacks these files.
+- Or call the tools directly:
+
+```json
+{"name": "project_health",   "arguments": {"project_root": "/path/to/project"}}
+{"name": "project_scaffold", "arguments": {"project_root": "/path/to/project", "dry_run": true}}
+```
+
+**Behavior and safety**
+
+- `project_health` is read-only: it reports present and missing files and the number of global and project `.agentignore` rules.
+- `project_scaffold` **only creates missing files and never overwrites existing ones**; `dry_run: true` previews only.
+- `project_root` must be an existing folder; symlinks are refused.
+- These files are local working state; add them to your project's `.gitignore` if you don't want to commit them.
+- When several AI assistants work in parallel (e.g. in Herdr), pass `"herdr": true` to also create the handoff file `docs/handoff.md` and add only that file to `.gitignore`. Don't use it for a single assistant.
+
 ## Phrases your assistant understands
 
 The default `AGENTS.md` teaches your AI assistants these phrases (English or Chinese), with no extra confirmation:
