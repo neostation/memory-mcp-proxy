@@ -267,6 +267,7 @@ class TestBug13Adversarial(unittest.TestCase):
                 self.assertTrue(mgr.source_unreadable.get("last_scan_at"), mgr.source_unreadable)
 
                 mgr._last_sync_times.clear()
+                mgr._synced_states.clear()  # 心跳同步：狀態未變不會重同步，測試需清除同步紀錄才會再跑
                 fake_daemon.last_sync_stats = {"source_unreadable": 0, "source_unreadable_files": [], "source_scan_at": "2026-12-03T00:01:00Z"}
                 mgr._run_auto_sync_pass()
                 self.assertEqual(mgr.source_unreadable.get("count"), 0, mgr.source_unreadable)

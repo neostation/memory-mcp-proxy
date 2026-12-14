@@ -79,11 +79,14 @@ Run `nmem` in your terminal and pick an option by number:
 
 **Leave a group**: choose `5`. Your local key is backed up before removal, and the device stops syncing with that group.
 
+**Automatic sync (heartbeat)**: you don't need to say "Sync memory" every time. In the background the service exchanges a tiny "state summary" with devices in the group about every 30 seconds and **only syncs when something actually changed**; new memories reach your other devices within about 10 seconds. While an AI assistant is reading or writing memory, automatic sync steps aside so it never blocks memory work; when no other device has been online for a while, the heartbeat slows down to every 10 minutes to save resources.
+
 **Notes**
 
 - The group key is membership: any device holding it is a member. Guard it like a password and never paste it into chat or hand it to an AI assistant (paste it yourself at the prompt when joining).
 - Devices must be on the same LAN with UDP 49200 and TCP 49201 reachable between them.
 - Tell your AI assistant `"Sync memory" /「記憶同步」` to trigger an immediate sync.
+- All devices must run the same major version (1.5.0 or later); older devices do not sync, and `p2p_outdated_peers` in `memory_status` lists the ones that need updating.
 
 ## Uninstall
 

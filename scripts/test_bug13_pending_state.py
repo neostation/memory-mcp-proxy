@@ -39,10 +39,10 @@ class TestBug13PendingState(TestCase):
             with mock.patch.object(m,'_load_group_specs',return_value=([{'hosts':[]}],None)),mock.patch.object(m,'_make_daemon',return_value=d):
                 m._run_auto_sync_pass();self.assertEqual(m.source_unreadable['count'],1)
                 self.assertRegex(m.source_unreadable['last_scan_at'],r'^\d{4}-\d\d-\d\dT.*Z$')
-                d.last_sync_stats={'source_unreadable':0,'source_unreadable_files':[],'source_scan_at':'2026-12-03T12:01:00Z'};m._last_sync_times.clear();m._run_auto_sync_pass()
+                d.last_sync_stats={'source_unreadable':0,'source_unreadable_files':[],'source_scan_at':'2026-12-03T12:01:00Z'};m._last_sync_times.clear();m._synced_states.clear();m._run_auto_sync_pass()
                 self.assertEqual(m.source_unreadable['count'],0)
                 before=dict(m.source_unreadable);d.last_sync_stats={'source_unreadable':0,'source_unreadable_files':[],'source_scan_at':None}
-                m._last_sync_times.clear();m._run_auto_sync_pass();self.assertEqual(m.source_unreadable,before)
+                m._last_sync_times.clear();m._synced_states.clear();m._run_auto_sync_pass();self.assertEqual(m.source_unreadable,before)
 
     def test_pending_unreadable_cannot_be_overwritten_by_clock_update(self):
         with TemporaryDirectory() as td:

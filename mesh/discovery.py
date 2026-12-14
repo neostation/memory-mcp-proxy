@@ -24,6 +24,10 @@ from typing import Any, Mapping, Optional
 MAGIC_HEADER = "AGENT_MESH_HELLO_V1"
 DEFAULT_DISCOVERY_PORT = 49200
 DEFAULT_SYNC_PORT = 49201
+# 探索協定版本：v4 起封包必帶簽章涵蓋的協定版本與狀態摘要（心跳同步）；低於此版本的設備一律不同步，需更新
+PROTO_VERSION = 4
+MIN_PROTO_VERSION = 4
+_STATE_RE_CHARS = set("0123456789abcdef")
 
 
 def _build_sign_target(
@@ -34,8 +38,11 @@ def _build_sign_target(
     nonce: str,
     pkt_type: str,
     key_id: Optional[str],
+    proto: int = PROTO_VERSION,
+    state: str = "",
 ) -> bytes:
     key_suffix = f":{key_id}" if key_id else ""
+    key_suffix += f":p{int(proto)}:s{state}"
     if pkt_type == "hello":
         raw = f"{MAGIC_HEADER}:{device_id}:{sync_port}:{pkt_time}:{nonce}{key_suffix}"
     else:
@@ -49,8 +56,13 @@ def create_discovery_packet(
     sync_port: int = DEFAULT_SYNC_PORT,
     pkt_type: str = "hello",
     key_id: Optional[str] = None,
+    state: str = "",
 ) -> bytes:
-    """生成帶有 HMAC 簽名與 Nonce 的廣播探針封包 (支援 hello, probe, probe_reply)"""
+    """生成帶有 HMAC 簽名與 Nonce 的廣播探針封包 (支援 hello, probe, probe_reply)。
+
+    state 為本機資料狀態摘要（16 位十六進位），對端據此判斷是否需要同步（心跳同步）。
+    """
+    state = state if (len(state) <= 32 and set(state) <= _STATE_RE_CHARS) else ""
     now = int(time.time())
     nonce = uuid.uuid4().hex[:12]
     sign_target = _build_sign_target(
@@ -60,6 +72,8 @@ def create_discovery_packet(
         nonce=nonce,
         pkt_type=pkt_type,
         key_id=key_id,
+        proto=PROTO_VERSION,
+        state=state,
     )
     signature = hmac.new(token, sign_target, hashlib.sha256).hexdigest()
 
@@ -71,6 +85,8 @@ def create_discovery_packet(
         "timestamp": now,
         "nonce": nonce,
         "sig": signature,
+        "proto": PROTO_VERSION,
+        "state": state,
     }
     if key_id:
         packet["key_id"] = key_id
@@ -104,6 +120,14 @@ def verify_discovery_packet(
     if not all([device_id, sync_port, pkt_time, nonce, sig]):
         return False, None, "Missing packet fields"
 
+    proto = packet.get("proto")
+    if not isinstance(proto, int) or proto < MIN_PROTO_VERSION:
+        # 舊版設備：不同步，回報需更新（封包未驗證，只供狀態提示）
+        return False, packet, "outdated_protocol"
+    state = packet.get("state", "")
+    if not isinstance(state, str) or len(state) > 32 or not set(state) <= _STATE_RE_CHARS:
+        return False, None, "Invalid state field"
+
     if expected_key_id is not None and pkt_key_id != expected_key_id:
         return False, None, "Key ID mismatch"
 
@@ -123,6 +147,8 @@ def verify_discovery_packet(
         nonce=str(nonce),
         pkt_type=str(pkt_type),
         key_id=str(pkt_key_id) if pkt_key_id else None,
+        proto=int(proto),
+        state=state,
     )
     expected_sig = hmac.new(token, sign_target, hashlib.sha256).hexdigest()
 

@@ -64,10 +64,10 @@ def _load_i18n_tr() -> Callable[[str, str], str]:
 
 tr = _load_i18n_tr()
 
-PROXY_VERSION = "1.4.0"
+PROXY_VERSION = "1.5.0"
 PROXY_CODE_SHA256 = _hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 PROXY_INSTRUCTIONS = (
-    "Memory MCP Proxy (Option B v1.4.0) is the unified runtime for memory, cross-device P2P sync, "
+    "Memory MCP Proxy (Option B v1.5.0) is the unified runtime for memory, cross-device P2P sync, "
     "project scaffolding, and .agentignore security checks (zero host PreToolUse hooks required). "
     "Use ONLY these 9 tools: "
     "(1) memory_recall / memory_reflect for Layer 1 memory.db and Layer 2 Hindsight reads; "
@@ -84,7 +84,12 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 49210
 DEFAULT_P2P_DISCOVERY_PORT = 49200
 DEFAULT_P2P_SYNC_PORT = 49201
-DEFAULT_P2P_AUTO_INTERVAL = 120.0
+DEFAULT_P2P_AUTO_INTERVAL = 30.0  # 心跳間隔（秒）；長時間無在線設備時自動放慢到 HEARTBEAT_MAX_INTERVAL
+HEARTBEAT_MAX_INTERVAL = 600.0
+HEARTBEAT_WRITE_DEBOUNCE = 10.0  # 本機寫入後靜止多久才推送
+HEARTBEAT_MEMORY_OP_GRACE = 3.0  # 記憶操作剛發生時自動同步先讓路
+LOCAL_STATE_CACHE_TTL = 60.0
+HEARTBEAT_FULL_RESYNC = 1800.0  # 安全網：每 30 分鐘不論摘要強制同步一次（類似 Syncthing 定期重新掃描）
 MAX_REQUEST_BODY_BYTES = 1024 * 1024  # 1 MiB
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
@@ -1354,6 +1359,17 @@ class BackgroundP2PSyncManager:
         self.discovery_port = int(discovery_port)
         self.sync_port = int(sync_port)
         self.auto_interval = float(auto_interval)
+        # 心跳同步狀態
+        self._wake = threading.Event()
+        self._dirty_at = 0.0
+        self._last_memory_op = 0.0
+        self._local_state_cache: tuple[str, float] = ("", 0.0)
+        self._synced_states: dict[str, tuple[str, str]] = {}  # key -> (對端狀態, 本機狀態) 於上次成功同步時
+        self._peer_states: dict[str, str] = {}  # key -> 最近一次心跳看到的對端狀態
+        self._outdated_peers: dict[str, float] = {}
+        self._outdated_lock = threading.Lock()
+        self._peers_seen_at = 0.0
+        self._change_gen = 0  # 本機變更世代：同步期間又有新寫入時不清除待推送旗標
 
         self._mesh = _load_mesh_support(agents_home)
         self._stop_event = threading.Event()
@@ -1426,7 +1442,9 @@ class BackgroundP2PSyncManager:
         }
         if spec.get("cluster_token") is not None:
             kwargs["cluster_token"] = spec["cluster_token"]
-        return MeshDaemon(**kwargs)
+        daemon = MeshDaemon(**kwargs)
+        daemon.local_state = self.compute_local_state()
+        return daemon
 
     def start(self) -> None:
         if self._mesh is None or self._listening:
@@ -1538,9 +1556,11 @@ class BackgroundP2PSyncManager:
                     if s.get("key_id") and s.get("cluster_token") is not None
                 }
                 if tokens_by_key:
-                    ok, matched_kid, pkt, _ = verify_multi(
+                    ok, matched_kid, pkt, verr = verify_multi(
                         data, tokens_by_key, seen_nonces=self._seen_nonces
                     )
+                    if not ok and verr == "outdated_protocol":
+                        self._mark_outdated(addr[0])
                     if ok and pkt and matched_kid:
                         verified_pkt = pkt
                         matched_spec = next(
@@ -1549,12 +1569,14 @@ class BackgroundP2PSyncManager:
                 else:
                     legacy_spec = specs[0]
                     daemon_tmp = self._make_daemon(legacy_spec)
-                    ok, pkt, _ = verify_pkt(
+                    ok, pkt, verr = verify_pkt(
                         data,
                         daemon_tmp.cluster_token,
                         seen_nonces=self._seen_nonces,
                         expected_key_id=None,
                     )
+                    if not ok and verr == "outdated_protocol":
+                        self._mark_outdated(addr[0])
                     if ok and pkt:
                         verified_pkt = pkt
                         matched_spec = legacy_spec
@@ -1576,6 +1598,7 @@ class BackgroundP2PSyncManager:
                         pm.auto_trust_key_holder(peer_fp, peer_ip, group=str(matched_spec.get("key_id")))
                     if pm.is_trusted(peer_fp):
                         pm.update_device_ip(peer_fp, peer_ip)
+                    self._note_peer_state(f"{matched_spec.get('key_id') or 'default'}:{peer_fp}", str(verified_pkt.get("state") or ""))
 
                     if pkt_type in ("hello", "probe") and self._udp_sock is not None:
                         tok = matched_spec.get("cluster_token")
@@ -1587,6 +1610,7 @@ class BackgroundP2PSyncManager:
                             sync_port=self.sync_port,
                             pkt_type="probe_reply",
                             key_id=matched_spec.get("key_id"),
+                            state=self._local_state_cache[0],  # 只用快取，避免在 UDP 執行緒走訪檔案
                         )
                         self._udp_sock.sendto(reply_pkt, addr)
             except Exception:
@@ -1747,47 +1771,188 @@ class BackgroundP2PSyncManager:
             except OSError:
                 pass
 
+    # ------------------------------------------------------------------ 心跳同步
+
+    def note_memory_op(self) -> None:
+        """記憶讀寫開始時呼叫：自動同步短暫讓路，避免干擾記憶工作。"""
+        self._last_memory_op = time.time()
+
+    def note_local_change(self) -> None:
+        """本機記憶有新寫入：標記狀態已變並喚醒心跳迴圈（防抖後推送）。"""
+        now = time.time()
+        self._change_gen += 1
+        self._dirty_at = now
+        self._last_memory_op = now
+        self._local_state_cache = ("", 0.0)
+        self._wake.set()
+
+    def compute_local_state(self, force: bool = False) -> str:
+        """本機可同步資料的狀態摘要（16 位十六進位）：日誌與可攜檔案的大小與修改時間；快取 60 秒。"""
+        cached, at = self._local_state_cache
+        if cached and not force and time.time() - at < LOCAL_STATE_CACHE_TTL:
+            return cached
+        h = _hashlib.sha256()
+        try:
+            from mesh.daemon import _is_portable_rel_path  # type: ignore
+        except Exception:  # noqa: BLE001
+            _is_portable_rel_path = None  # type: ignore
+        roots: list[tuple[Path, str]] = [(self.memory_root / "journals", "memory/journals")]
+        for root, prefix in roots:
+            if root.is_dir():
+                for e in sorted(os.scandir(root), key=lambda x: x.name):
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    h.update(f"{prefix}/{e.name}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8", "surrogateescape"))
+        if _is_portable_rel_path is not None and self.agents_home.is_dir():
+            try:
+                from mesh.daemon import _PORTABLE_PREFIX_DIRS, _PORTABLE_TOP_FILES, _PORTABLE_MEMORY_FILES  # type: ignore
+            except Exception:  # noqa: BLE001
+                _PORTABLE_PREFIX_DIRS, _PORTABLE_TOP_FILES, _PORTABLE_MEMORY_FILES = (), frozenset(), frozenset()
+            # 只走訪實際同步的位置：頂層規範檔、記憶模組檔、可攜目錄與 skills
+            singles = sorted(set(_PORTABLE_TOP_FILES) | set(_PORTABLE_MEMORY_FILES))
+            for rel in singles:
+                try:
+                    st = os.stat(self.agents_home / rel, follow_symlinks=False)
+                except OSError:
+                    continue
+                h.update(f"{rel}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8", "surrogateescape"))
+            for top in sorted(set(_PORTABLE_PREFIX_DIRS) | {"skills"}):
+                base = self.agents_home / top
+                if not base.is_dir():
+                    continue
+                for dirpath, dirnames, filenames in os.walk(base):
+                    dirnames.sort()
+                    rel_dir = os.path.relpath(dirpath, self.agents_home).replace(os.sep, "/")
+                    for f in sorted(filenames):
+                        rel = f"{rel_dir}/{f}"
+                        try:
+                            if not _is_portable_rel_path(rel, include_skills=True):
+                                continue
+                            st = os.stat(os.path.join(dirpath, f), follow_symlinks=False)
+                        except (OSError, ValueError):
+                            continue
+                        h.update(f"{rel}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8", "surrogateescape"))
+        state = h.hexdigest()[:16]
+        self._local_state_cache = (state, time.time())
+        return state
+
+    def _note_peer_state(self, key: str, state: str) -> None:
+        if not state:
+            return
+        self._peers_seen_at = time.time()
+        prev = self._peer_states.get(key)
+        self._peer_states[key] = state
+        synced = self._synced_states.get(key)
+        if prev != state and (synced is None or synced[0] != state):
+            self._wake.set()
+
+    def _mark_outdated(self, ip: str, at: Optional[float] = None) -> None:
+        with self._outdated_lock:
+            t = time.time() if at is None else float(at)
+            if t > self._outdated_peers.get(ip, 0.0):
+                self._outdated_peers[ip] = t
+
+    def outdated_peers(self) -> list[str]:
+        """最近一小時偵測到、仍使用舊協定的設備 IP（封包未經驗證，僅供更新提示）。"""
+        now = time.time()
+        with self._outdated_lock:
+            snap = list(self._outdated_peers.items())
+        return sorted(ip for ip, t in snap if now - t < 3600)
+
     def _auto_sync_loop(self) -> None:
-        # Initial slight delay so local server startup finishes cleanly.
+        """心跳迴圈：定期交換狀態摘要，有變更才同步；本機寫入防抖後推送；記憶操作進行中先讓路；
+        長時間沒有在線設備時逐步放慢（最多 HEARTBEAT_MAX_INTERVAL 秒）。"""
         if self._stop_event.wait(timeout=min(15.0, max(1.0, self.auto_interval / 4.0))):
             return
+        idle_rounds = 0
         while not self._stop_event.is_set():
+            # 本機剛寫入：等待靜止 HEARTBEAT_WRITE_DEBOUNCE 秒後才推送
+            while self._dirty_at and time.time() - self._dirty_at < HEARTBEAT_WRITE_DEBOUNCE:
+                if self._stop_event.wait(timeout=1.0):
+                    return
+            # 記憶操作剛發生：讓路
+            while time.time() - self._last_memory_op < HEARTBEAT_MEMORY_OP_GRACE:
+                if self._stop_event.wait(timeout=1.0):
+                    return
+            gen = self._change_gen
+            self._wake.clear()
             try:
-                self._run_auto_sync_pass()
+                synced_any = self._run_auto_sync_pass()
             except Exception:
-                pass
-            if self._stop_event.wait(timeout=self.auto_interval):
+                synced_any = False
+            if self._change_gen == gen:
+                self._dirty_at = 0.0  # 同步期間沒有新寫入才清除待推送旗標
+            recently_seen = time.time() - self._peers_seen_at < max(120.0, self.auto_interval * 4)
+            idle_rounds = 0 if (recently_seen or synced_any) else min(idle_rounds + 1, 6)
+            interval = min(HEARTBEAT_MAX_INTERVAL, self.auto_interval * (2 ** idle_rounds))
+            if self._dirty_at:
+                continue  # 同步期間又有新寫入：立即進入下一輪（仍會先防抖）
+            if self._wake.wait(timeout=interval):
+                continue
+            if self._stop_event.is_set():
                 break
 
-    def _run_auto_sync_pass(self) -> None:
+    def _run_auto_sync_pass(self) -> bool:
         specs, err = self._load_group_specs()
         if err or not specs:
-            return
+            return False
+        synced_any = False
         for spec in specs:
             if self._stop_event.is_set():
-                return
+                return synced_any
             with redirect_stdout(io.StringIO()):
                 daemon = self._make_daemon(spec)
                 local_fp = daemon.pairing_mgr.local_fingerprint.upper()
                 hosts = list(spec.get("hosts") or ())
                 discovered = daemon.discover_peers(timeout=1.0, direct_ips=hosts or None)
+                _od = getattr(daemon, "outdated_peers", None)
+                if isinstance(_od, dict):
+                    for _ip, _t in list(_od.items()):
+                        self._mark_outdated(_ip, _t)
                 for fp, info in discovered.items():
                     fp_u = fp.upper()
-                    if local_fp <= fp_u:
-                        continue
                     cache_key = f"{spec.get('key_id') or 'default'}:{fp_u}"
-                    if time.time() - self._last_sync_times.get(cache_key, 0.0) < max(30.0, self.auto_interval * 0.5):
+                    peer_state = str(info.get("state") or "")
+                    self._note_peer_state(cache_key, peer_state)
+                    if local_fp <= fp_u:
+                        continue  # 由指紋較大的一方發起（沿用原規則），避免雙向重複；另一方的變更由心跳狀態摘要喚醒對方發起
+                    local_state = self.compute_local_state()
+                    stale = time.time() - self._last_sync_times.get(cache_key, 0.0) > HEARTBEAT_FULL_RESYNC
+                    if self._synced_states.get(cache_key) == (peer_state, local_state) and not stale:
+                        continue  # 雙方狀態自上次同步後都沒變：不同步（每 30 分鐘仍強制同步一次作為安全網）
+                    # 記憶操作優先：鎖被占用就留待下一次心跳
+                    if not self._sync_lock.acquire(blocking=False):
                         continue
-                    with self._sync_lock, self._layer1_lock:
-                        sync_ok = daemon.sync_with_peer(info["ip"], int(info["sync_port"]), fp_u)
-                        self._update_source_status(daemon.last_sync_stats)
-                        if sync_ok:
-                            daemon.pairing_mgr.update_device_ip(fp_u, info["ip"])
-                            daemon.replay_engine.replay_all_journals()
-                            self._last_sync_times[cache_key] = time.time()
-                            self.last_sync_at = _utc_now()
-                        elif getattr(daemon, "last_sync_error", None) in ("vector_clock_corrupt", "manifest_unstable"):
-                            self.last_error = daemon.last_sync_error
+                    try:
+                        if not self._layer1_lock.acquire(blocking=False):
+                            continue
+                        try:
+                            sync_ok = daemon.sync_with_peer(info["ip"], int(info["sync_port"]), fp_u)
+                            self._update_source_status(daemon.last_sync_stats)
+                            if sync_ok:
+                                daemon.pairing_mgr.update_device_ip(fp_u, info["ip"])
+                                daemon.replay_engine.replay_all_journals()
+                                self._last_sync_times[cache_key] = time.time()
+                                self.last_sync_at = _utc_now()
+                                st = daemon.last_sync_stats if isinstance(getattr(daemon, "last_sync_stats", None), dict) else {}
+                                incomplete = any(_as_int(st.get(k)) for k in (
+                                    "outgoing_portable_failed", "outgoing_portable_deferred", "outgoing_portable_unverified",
+                                    "incoming_portable_failed", "source_unreadable"))
+                                if incomplete:
+                                    self._synced_states.pop(cache_key, None)  # 有未完成項目：下次心跳重試
+                                else:
+                                    # 記錄同步前的對端摘要；對端套用後摘要會再變一次，下次心跳多一輪後即穩定
+                                    self._synced_states[cache_key] = (peer_state, self.compute_local_state(force=True))
+                                synced_any = True
+                            elif getattr(daemon, "last_sync_error", None) in ("vector_clock_corrupt", "manifest_unstable"):
+                                self.last_error = daemon.last_sync_error
+                        finally:
+                            self._layer1_lock.release()
+                    finally:
+                        self._sync_lock.release()
+        return synced_any
 
     def _sync_single_group(
         self,
@@ -2933,6 +3098,7 @@ class MemoryProxyService:
             "p2p_error": self.p2p.last_error if self.p2p.last_error in ("vector_clock_corrupt", "manifest_unstable") else None,
             "p2p_source_unreadable": getattr(self.p2p, "source_unreadable", {"count": 0, "files": [], "truncated": False, "last_scan_at": None}),
             "p2p_listening": self.p2p.is_listening,
+            "p2p_outdated_peers": self.p2p.outdated_peers(),
             "p2p_sync_port": self.p2p.sync_port,
             "p2p_groups_count": self.p2p.groups_count(),
             "last_sync_at": self.p2p.last_sync_at,
@@ -3223,10 +3389,17 @@ class MemoryProxyService:
                 elif not isinstance(tool_args, dict):
                     raise JSONRPCError(-32602, "Tool 'arguments' must be an object")
 
+                _hb = getattr(self, "p2p", None)
+                if _hb is not None and tool_name in ("memory_retain", "memory_forget", "memory_recall", "memory_reflect"):
+                    _hb.note_memory_op()  # 心跳同步讓路，避免干擾記憶工作
                 if tool_name == "memory_retain":
                     result = self._tool_memory_retain(tool_args)
+                    if _hb is not None and not result.get("isError"):
+                        _hb.note_local_change()  # 新寫入：防抖後推送給其他設備
                 elif tool_name == "memory_forget":
                     result = self._tool_memory_forget(tool_args)
+                    if _hb is not None and not result.get("isError"):
+                        _hb.note_local_change()
                 elif tool_name == "memory_recall":
                     result = self._tool_memory_recall(tool_args)
                 elif tool_name == "memory_reflect":

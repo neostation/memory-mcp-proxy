@@ -817,6 +817,9 @@ class MeshDaemon:
         self.key_id = key_id
         # 舊參數保留介面相容，但不能繞過人工配對。
         self.auto_approve_same_key = False
+        # 心跳同步：本機資料狀態摘要（由服務層設定），以及最近偵測到的舊協定設備 {ip: 時間}
+        self.local_state = ""
+        self.outdated_peers: dict[str, float] = {}
 
         base_scope = key_id if key_id else "default"
         self.sync_base_dir = self.memory_root / "sync_base" / base_scope
@@ -2881,6 +2884,7 @@ class MeshDaemon:
             sync_port=self.sync_port,
             pkt_type="hello",
             key_id=self.key_id,
+            state=self.local_state,
         )
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
@@ -2906,6 +2910,7 @@ class MeshDaemon:
             sync_port=self.sync_port,
             pkt_type="probe",
             key_id=self.key_id,
+            state=self.local_state,
         )
 
         try:
@@ -2933,14 +2938,17 @@ class MeshDaemon:
                 if not r:
                     break
                 data, addr = sock.recvfrom(4096)
-                valid, pkt, _ = verify_discovery_packet(
+                valid, pkt, verr = verify_discovery_packet(
                     data, self.cluster_token, expected_key_id=self.key_id,
                 )
+                if not valid and verr == "outdated_protocol":
+                    self.outdated_peers[addr[0]] = time.time()
+                    continue
                 if valid and pkt:
                     peer_fp = str(pkt.get("device_id", "")).upper()
                     peer_port = pkt.get("sync_port", DEFAULT_SYNC_PORT)
                     if peer_fp and peer_fp != self.pairing_mgr.local_fingerprint.upper():
-                        found[peer_fp] = {"ip": addr[0], "sync_port": peer_port}
+                        found[peer_fp] = {"ip": addr[0], "sync_port": peer_port, "state": str(pkt.get("state") or "")}
                         # 有金鑰即群組成員：HMAC 已證明對方持有群組金鑰
                         if self.key_id:  # 只對明確設定的群組金鑰自動信任；舊版預設金鑰維持人工核准
                             self.pairing_mgr.auto_trust_key_holder(peer_fp, addr[0], group=str(self.key_id))
@@ -3004,6 +3012,7 @@ class MeshDaemon:
                                         sync_port=self.sync_port,
                                         pkt_type="probe_reply",
                                         key_id=self.key_id,
+                                        state=self.local_state,
                                     )
                                     udp.sendto(reply_pkt, addr)
                                 except Exception:
