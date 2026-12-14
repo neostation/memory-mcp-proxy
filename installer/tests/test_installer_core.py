@@ -94,6 +94,56 @@ def _build_fake_payload(base: Path, *, version: str = "1.3.0") -> Path:
     return pdir
 
 
+class _FakeClaudeCli:
+    """模擬 claude 命令列的 mcp get／add／remove（以字典保存狀態），讓測試不依賴本機是否安裝 Claude Code。"""
+
+    def __init__(self) -> None:
+        self.servers: Dict[str, str] = {}
+
+    def run(self, args, home_dir=None):  # noqa: ANN001
+        args = list(args)
+        sub = args[2] if len(args) > 2 else ""
+        if sub == "get":
+            url = self.servers.get(args[-1])
+            if url is None:
+                return subprocess.CompletedProcess(args, 1, "", "not found")
+            return subprocess.CompletedProcess(args, 0, f"  Type: http\n  URL: {url}\n", "")
+        if sub == "add":
+            rest = [a for a in args[3:] if not a.startswith("--")]
+            # 去掉選項值（user、http 與 header 內容）後，最後兩個為 名稱、網址
+            clean = [a for a in rest if a not in ("user", "http") and not a.startswith("Authorization:")]
+            if len(clean) >= 2:
+                self.servers[clean[-2]] = clean[-1]
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if sub == "remove":
+            self.servers.pop(args[-1], None)
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+
+_FAKE_CLAUDE_PATCHES: List[Any] = []
+
+
+def setUpModule() -> None:  # noqa: N802
+    from unittest import mock
+    import memory_installer.clients as clients_mod
+
+    fake = _FakeClaudeCli()
+    real_which = clients_mod.shutil.which
+    _FAKE_CLAUDE_PATCHES.extend([
+        mock.patch.object(clients_mod.shutil, "which", lambda name, *a, **k: "/fake/bin/claude" if name == "claude" else real_which(name, *a, **k)),
+        mock.patch.object(clients_mod, "_default_claude_runner", fake.run),
+    ])
+    for p in _FAKE_CLAUDE_PATCHES:
+        p.start()
+
+
+def tearDownModule() -> None:  # noqa: N802
+    for p in _FAKE_CLAUDE_PATCHES:
+        p.stop()
+    _FAKE_CLAUDE_PATCHES.clear()
+
+
 class _FakeServiceController:
     """外部服務管理與 /health 替身。"""
 
