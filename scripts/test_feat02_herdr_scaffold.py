@@ -14,6 +14,7 @@ from scripts.memory_mcp_proxy import (
     HERDR_GITIGNORE_ENTRY,
     HERDR_HANDOFF_REL,
     HERDR_HANDOFF_TEMPLATE,
+    HANDOFF_TEMPLATE,
     JSONRPCError,
     MemoryProxyService,
 )
@@ -132,27 +133,27 @@ class TestHerdrScaffold(unittest.TestCase):
             self.scaffold()
         self.assertEqual((self.proj / "docs").read_text(encoding="utf-8"), "not a dir")
 
-    def test_without_herdr_flag_nothing_is_created(self):
+    def test_without_herdr_flag_creates_generic_handoff(self):
+        """v1.4.0：交接檔預設建立（通用範本），讓不同 AI 助理互相接手；只把該檔加入 .gitignore。"""
         out = self.scaffold(herdr=False)
-        self.assertNotIn(REL, out["created"])
-        self.assertFalse(out["gitignore_updated"])
-        self.assertFalse((self.proj / "docs").exists())
-        self.assertFalse((self.proj / ".gitignore").exists())
-        self.assertNotIn(REL, self.health()["missing"])
+        self.assertIn(REL, out["created"])
+        self.assertTrue(out["gitignore_updated"])
+        self.assertEqual((self.proj / REL).read_text(encoding="utf-8"), HANDOFF_TEMPLATE)
+        self.assertEqual(self.gitignore(), REL + "\n")
+        self.assertIn(REL, self.health()["present"])
 
-    def test_herdr_flag_must_be_boolean_true(self):
+    def test_only_boolean_true_selects_herdr_template(self):
         for value in ("true", 1, "1", None):
             with self.subTest(value=value):
-                out = self.scaffold(herdr=value)
-                self.assertNotIn(REL, out["created"])
-                self.assertFalse((self.proj / "docs").exists())
+                (self.proj / REL).unlink(missing_ok=True)
+                self.scaffold(herdr=value)
+                self.assertEqual((self.proj / REL).read_text(encoding="utf-8"), HANDOFF_TEMPLATE)
 
-    def test_health_reports_missing_handoff_only_with_flag(self):
+    def test_health_always_requires_handoff(self):
+        self.assertIn(REL, self.health()["missing"])
         self.assertIn(REL, self.health(herdr=True)["missing"])
-        self.assertNotIn(REL, self.health()["missing"])
         self.scaffold()
-        self.assertIn(REL, self.health(herdr=True)["present"])
-
+        self.assertIn(REL, self.health()["present"])
 
 if __name__ == "__main__":
     unittest.main()

@@ -691,6 +691,28 @@ def execute_apply(
             import hashlib as _hl3
             created_expected_hashes[agents_md_path] = _hl3.sha256(agents_md_bytes).hexdigest()
 
+        # nmem 快捷指令（引導式選單）：new／upgrade／update 時建立或更新，納入交易（回滾會移除或還原）
+        nmem_path: Optional[Path] = None
+        nmem_bytes: Optional[bytes] = None
+        if mode in ("new", "upgrade", "update"):
+            from .nmem import nmem_paths as _nmem_paths
+            _np, _nt = _nmem_paths(home_dir)
+            _want = _nt.encode("utf-8")
+            if not is_link_or_reparse(_np) and not (_np.exists() and not _np.is_file()):
+                _cur = _np.read_bytes() if _np.is_file() else None
+                if _cur != _want and (_cur is None or (b"nmem" in _cur and b"memory-mcp-proxy" in _cur)):
+                    assert_no_symlink_components(_np, anchor=home_dir)
+                    nmem_path, nmem_bytes = _np, _want
+                    if _cur is None:
+                        for _d in (home_dir / ".local", home_dir / ".local" / "bin"):
+                            if not _d.exists() and _d not in created_dirs:
+                                created_dirs.append(_d)
+                        created_files.append(_np)
+                        import hashlib as _hl4
+                        created_expected_hashes[_np] = _hl4.sha256(_want).hexdigest()
+                    else:
+                        _backup_if_exists(_np, f"nmem/{_np.name}")
+
         token_path = agents_home / "security" / "mcp_proxy.token"
         token_existed = token_path.exists()
         if not token_existed:
@@ -789,6 +811,11 @@ def execute_apply(
         if agents_md_bytes is not None:
             atomic_write_bytes(agents_md_path, agents_md_bytes, anchor=home_dir, mode=0o644)
             _record_created_file_hash(backup_dir, agents_md_path, agents_home=agents_home, home_dir=home_dir)
+
+        if nmem_path is not None and nmem_bytes is not None:
+            nmem_path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_bytes(nmem_path, nmem_bytes, anchor=home_dir, mode=0o644 if nmem_path.suffix == ".cmd" else 0o755)
+            _record_created_file_hash(backup_dir, nmem_path, agents_home=agents_home, home_dir=home_dir)
 
         autostart_removed: List[str] = []
         for raw_as in plan.get("autostart_to_disable", []):

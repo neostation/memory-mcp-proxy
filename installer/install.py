@@ -70,10 +70,10 @@ from memory_installer.hindsight import (  # noqa: E402
     setup_hindsight,
 )
 from memory_installer.shim import execute_shim  # noqa: E402
-from memory_installer.skills import BENEFITS_EN, BENEFITS_ZH, execute_skills  # noqa: E402
+from memory_installer.nmem import execute_uninstall, plan_uninstall, run_menu  # noqa: E402
 from memory_installer.trigger import execute_trigger  # noqa: E402
 
-MODES_WITH_STATUS = VALID_MODES + ("status", "pair", "shim", "trigger", "hindsight", "skills")
+MODES_WITH_STATUS = VALID_MODES + ("status", "pair", "shim", "trigger", "hindsight", "menu", "uninstall")
 SERVICE_MODES = frozenset({"new", "upgrade", "update"})
 
 
@@ -128,6 +128,27 @@ def _run_hindsight_setup(args: argparse.Namespace, agents_home: Path) -> Dict[st
     return {"mode": "hindsight", **setup_hindsight(agents_home, cfg, apply=True, backup_dir=backup_dir if cfg_path.exists() else None)}
 
 
+def _claude_runner_for(home_dir: Path):
+    """有 claude 命令列時，解除安裝改用 `claude mcp remove` 移除連線。"""
+    import shutil as _sh
+    exe = _sh.which("claude")
+    if not exe:
+        return None
+    from memory_installer.clients import _default_claude_runner
+    return lambda cmd: _default_claude_runner([exe, *cmd[1:]], home_dir=home_dir)
+
+
+def _interactive_update(home_dir: Path, agents_home: Path) -> int:
+    """nmem 選單：先預覽 auto，詢問後才套用。"""
+    base = ["auto", "--home-dir", str(home_dir), "--agents-home", str(agents_home)]
+    run_cli(base)
+    try:
+        ans = input(tr("  套用以上變更？[y/N]：", "  Apply these changes? [y/N]: ")).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        ans = ""
+    return run_cli(base + ["--apply"]) if ans in ("y", "yes") else 0
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=tr("memory_mcp_proxy 安裝／升級／修復引導（預設 dry-run 預覽，--apply 才寫入）",
@@ -138,9 +159,10 @@ def _build_parser() -> argparse.ArgumentParser:
         nargs="?",
         default="auto",
         choices=MODES_WITH_STATUS,
-        help=tr("執行模式（預設 auto）", "Mode to run (default: auto)"),
+        metavar="{auto,new,upgrade,update,repair,status,restore,hindsight,shim,trigger,menu,uninstall}",
+        help=tr("執行模式（預設 auto）；多台設備同步請改用 nmem", "Mode to run (default: auto); use nmem for multi-device sync"),
     )
-    parser.add_argument("--mode", dest="mode_flag", choices=MODES_WITH_STATUS, default=None, help=tr("以旗標指定模式", "Specify the mode as a flag"))
+    parser.add_argument("--mode", dest="mode_flag", choices=MODES_WITH_STATUS, metavar="MODE", default=None, help=tr("以旗標指定模式", "Specify the mode as a flag"))
     parser.add_argument("--apply", action="store_true", help=tr("實際寫入磁碟並套用變更（預設僅預覽）", "Actually write and apply changes (default: preview only)"))
     parser.add_argument("--home-dir", type=Path, default=None, help=tr("覆寫使用者家目錄（測試隔離用）", "Override the home directory (for isolated testing)"))
     parser.add_argument("--agents-home", type=Path, default=None, help=tr("覆寫 .agents 目錄（預設 <home>/.agents）", "Override the .agents directory (default: <home>/.agents)"))
@@ -150,14 +172,14 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--clients", type=str, default="", help=tr("逗號分隔目標客戶端（claude,codex,gemini,antigravity）", "Comma-separated target clients (claude,codex,gemini,antigravity)"))
     parser.add_argument("--wait-health", type=float, default=10.0, help=tr("啟動後等待 /health 秒數（預設 10）", "Seconds to wait for /health after start (default: 10)"))
     parser.add_argument("--python", dest="python_exe", type=Path, default=None, help=tr("指定具備 Python 3.11+ 與 cryptography 的直譯器路徑", "Path to a Python 3.11+ interpreter with cryptography installed"))
-    parser.add_argument("--key-file", type=Path, default=None, help=tr("群組金鑰檔路徑（配對使用）", "Group key file path (for pairing)"))
-    parser.add_argument("--generate-key", action="store_true", help=tr("首台設備產生隨機群組金鑰", "Generate a random group key on the first device"))
-    parser.add_argument("--group", type=str, default=None, help=tr("覆寫群組名稱（預設取金鑰檔名主體）", "Override the group name (default: key file name stem)"))
-    parser.add_argument("--replace-key", action="store_true", help=tr("若群組金鑰已存在且內容不同，先備份再取代", "If a different group key already exists, back it up and replace it"))
-    parser.add_argument("--peer", type=str, default=None, help=tr("對端設備指紋（8 位十六進位）", "Peer device fingerprint (8 hex digits)"))
-    parser.add_argument("--sas", type=str, default=None, help=tr("人工核對後之 6 位數 SAS 驗證碼", "6-digit SAS code after manual verification"))
-    parser.add_argument("--name", dest="peer_name", type=str, default="peer-device", help=tr("對端設備顯示名稱", "Display name for the peer device"))
-    parser.add_argument("--interactive", action="store_true", help=tr("互動式輸入對端指紋與 SAS", "Enter the peer fingerprint and SAS interactively"))
+    parser.add_argument("--key-file", type=Path, default=None, help=argparse.SUPPRESS)  # 舊版配對（已由 nmem 取代，保留相容）
+    parser.add_argument("--generate-key", action="store_true", help=argparse.SUPPRESS)  # 舊版配對（已由 nmem 取代，保留相容）
+    parser.add_argument("--group", type=str, default=None, help=argparse.SUPPRESS)  # 舊版配對（已由 nmem 取代，保留相容）
+    parser.add_argument("--replace-key", action="store_true", help=argparse.SUPPRESS)  # 舊版配對（已由 nmem 取代，保留相容）
+    parser.add_argument("--peer", type=str, default=None, help=argparse.SUPPRESS)  # 舊版配對（已由 nmem 取代，保留相容）
+    parser.add_argument("--sas", type=str, default=None, help=argparse.SUPPRESS)  # 舊版配對（已由 nmem 取代，保留相容）
+    parser.add_argument("--name", dest="peer_name", type=str, default="peer-device", help=argparse.SUPPRESS)  # 舊版配對（已由 nmem 取代，保留相容）
+    parser.add_argument("--interactive", action="store_true", help=argparse.SUPPRESS)  # 舊版配對（已由 nmem 取代，保留相容）
     parser.add_argument("--remove", action="store_true", help=tr("移除捷徑或觸發區塊", "Remove the shortcut or trigger block"))
     parser.add_argument("--replace-shim", action="store_true", help=tr("若捷徑目標已有其他檔案，先備份原檔再取代", "If another file exists at the shortcut path, back it up and replace it"))
     parser.add_argument("--platform", dest="platform_override", choices=("auto", "posix", "win32"), default="auto", help=tr("指定目標平台（shim 測試用）", "Target platform (for shim testing)"))
@@ -167,11 +189,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--strict-permissions", action="store_true", default=False, help=tr("嚴格權限模式：僅在明確指定時收緊含 token 之設定檔權限（預設只警告）", "Strict permissions: tighten permissions of config files holding tokens (default: warn only)"))
     parser.add_argument("--agents-routes", type=str, default=None, help=tr("新安裝預設 AGENTS.md：要保留的預設子代理路由（逗號分隔；預設全部保留；給空字串則不保留）", "Default AGENTS.md for new installs: subagent routes to keep (comma-separated; default all; empty string keeps none)"))
     parser.add_argument("--agents-add-route", action="append", default=[], help=tr("新安裝預設 AGENTS.md：新增自訂路由「名稱: 說明」（可重複）", "Default AGENTS.md for new installs: add a custom route \"name: description\" (repeatable)"))
-    parser.add_argument("--link", action="store_true", help=tr("skills 模式：在各助理的 skills 目錄為每個共用 skill 建立捷徑（不動助理原有 skill）", "skills mode: add a link to each shared skill in every assistant's skills folder (existing skills untouched)"))
-    parser.add_argument("--share", type=str, default="", help=tr("skills 模式：要分享到共用目錄的 skill 名稱（逗號分隔，需搭配 --from）", "skills mode: skill names to share into the shared folder (comma-separated; use with --from)"))
-    parser.add_argument("--from", dest="share_from", type=str, default=None, help=tr("skills 模式：--share 的來源助理（claude、codex、gemini、antigravity）", "skills mode: source assistant for --share (claude, codex, gemini, antigravity)"))
-    parser.add_argument("--include-managed", action="store_true", help=tr("skills 模式：連由助理自行管理的內建 skills 目錄也處理（預設略過）", "skills mode: also handle assistant-managed built-in skills folders (skipped by default)"))
     parser.add_argument("--no-default-agents-md", action="store_true", help=tr("新安裝時不建立預設 AGENTS.md", "Do not create a default AGENTS.md on new installs"))
+    parser.add_argument("--purge", action="store_true", help=tr("uninstall：連同 ~/.agents 全部刪除（先整包備份）", "uninstall: also delete all of ~/.agents (full backup first)"))
     parser.add_argument("--json", action="store_true", help=tr("以 JSON 格式輸出結果", "Output results as JSON"))
     parser.add_argument("--lang", choices=("zh-TW", "en"), default=None, help=tr("顯示語言（預設依系統語言自動判斷）", "Display language (default: detected from the system)"))
     return parser
@@ -279,16 +298,31 @@ def run_cli(
         )
         return int(shim_res.get("exit_code", 0 if shim_res.get("ok") else 1))
 
-    if mode == "skills":
-        sel = [c.strip() for c in args.clients.split(",") if c.strip()] if args.clients else None
-        try:
-            sk_res = execute_skills(home_dir=home_dir, agents_home=agents_home, apply=bool(args.apply), link=bool(args.link),
-                                    share=args.share.split(",") if args.share else None, share_from=args.share_from,
-                                    include_managed=bool(args.include_managed), clients=sel)
-        except (OSError, PolicyViolationError) as exc:
-            sk_res = {"ok": False, "mode": "skills", "applied": False, "exit_code": 1, "error": str(exc)}
-        emit_json(sk_res, stream=sys.stdout if sk_res.get("ok") else sys.stderr)
-        return int(sk_res.get("exit_code", 0 if sk_res.get("ok") else 1))
+    if mode == "menu":
+        from memory_installer.apply import default_service_runner
+        from memory_installer.probe import default_health_checker
+
+        def _update() -> int:
+            return run_cli(["auto", "--home-dir", str(home_dir), "--agents-home", str(agents_home)]) if not stdin_is_interactive() else _interactive_update(home_dir, agents_home)
+
+        if not stdin_is_interactive():
+            emit_json({"ok": False, "mode": "menu", "exit_code": 2,
+                       "error": tr("nmem 選單需要互動終端機", "The nmem menu needs an interactive terminal")}, stream=sys.stderr)
+            return 2
+        return run_menu(home_dir, agents_home, health=lambda port: default_health_checker(port),
+                        service_runner=service_runner or default_service_runner,
+                        claude_runner=_claude_runner_for(home_dir),
+                        update_fn=_update, version=read_installer_version())
+
+    if mode == "uninstall":
+        from memory_installer.apply import default_service_runner
+        if not args.apply:
+            emit_json({"ok": True, "mode": "uninstall", "dry_run": True, **plan_uninstall(home_dir, agents_home), "purge": bool(args.purge)})
+            return 0
+        res = execute_uninstall(home_dir, agents_home, purge=bool(args.purge), service_runner=service_runner or default_service_runner,
+                                claude_runner=_claude_runner_for(home_dir))
+        emit_json({"mode": "uninstall", **res}, stream=sys.stdout if res.get("ok") else sys.stderr)
+        return 0 if res.get("ok") else 1
 
     if mode == "trigger":
         try:
@@ -452,22 +486,6 @@ def run_cli(
         return 1
     if agents_md_info is not None:
         result["default_agents_md"] = agents_md_info
-    # 新安裝成功後（互動終端機）若共用目錄已有 skill，詢問是否在各助理目錄建立共用 skill 連結；預設否
-    if (result.get("ok") and args.apply and plan.get("effective_mode") == "new" and not args.json
-            and stdin_is_interactive()):
-        preview = execute_skills(home_dir=home_dir, agents_home=agents_home, apply=False, link=True)
-        if preview.get("will_link"):
-            print(tr(BENEFITS_ZH, BENEFITS_EN), file=sys.stderr)
-            print(tr(f"  將建立 {len(preview['will_link'])} 個捷徑", f"  {len(preview['will_link'])} link(s) would be created"), file=sys.stderr)
-            try:
-                ans = input(tr("要在各助理目錄加入共用 skills 的捷徑嗎？[y/N]：", "Add links to the shared skills in each assistant's folder? [y/N]: ")).strip().lower()
-            except (EOFError, KeyboardInterrupt):
-                ans = ""
-            if ans in ("y", "yes"):
-                result["skills"] = execute_skills(home_dir=home_dir, agents_home=agents_home, apply=True, link=True)
-            else:
-                result["skills"] = {"skipped": True, "hint": tr("之後可執行：./install.sh skills --link（先預覽），確認後加 --apply",
-                                                                "Later you can run: ./install.sh skills --link (preview), then add --apply")}
     if result.get("ok") and args.hindsight_policy != "keep":
         if args.hindsight_policy == "enable":
             hs_res = enable_hindsight(agents_home, config_file=args.config_file, apply=bool(args.apply))

@@ -64,10 +64,10 @@ def _load_i18n_tr() -> Callable[[str, str], str]:
 
 tr = _load_i18n_tr()
 
-PROXY_VERSION = "1.3.4"
+PROXY_VERSION = "1.4.0"
 PROXY_CODE_SHA256 = _hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 PROXY_INSTRUCTIONS = (
-    "Memory MCP Proxy (Option B v1.3.4) is the unified runtime for memory, cross-device P2P sync, "
+    "Memory MCP Proxy (Option B v1.4.0) is the unified runtime for memory, cross-device P2P sync, "
     "project scaffolding, and .agentignore security checks (zero host PreToolUse hooks required). "
     "Use ONLY these 9 tools: "
     "(1) memory_recall / memory_reflect for Layer 1 memory.db and Layer 2 Hindsight reads; "
@@ -407,6 +407,23 @@ HERDR_HANDOFF_REL = "docs/handoff.md"
 HERDR_GITIGNORE_ENTRY = "docs/handoff.md"
 # 視為「已忽略交接檔」的等效規則（含整個 docs/）；比對時已去除空白與結尾的 \r。
 _HERDR_GITIGNORE_EQUIVALENTS = frozenset({"docs/handoff.md", "/docs/handoff.md", "docs/", "/docs/", "docs", "/docs"})
+HANDOFF_TEMPLATE = (
+    "# Handoff / 交接\n\n"
+    "<!-- 給下一個接手的 AI 助理：開始前先讀這份，結束前更新它。只寫重點與檔案路徑，不貼長篇程式或日誌。 -->\n"
+    "<!-- For the next AI agent: read this before starting, update it before you stop. Keep it short; reference file paths. -->\n\n"
+    "- **Current agent / 目前負責**: <claude | codex | gemini | antigravity | ...>\n"
+    "- **Goal / 目標**: <one line>\n"
+    "- **Status / 狀態**: <in progress | blocked | done>\n\n"
+    "## Context & files / 背景與相關檔案\n"
+    "- `<path/to/file>`: <why it matters>\n\n"
+    "## Done so far / 已完成\n"
+    "- <change + how it was verified>\n\n"
+    "## Next steps / 下一步\n"
+    "- <what to do next>\n\n"
+    "## Notes / 注意事項\n"
+    "- <risks, decisions, things not to touch>\n"
+)
+
 HERDR_HANDOFF_TEMPLATE = (
     "# Handoff State\n"
     "- **Current Owner**: claude\n"
@@ -424,7 +441,7 @@ HERDR_HANDOFF_TEMPLATE = (
 )
 
 
-def _ensure_herdr_handoff(project_dir: Path, *, dry_run: bool) -> tuple[bool, bool, bool]:
+def _ensure_herdr_handoff(project_dir: Path, *, dry_run: bool, template: Optional[str] = None) -> tuple[bool, bool, bool]:
     """建立 docs/handoff.md 並把它加進 .gitignore。回傳 (本次新建, 已存在, .gitignore 是否更新)。
 
     - 只在檔案不存在時建立，絕不覆寫；已存在（含符號連結）一律視為既有。
@@ -446,7 +463,7 @@ def _ensure_herdr_handoff(project_dir: Path, *, dry_run: bool) -> tuple[bool, bo
         if not dry_run:
             docs_dir.mkdir(exist_ok=True)
             tmp = handoff.with_name(".handoff.md.tmp")
-            tmp.write_text(HERDR_HANDOFF_TEMPLATE, encoding="utf-8")
+            tmp.write_text(template or HERDR_HANDOFF_TEMPLATE, encoding="utf-8")
             os.replace(tmp, handoff)
     gitignore = project_dir / ".gitignore"
     updated = False
@@ -1553,6 +1570,10 @@ class BackgroundP2PSyncManager:
                         continue
                     pkt_type = str(verified_pkt.get("type") or "hello")
                     peer_ip = addr[0]
+                    # 有金鑰即群組成員：封包已以該群組金鑰通過 HMAC 驗證
+                    if hasattr(pm, "auto_trust_key_holder") and matched_spec.get("key_id"):
+                        # 只對明確設定的群組金鑰自動信任；舊版預設金鑰（legacy_default）維持人工核准
+                        pm.auto_trust_key_holder(peer_fp, peer_ip, group=str(matched_spec.get("key_id")))
                     if pm.is_trusted(peer_fp):
                         pm.update_device_ip(peer_fp, peer_ip)
 
@@ -3013,9 +3034,7 @@ class MemoryProxyService:
 
     def _tool_project_health(self, args: Mapping[str, Any]) -> dict[str, Any]:
         project_dir = self._resolve_project_dir(args.get("project_root"))
-        required = ("init.sh", "init.py", "feature_list.json", "progress.md")
-        if args.get("herdr") is True:
-            required += (HERDR_HANDOFF_REL,)
+        required = ("init.sh", "init.py", "feature_list.json", "progress.md", HERDR_HANDOFF_REL)
         present = [name for name in required if (project_dir / name).exists()]
         missing = [name for name in required if not (project_dir / name).exists()]
         matcher = AgentIgnoreMatcher(self.agents_home, project_root=project_dir)
@@ -3080,14 +3099,15 @@ class MemoryProxyService:
                 os.replace(tmp, target)
                 if is_exec and os.name != "nt":
                     os.chmod(target, 0o755)
-        # Herdr 交接檔：proxy 為常駐服務，無法自行判斷呼叫端環境，只信任呼叫端明確傳入的 herdr=true。
-        gitignore_updated = False
-        if args.get("herdr") is True:
-            made, had, gitignore_updated = _ensure_herdr_handoff(project_dir, dry_run=dry_run)
-            if made:
-                created.append(HERDR_HANDOFF_REL)
-            elif had:
-                existing.append(HERDR_HANDOFF_REL)
+        # 交接檔 docs/handoff.md：預設建立通用範本，讓不同 AI 助理互相接手；herdr=true 時改用 Herdr 多代理範本。
+        made, had, gitignore_updated = _ensure_herdr_handoff(
+            project_dir, dry_run=dry_run,
+            template=None if args.get("herdr") is True else HANDOFF_TEMPLATE,
+        )
+        if made:
+            created.append(HERDR_HANDOFF_REL)
+        elif had:
+            existing.append(HERDR_HANDOFF_REL)
         payload = {
             "ok": True,
             "project_root": str(project_dir),

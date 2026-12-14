@@ -44,6 +44,8 @@ ALLOWED_CREATED_PROTECTED_EXCEPTIONS = frozenset({
     "security/mcp_proxy.token",
 })
 ALLOWED_HOME_CREATED_TARGETS = frozenset({
+    ".local/bin/nmem",
+    ".local/bin/nmem.cmd",
     ".claude.json",
     ".claude/claude.md",
     ".codex/agents.md",

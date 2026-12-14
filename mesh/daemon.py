@@ -2941,6 +2941,9 @@ class MeshDaemon:
                     peer_port = pkt.get("sync_port", DEFAULT_SYNC_PORT)
                     if peer_fp and peer_fp != self.pairing_mgr.local_fingerprint.upper():
                         found[peer_fp] = {"ip": addr[0], "sync_port": peer_port}
+                        # 有金鑰即群組成員：HMAC 已證明對方持有群組金鑰
+                        if self.key_id:  # 只對明確設定的群組金鑰自動信任；舊版預設金鑰維持人工核准
+                            self.pairing_mgr.auto_trust_key_holder(peer_fp, addr[0], group=str(self.key_id))
                         if self.pairing_mgr.is_trusted(peer_fp):
                             self.pairing_mgr.update_device_ip(peer_fp, addr[0])
             except (socket.timeout, OSError):
@@ -2988,6 +2991,8 @@ class MeshDaemon:
                         peer_ip = addr[0]
 
                         if peer_fp and peer_fp != self.pairing_mgr.local_fingerprint.upper():
+                            if self.key_id:
+                                self.pairing_mgr.auto_trust_key_holder(peer_fp, peer_ip, group=str(self.key_id))
                             if self.pairing_mgr.is_trusted(peer_fp):
                                 self.pairing_mgr.update_device_ip(peer_fp, peer_ip)
 

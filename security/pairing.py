@@ -23,6 +23,7 @@ except Exception:  # noqa: BLE001  語言模組缺席時維持中文
 
 import os
 import sys
+import contextlib
 import json
 import time
 import hmac
@@ -55,10 +56,11 @@ class DevicePairingManager:
             except Exception:
                 pass
 
-        # 隨機產生 8 碼指紋並保存虛擬公鑰
-        fp = hashlib.sha256(f"dev_{time.time()}_{os.getpid()}".encode()).hexdigest()[:8].upper()
-        pub_key.write_text(f"ED25519_PUB_{fp}\n", encoding="utf-8")
-        return fp
+        # 隨機產生並保存身分檔；回傳值與之後重新載入時相同（皆為身分檔內容的雜湊），避免同一設備出現兩個指紋
+        seed = hashlib.sha256(f"dev_{time.time()}_{os.getpid()}".encode()).hexdigest()[:8].upper()
+        content = f"ED25519_PUB_{seed}"
+        pub_key.write_text(content + "\n", encoding="utf-8")
+        return hashlib.sha256(content.encode()).hexdigest()[:8].upper()
 
     @staticmethod
     def calculate_sas(fingerprint_a: str, fingerprint_b: str, salt: str = "agent_mesh_sas_v1") -> str:
@@ -84,6 +86,39 @@ class DevicePairingManager:
         except Exception:
             return {}
 
+    @contextlib.contextmanager
+    def _locked(self, timeout: float = 2.0):
+        """信任清單跨程序鎖；逾時仍繼續（避免死結），由原子取代保證檔案完整。"""
+        lock = self.security_root / "trusted_devices.lock"
+        acquired = False
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                os.close(fd)
+                acquired = True
+                break
+            except FileExistsError:
+                try:
+                    if time.time() - lock.stat().st_mtime > 30:
+                        lock.unlink()
+                        continue
+                except OSError:
+                    pass
+                if time.monotonic() > deadline:
+                    break
+                time.sleep(0.05)
+            except OSError:
+                break
+        try:
+            yield
+        finally:
+            if acquired:
+                try:
+                    lock.unlink()
+                except OSError:
+                    pass
+
     def save_trusted_devices(self, data: Mapping[str, Any]):
         """安全寫入白名單檔案 (chmod 600)"""
         tmp = self.whitelist_file.with_suffix(".tmp")
@@ -104,60 +139,111 @@ class DevicePairingManager:
 
     def approve_device(self, fingerprint: str, device_name: str, ip: str = "", scopes: Optional[list[str]] = None) -> dict[str, Any]:
         """核准並記錄新設備至白名單"""
-        fp = fingerprint.upper()
-        devices = self.load_trusted_devices()
+        with self._locked():
+            fp = fingerprint.upper()
+            devices = self.load_trusted_devices()
         
-        effective_ip = ip
-        if not effective_ip and fp in devices:
-            effective_ip = devices[fp].get("ip", "")
+            effective_ip = ip
+            if not effective_ip and fp in devices:
+                effective_ip = devices[fp].get("ip", "")
 
-        record = {
+            record = {
+                "fingerprint": fp,
+                "device_name": device_name,
+                "ip": effective_ip,
+                "status": "approved",
+                "approved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "scopes": scopes or ["memory", "skills", "sessions"]
+            }
+            devices[fp] = record
+            self.save_trusted_devices(devices)
+            print(tr(f"🛡️ [Security] 設備 [{device_name}] ({fp}) 已成功核准並列入受信白名單！", f"🛡️ [Security] Device [{device_name}] ({fp}) approved and added to the trusted list"))
+            return record
+
+    def auto_trust_key_holder(self, fingerprint: str, ip: str = "", group: str = "") -> bool:
+        """已以群組金鑰通過 HMAC 驗證的設備自動列為受信（有金鑰即群組成員）。
+
+        明確撤銷（status=revoked）的設備不會被自動恢復；環境變數 MEMORY_MCP_AUTO_TRUST=0 可停用。
+        回傳是否新增了信任紀錄。
+        """
+        if os.environ.get("MEMORY_MCP_AUTO_TRUST", "1").strip() == "0":
+            return False
+        fp = fingerprint.upper()
+        if not fp or fp == self.local_fingerprint:
+            return False
+        lock = self.security_root / "trusted_devices.lock"
+        try:
+            fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+        except FileExistsError:
+            try:
+                if time.time() - lock.stat().st_mtime > 30:
+                    lock.unlink()
+            except OSError:
+                pass
+            return False  # 他人正在修改信任清單；下次探索再試
+        try:
+            return self._auto_trust_locked(fp, ip, group)
+        finally:
+            try:
+                lock.unlink()
+            except OSError:
+                pass
+
+    def _auto_trust_locked(self, fp: str, ip: str, group: str) -> bool:
+        devices = self.load_trusted_devices()
+        if fp in devices:
+            return False
+        devices[fp] = {
             "fingerprint": fp,
-            "device_name": device_name,
-            "ip": effective_ip,
+            "device_name": f"Peer_{fp}",
+            "ip": ip,
             "status": "approved",
             "approved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "scopes": scopes or ["memory", "skills", "sessions"]
+            "approved_by": "group_key",
+            "group": group,
+            "scopes": ["memory", "skills", "sessions"],
         }
-        devices[fp] = record
         self.save_trusted_devices(devices)
-        print(tr(f"🛡️ [Security] 設備 [{device_name}] ({fp}) 已成功核准並列入受信白名單！", f"🛡️ [Security] Device [{device_name}] ({fp}) approved and added to the trusted list"))
-        return record
+        return True
 
     def update_device_ip(self, fingerprint: str, ip: str) -> bool:
         """更新受信設備的最新 LAN IP 位址"""
-        if not ip:
+        with self._locked():
+            if not ip:
+                return False
+            fp = fingerprint.upper()
+            devices = self.load_trusted_devices()
+            if fp in devices and devices[fp].get("status") == "approved":
+                if devices[fp].get("ip") != ip:
+                    devices[fp]["ip"] = ip
+                    devices[fp]["last_seen"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                    self.save_trusted_devices(devices)
+                    return True
             return False
-        fp = fingerprint.upper()
-        devices = self.load_trusted_devices()
-        if fp in devices and devices[fp].get("status") == "approved":
-            if devices[fp].get("ip") != ip:
-                devices[fp]["ip"] = ip
-                devices[fp]["last_seen"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                self.save_trusted_devices(devices)
-                return True
-        return False
 
     def revoke_device(self, fingerprint: str) -> bool:
         """撤銷設備存取權限"""
-        fp = fingerprint.upper()
-        devices = self.load_trusted_devices()
-        if fp in devices:
-            devices[fp]["status"] = "revoked"
-            devices[fp]["revoked_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            self.save_trusted_devices(devices)
-            print(tr(f"🚫 [Security] 設備指紋 [{fp}] 權限已被撤銷！", f"🚫 [Security] Device [{fp}] has been revoked"))
-            return True
-        return False
+        with self._locked():
+            fp = fingerprint.upper()
+            devices = self.load_trusted_devices()
+            if fp in devices:
+                devices[fp]["status"] = "revoked"
+                devices[fp]["revoked_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                self.save_trusted_devices(devices)
+                print(tr(f"🚫 [Security] 設備指紋 [{fp}] 權限已被撤銷！", f"🚫 [Security] Device [{fp}] has been revoked"))
+                return True
+            return False
 
     def remove_device(self, fingerprint: str) -> bool:
         """徹底自白名單中刪除設備紀錄"""
-        fp = fingerprint.upper()
-        devices = self.load_trusted_devices()
-        if fp in devices:
-            del devices[fp]
-            self.save_trusted_devices(devices)
-            print(tr(f"🗑️ [Security] 設備指紋 [{fp}] 已自白名單中徹底刪除！", f"🗑️ [Security] Device [{fp}] has been removed from the trusted list"))
-            return True
-        return False
+        with self._locked():
+            fp = fingerprint.upper()
+            devices = self.load_trusted_devices()
+            if fp in devices:
+                del devices[fp]
+                self.save_trusted_devices(devices)
+                print(tr(f"🗑️ [Security] 設備指紋 [{fp}] 已自白名單中徹底刪除！", f"🗑️ [Security] Device [{fp}] has been removed from the trusted list"))
+                return True
+            return False
 

@@ -1084,15 +1084,15 @@ class TestDualNodeSingleSidedP2PSync(unittest.TestCase):
                 p1 = json.loads(h1["result"]["content"][0]["text"])
                 self.assertTrue(p1["ok"])
                 self.assertEqual(p1["present"], ["progress.md"])
-                self.assertEqual(sorted(p1["missing"]), ["feature_list.json", "init.py", "init.sh"])
+                self.assertEqual(sorted(p1["missing"]), ["docs/handoff.md", "feature_list.json", "init.py", "init.sh"])
                 self.assertTrue(p1["has_project_agentignore"])
 
                 # 2. project_scaffold creates ONLY missing files and preserves existing progress.md
                 sc = call_tool(2, "project_scaffold", {"project_root": str(proj)})
                 p_sc = json.loads(sc["result"]["content"][0]["text"])
                 self.assertTrue(p_sc["ok"])
-                self.assertEqual(sorted(p_sc["created"]), ["feature_list.json", "init.py", "init.sh"])
-                self.assertFalse(p_sc["gitignore_updated"])
+                self.assertEqual(sorted(p_sc["created"]), ["docs/handoff.md", "feature_list.json", "init.py", "init.sh"])
+                self.assertTrue(p_sc["gitignore_updated"])
                 self.assertFalse((proj / ".herdr").exists())
                 self.assertEqual(p_sc["existing"], ["progress.md"])
                 self.assertEqual((proj / "progress.md").read_text(encoding="utf-8"), "# Custom Progress\nkeep me\n")

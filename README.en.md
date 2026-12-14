@@ -12,175 +12,206 @@
 
 **One local memory shared by all your AI coding assistants, synced peer-to-peer and encrypted across your own computers.**
 
-memory-mcp-proxy is a local [MCP](https://modelcontextprotocol.io/) server. Claude Code, Codex, Antigravity and other assistants connect to it to read and write memory, and it syncs that memory directly between your devices — no cloud in between.
+memory-mcp-proxy is a local [MCP](https://modelcontextprotocol.io/) server. Claude Code, Codex, Antigravity, and other assistants connect to it to read and write memory, and it syncs that memory directly between your devices — no cloud in between.
 
 - Platforms: macOS, Windows, Linux
 - Requirements: Python 3.11+; [uv](https://docs.astral.sh/uv/) recommended
 
-> The installer and service messages (sync progress, write receipts, etc.) follow your system language (English or Traditional Chinese); force the installer with `--lang en` / `--lang zh-TW`, or the service with the `MEMORY_MCP_LANG` environment variable. Developer docs (AGENTS.md, CONTRIBUTING.md) are in Traditional Chinese.
-
 ![Architecture](assets/architecture.en.svg)
-
 
 ## Features
 
-- **Shared memory**: local SQLite full-text search; likely secrets and paths protected by `.agentignore` are blocked before anything is written.
-- **Multi-device sync**: devices in the same group discover each other on the LAN, transfer with AES-GCM encryption, and use three-way merge. On conflict, a copy is kept rather than overwritten.
-- **Security**: accepts local connections only and requires a token; a new device is trusted only after you manually verify its fingerprint.
-- **Guided installer**: preview by default; backs up and writes a restore script before applying, and rolls back automatically on failure. Configures the MCP connection for each AI assistant.
-- **Remote Hindsight (optional)**: can also forward to a remote memory server.
+- **Shared memory**: local SQLite full-text search; likely secrets and content protected by `.agentignore` are blocked before anything is written.
+- **Multi-device sync**: create or join a group with the `nmem` menu. Devices on the same LAN holding the same group key trust each other automatically, sync with AES-GCM encryption, and keep a copy on conflict instead of overwriting.
+- **Shared skills and rules**: all AI assistants share `~/.agents/skills` and `~/.agents/AGENTS.md`.
+- **Guided installer**: previews by default, backs up and writes a restore script before applying, and rolls back automatically on failure; configures MCP connections for each AI assistant; supports full uninstall.
+- **Remote Hindsight (optional)**: connect to a self-hosted or cloud [Hindsight](https://github.com/hindsightai/hindsight) memory service; works completely without it.
 
 ## Install
 
 1. Download `memory-installer-<version>.zip` from [Releases](../../releases) and unzip it.
 2. In the unzipped folder, preview first, then add `--apply` once you're happy:
 
-   macOS / Linux:
-   ```sh
-   ./install.sh auto            # preview
-   ./install.sh auto --apply    # apply
-   ```
+| | macOS / Linux | Windows (PowerShell) |
+|---|---|---|
+| Preview | `./install.sh auto` | `.\install.ps1 auto` |
+| Apply | `./install.sh auto --apply` | `.\install.ps1 auto --apply` |
+| Check status | `./install.sh status` | `.\install.ps1 status` |
 
-   Windows (PowerShell):
-   ```powershell
-   .\install.ps1 auto
-   .\install.ps1 auto --apply
-   ```
+3. Restart your AI assistants to start using it.
 
-3. Restart your AI assistants. Check the service with `./install.sh status`.
+- `auto` automatically detects whether to perform a fresh install, upgrade, update, or repair.
+- After installation, the **`nmem`** command is created (interactive menu; see "Multi-device sync" below). `nmem` is placed in `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows), which `uv` usually adds to `PATH`; if `nmem` is not found, add that folder to your `PATH`.
+- Installer and service messages follow your system language (English or Traditional Chinese); force the installer with `--lang zh-TW` or `--lang en`, or the service with the `MEMORY_MCP_LANG` environment variable.
+- Fresh installs create a default `~/.agents/AGENTS.md` (existing files are left untouched).
 
-`auto` decides whether this is a new install, upgrade, update or repair. A new install also offers to create a default `~/.agents/AGENTS.md` (an existing file is never touched).
+**Data location**: code, memory, and settings live in `~/.agents/` (`%USERPROFILE%\.agents\` on Windows). The service name is `com.agents.memory-mcp-proxy` (macOS LaunchAgent, Linux systemd user service) or `AgentsMemoryMcpProxy` (Windows Scheduled Task).
 
-### Where things live
+**Restore a previous install**: every apply creates `~/.agents/backups/installer-<version>-<timestamp>/`. Run `restore.sh` (`restore.ps1` on Windows) inside it.
 
-All code, memory and settings live in `~/.agents/` (`%USERPROFILE%\.agents\` on Windows). The service runs as a macOS LaunchAgent, a Windows scheduled task or a Linux systemd user service, named `com.agents.memory-mcp-proxy` (Windows: `AgentsMemoryMcpProxy`).
+## Multi-device sync (nmem)
 
-### Restore
+Run `nmem` in your terminal and pick an option by number:
 
-Every apply leaves a backup in `~/.agents/backups/installer-<version>-<time>/`. Run the `restore.sh` inside it (`restore.ps1` on Windows) to roll back.
+```
+ memory-mcp-proxy 1.4.0
+  Service: running  Version: 1.4.0
+  Sync groups: home
+  Devices:
+    - 1A2B3C4D  this device
+    - 5E6F7A8B  Peer_5E6F7A8B  192.168.x.x  trusted
 
-## Connect a remote Hindsight (optional)
-
-[Hindsight](https://github.com/hindsightai/hindsight) is a separate open-source (MIT) agent memory server you can self-host (Docker) or use as a cloud service. **Skip this section if you don't need it** — memory-mcp-proxy works fully in local-only mode. When enabled, memory is also written to Hindsight; while offline it is queued and sent once the connection returns. This installer only configures the connection; it does not install Hindsight itself.
-
-```sh
-./install.sh hindsight --hindsight-action setup --apply
+ 1) Status and devices
+ 2) Create a sync group
+ 3) Join a sync group (or update its key)
+ 4) Remove a device
+ 5) Leave a sync group
+ 6) Update / repair the install
+ 7) Uninstall
+ 0) Exit
 ```
 
-Follow the prompts for endpoint, bank and authentication; secrets are never echoed. To go back to local-only: `--hindsight-action disable --apply`.
+**First device**: choose `2 Create a sync group` → enter a group name (e.g. `home`) → a key is displayed; write it down or save it in a password manager (it is shown only once).
 
-## Install and maintain through your AI assistant
+**Every other device** (2nd, 3rd, 4th…): choose `3 Join a sync group` → enter the same group name → paste the key (hidden while typing). Once done, devices on the same LAN holding this key **automatically trust each other and start syncing**, with no per-device approval needed.
 
-Besides running commands yourself, you can ask an AI assistant to do it. Assistants only preview first; **anything that writes (`--apply`) is confirmed with you**.
+**Remove a device**: choose `4 Remove a device` → select the device from the list → confirm. The removed device is revoked and the group rotates to a new key; on your other devices, choose `3` and paste the new key to update. Without the new key, the removed device can no longer sync.
 
-**First install**: paste this to any AI assistant (Claude Code, Codex, Gemini CLI or Antigravity):
+**Leave a group**: choose `5`. Your local key is backed up before removal, and the device stops syncing with that group.
+
+**Notes**
+
+- The group key is membership: any device holding it is a member. Guard it like a password and never paste it into chat or hand it to an AI assistant (paste it yourself at the prompt when joining).
+- Devices must be on the same LAN with UDP 49200 and TCP 49201 reachable between them.
+- Tell your AI assistant `"Sync memory" /「記憶同步」` to trigger an immediate sync.
+
+## Uninstall
+
+Run `nmem` and choose `7 Uninstall` (easiest), or run from the unzipped installer folder:
+
+| | macOS / Linux | Windows (PowerShell) |
+|---|---|---|
+| Preview | `./install.sh uninstall` | `.\install.ps1 uninstall` |
+| Uninstall | `./install.sh uninstall --apply` | `.\install.ps1 uninstall --apply` |
+| Uninstall and delete all data | `./install.sh uninstall --apply --purge` | `.\install.ps1 uninstall --apply --purge` |
+
+Uninstalling will:
+
+- Stop and remove the background service.
+- Remove the `@~/.agents/AGENTS.md` import block added during installation from `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, and `~/.gemini/GEMINI.md` (your own content is preserved).
+- Remove the `memory-mcp-proxy` MCP connection from each assistant's config (Claude Code, Codex, Gemini CLI, Antigravity).
+- Remove the `nmem` and `memory-installer` commands.
+- Memory data, keys, skills, and `~/.agents/AGENTS.md` are **kept by default**; only `--purge` (or typing `DELETE` in the menu) archives `~/.agents` as a backup and deletes it.
+
+All modified or deleted files are backed up first to `.memory-mcp-proxy-uninstall-<timestamp>/` in your home directory. Run `restore_uninstall.py` inside it to restore the files, then re-run the installer to bring the service back.
+
+## Connect remote Hindsight (optional)
+
+[Hindsight](https://github.com/hindsightai/hindsight) is another open-source (MIT) AI agent memory service you can self-host (Docker) or use in the cloud. **Skip this section if you don't need it**; when enabled, memory is also written to Hindsight, queued when offline, and flushed once reconnected. This installer only configures the connection and does not install Hindsight itself.
+
+| | macOS / Linux | Windows (PowerShell) |
+|---|---|---|
+| Guided setup | `./install.sh hindsight --hindsight-action setup --apply` | `.\install.ps1 hindsight --hindsight-action setup --apply` |
+| Check status | `./install.sh hindsight --hindsight-action status` | `.\install.ps1 hindsight --hindsight-action status` |
+| Switch to local-only | `./install.sh hindsight --hindsight-action disable --apply` | `.\install.ps1 hindsight --hindsight-action disable --apply` |
+
+Follow the prompts to enter the endpoint, bank, and auth method; keys are hidden on screen.
+
+## Shared skills
+
+`~/.agents/skills` is the shared skills folder for all AI assistants and syncs to your other devices along with your memory.
+
+- The default `AGENTS.md` tells each assistant to also look in `~/.agents/skills` when it needs a skill, and to install new skills there by default so other assistants inherit them automatically.
+- Assistants ask before installing, and skip if a skill with the same name already exists.
+- Each assistant's own skills folder is left untouched.
+
+## Install and maintain via an AI assistant
+
+**First-time install**: paste this prompt into any AI assistant (Claude Code, Codex, Gemini CLI, or Antigravity):
 
 > Install memory-mcp-proxy for me following the README at https://github.com/neostation/memory-mcp-proxy: download the latest Release bundle and verify SHA256SUMS, run `auto` as a preview and explain the changes, and only add `--apply` after I confirm.
 
-**Maintain by voice after installing**: run these two commands and assistants will understand the maintenance phrases:
+**Voice/chat maintenance after install**: run these two commands first so your assistant recognizes the maintenance phrases.
 
-```sh
-./install.sh shim --apply      # create the memory-installer shortcut
-./install.sh trigger --apply   # add the maintenance trigger block to ~/.agents/AGENTS.md
-```
+| | macOS / Linux | Windows (PowerShell) |
+|---|---|---|
+| Create `memory-installer` command | `./install.sh shim --apply` | `.\install.ps1 shim --apply` |
+| Add maintenance trigger block | `./install.sh trigger --apply` | `.\install.ps1 trigger --apply` |
+| Remove trigger block | `./install.sh trigger --remove --apply` | `.\install.ps1 trigger --remove --apply` |
 
-| Say | What the assistant does |
+| Say to your assistant | What the assistant does |
 |---|---|
-| "memory install status" /「記憶安裝狀態」 | Show the current install status (runs directly) |
-| "install memory" /「記憶安裝」 | Preview a new install; applies only after you confirm |
-| "upgrade memory" /「記憶升級」 | Preview an upgrade or update; applies only after you confirm |
-| "repair memory" /「記憶修復」 | Preview repairing each assistant's connection; applies only after you confirm |
+| `"memory install status" /「記憶安裝狀態」` | Check install status (runs directly) |
+| `"install memory" /「記憶安裝」` | Preview fresh install; applies only after you confirm |
+| `"upgrade memory" /「記憶升級」` | Preview upgrade or update; applies only after you confirm |
+| `"repair memory" /「記憶修復」` | Preview repair of assistant connections; applies only after you confirm |
 
-The trigger block only pre-authorizes previews and status checks; every write or service change needs your explicit approval each time. To remove it: `./install.sh trigger --remove --apply`.
+Assistants only preview first; **any write or service change requires your explicit confirmation every time**. For multi-device sync (creating, joining, or removing devices), use `nmem` directly instead of an AI assistant so keys never enter chat history.
 
-## Per-assistant setup
+## Per-assistant configuration
 
-The installer detects and configures the assistants you have; to limit it, add `--clients claude,codex`. Each assistant gets two things: an **MCP connection** (so it can call this service's tools) and a **managed block in its global instructions file that imports `~/.agents/AGENTS.md`** (so it follows the shared rules). The managed block is marked `<!-- BEGIN MEMORY_MCP_POLICY_IMPORT -->`; your own content is left untouched.
+The installer auto-detects and configures installed assistants; pass `--clients claude,codex` to target specific ones. Each assistant gets two things: an **MCP connection**, and a **managed block referencing `~/.agents/AGENTS.md`** in its global rules file (marked with `<!-- BEGIN MEMORY_MCP_POLICY_IMPORT -->`; your existing content is untouched, and the block is removed on uninstall).
 
 ### Claude Code
 
 | Item | Location |
 |---|---|
 | MCP connection | Written to `~/.claude.json` via `claude mcp add --scope user` |
-| Global instructions | `~/.claude/CLAUDE.md` |
-| Skills | `~/.claude/skills` |
+| Global rules | `~/.claude/CLAUDE.md` |
+| Own skills | `~/.claude/skills` |
 
-- Requires a working `claude` command; without it, `~/.claude.json` is not edited directly and the result says manual wiring is needed.
-- Check: run `/mcp` in Claude Code and look for `memory-mcp-proxy`.
+- Requires the `claude` CLI on `PATH`; if not found, `~/.claude.json` is not edited directly and the install summary marks it as needing manual wiring.
+- Verify: run `/mcp` in Claude Code and check that `memory-mcp-proxy` is listed.
 
 ### Codex
 
 | Item | Location |
 |---|---|
 | MCP connection | `[mcp_servers.memory_mcp_proxy]` in `~/.codex/config.toml` |
-| Global instructions | `~/.codex/AGENTS.md` |
-| Skills | `~/.codex/skills` |
+| Global rules | `~/.codex/AGENTS.md` |
+| Own skills | `~/.codex/skills` |
 
-- If `config.toml` can't be parsed safely it is skipped rather than force-edited.
-- Check: run `/mcp` in Codex and look for `memory_mcp_proxy`.
+- Skips `config.toml` without forcing edits if its format cannot be parsed safely.
+- Verify: run `/mcp` in Codex and check that `memory-mcp-proxy` is listed.
 
 ### Gemini CLI
 
 | Item | Location |
 |---|---|
 | MCP connection | `mcpServers` in `~/.gemini/settings.json` |
-| Global instructions | `~/.gemini/GEMINI.md` |
-| Skills | `~/.gemini/skills` |
+| Global rules | `~/.gemini/GEMINI.md` |
+| Own skills | `~/.gemini/skills` |
 
-- Check: run `/mcp` in Gemini CLI.
+- Verify: run `/mcp` in Gemini CLI.
 
 ### Antigravity
 
 | Item | Location |
 |---|---|
-| MCP connection | `~/.gemini/config/mcp_config.json` (older location: `~/.gemini/antigravity/mcp_config.json`) |
-| Global instructions | Shares `~/.gemini/GEMINI.md` with Gemini CLI |
-| Skills | `~/.gemini/antigravity/skills` (Antigravity's built-in skills are managed by Antigravity; `skills` mode skips them by default) |
+| MCP connection | `~/.gemini/config/mcp_config.json` (legacy path `~/.gemini/antigravity/mcp_config.json`) |
+| Global rules | Shared `~/.gemini/GEMINI.md` with Gemini CLI |
+| Own skills | `~/.gemini/antigravity/skills` |
 
-- Check: `memory-mcp-proxy` should appear in Antigravity's MCP server settings.
+- Verify: check Antigravity's MCP server settings for `memory-mcp-proxy`.
 
-**Restart each assistant** after setup so the new MCP connection and instructions take effect.
+After configuring, **restart your assistants** for the new MCP connections and rules to take effect.
 
-## Sync across devices
+## Project scaffold (`project_health` / `project_scaffold`)
 
-1. On the first device, generate a group key: `./install.sh pair --generate-key --group <group> --apply`
-2. Copy `~/.agents/conf/<group>.key` to your other devices by an offline or otherwise trusted method (never through chat), and import it there: `./install.sh pair --key-file <key file> --apply`
-3. On each device, run `./install.sh pair --group <group> --interactive --apply`, enter the peer's fingerprint, compare the SAS code, and approve.
-4. Say "Sync memory" to your AI assistant (or call `memory_sync`) to confirm.
-
-Devices must reach each other on UDP 49200 and TCP 49201.
-
-## Sharing skills
-
-Each AI assistant keeps its own skills folder (e.g. `~/.claude/skills`, `~/.codex/skills`, `~/.gemini/antigravity/skills`) and can also use the skills in the shared `~/.agents/skills`. A shared skill is installed once, works in every assistant, and syncs to your other devices. The shared folder starts empty on a new install.
-
-```sh
-./install.sh skills --link                         # preview: which shared-skill links would be added to each assistant
-./install.sh skills --link --apply                 # apply: add a link to each shared skill in every assistant's folder
-./install.sh skills --share my-skill --from claude --apply   # share Claude's my-skill (the original becomes a link)
-```
-
-- An assistant's own skills are never moved or deleted; no link is added where a skill with the same name exists, and differing ones are listed for you to resolve.
-- Skills folders managed by the assistant itself (e.g. Antigravity's built-in Google Cloud skills, which contain a hidden manifest file) are skipped by default; add `--include-managed` if you really want to.
-- When new shared skills arrive from another device, run `skills --link --apply` again to make them appear in each assistant.
-- Every apply leaves `restore_skills.py` in `~/.agents/backups/skills-<time>/`; run it to restore.
-- The default `AGENTS.md` tells assistants to check both places for an existing skill before installing a new one, and to ask whether to install it shared or for the current assistant only, so nothing is installed twice.
-
-## Project scaffold (project_health / project_scaffold)
-
-Gives AI assistants the same starting point in every new project: a progress log, a feature list, and a quick check script. No hooks are installed in any assistant; the MCP tools handle it.
+Gives every new project a consistent starting point and lets different AI assistants hand off work to each other. No hooks need to be installed in any assistant — the MCP tools handle it directly.
 
 | File | Purpose |
 |---|---|
-| `progress.md` | Progress log: what was done and what's next, so another assistant or device can pick up |
-| `feature_list.json` | Feature/task list (starts as `{"features": []}`) |
-| `init.sh`, `init.py` | Check that the scaffold files are present (`./init.sh` or `python3 init.py`) |
+| `docs/handoff.md` | **Handoff file**: current owner, goal, status, related files, completed work, and next steps; the next assistant reads it first and updates it before finishing (added to `.gitignore` by default) |
+| `progress.md` | Progress log |
+| `feature_list.json` | Feature / task list (initialized as `{"features": []}`) |
+| `init.sh`, `init.py` | Check that scaffold files are complete (`./init.sh` or `python3 init.py`) |
 
 **How to use**
 
-- Ask your AI assistant to "check the project scaffold" or "create the project scaffold".
-- With the default `AGENTS.md`, assistants check and create it automatically before coding in a new project that lacks these files.
-- Or call the tools directly:
+- Tell your AI assistant `"check the project scaffold"` or `"create the project scaffold"` (Chinese:「檢查專案骨架」、「建立專案骨架」).
+- With the default `AGENTS.md`, assistants automatically check and create these files before writing code in a new project that lacks them.
+- You can also pass tool arguments directly:
 
 ```json
 {"name": "project_health",   "arguments": {"project_root": "/path/to/project"}}
@@ -189,49 +220,49 @@ Gives AI assistants the same starting point in every new project: a progress log
 
 **Behavior and safety**
 
-- `project_health` is read-only: it reports present and missing files and the number of global and project `.agentignore` rules.
+- `project_health` is read-only: it reports present and missing files, plus the number of `.agentignore` rules.
 - `project_scaffold` **only creates missing files and never overwrites existing ones**; `dry_run: true` previews only.
-- `project_root` must be an existing folder; symlinks are refused.
-- These files are local working state; add them to your project's `.gitignore` if you don't want to commit them.
-- When several AI assistants work in parallel (e.g. in Herdr), pass `"herdr": true` to also create the handoff file `docs/handoff.md` and add only that file to `.gitignore`. Don't use it for a single assistant.
+- `project_root` must be an existing directory; symlinks are rejected.
+- In multi-agent environments like Herdr, pass `"herdr": true` to use the Herdr handoff template.
 
-## Phrases your assistant understands
+## Common phrases
 
-The default `AGENTS.md` teaches your AI assistants these phrases (English or Chinese), with no extra confirmation:
+The default `AGENTS.md` teaches AI assistants these phrases (in English or Chinese) without extra confirmation:
 
-| Say | Action |
+| Phrase | Action |
 |---|---|
-| "Remember: …" /「記住：…」 | Save to memory |
-| "Recall: …" /「查記憶：…」 | Search memory |
-| "Sync memory" /「記憶同步」 | Sync with your other devices now |
+| `"Remember: …" /「記住：…」` | Write to memory |
+| `"Recall: …" /「查記憶：…」` | Search memory |
+| `"Sync memory" /「記憶同步」` | Sync with other devices immediately |
 
 ## MCP tools
 
 | Tool | Purpose |
 |---|---|
 | `memory_retain` / `memory_recall` / `memory_reflect` | Write, search, and summarize memory |
-| `memory_sync` / `memory_sync_status` | Sync now, check progress |
+| `memory_sync` / `memory_sync_status` | Sync immediately, check progress |
 | `memory_status` | Health and sync diagnostics |
-| `agentignore_check` | Check whether a path is protected |
-| `project_health` / `project_scaffold` | Check and create a project skeleton |
+| `agentignore_check` | Check if a path is protected |
+| `project_health` / `project_scaffold` | Check and create project scaffold |
 
-Endpoint: `http://127.0.0.1:49210/mcp`
+Server URL: `http://127.0.0.1:49210/mcp`
 
-## Security & privacy
+## Security and privacy
 
-- Local connections only, token required. Memory never leaves your devices unless you enable Hindsight.
-- Likely secrets and `.agentignore`-protected content are blocked before writing; local keys, tokens and path settings are never synced.
-- To report a vulnerability, see [SECURITY.md](SECURITY.md).
+- Accepts local connections only and requires a token; memory is never uploaded to any cloud (unless you enable Hindsight yourself).
+- Inter-device sync is encrypted and authenticated with the group key using AES-GCM; devices without the key cannot join, decrypt, or impersonate a member.
+- Likely secrets and content protected by `.agentignore` are blocked before writing; local keys, tokens, and path settings are never synced.
+- See [SECURITY.md](SECURITY.md) for vulnerability reporting.
 
 ## Development
 
-Development setup, tests and conventions (including running several AI agents in parallel) are in [AGENTS.md](AGENTS.md); how to contribute is in [CONTRIBUTING.md](CONTRIBUTING.md). Both are in Traditional Chinese.
+See [AGENTS.md](AGENTS.md) for the dev environment, tests, and guidelines (including parallel multi-agent development), and [CONTRIBUTING.md](CONTRIBUTING.md) for how to contribute.
 
-## Dependencies & acknowledgements
+## Dependencies and acknowledgements
 
-- [cryptography](https://github.com/pyca/cryptography) (Apache-2.0 / BSD): device-to-device encryption; fetched by uv at install time, not redistributed here.
-- [Model Context Protocol](https://modelcontextprotocol.io/): the protocol between AI assistants and this service.
-- [Hindsight](https://github.com/hindsightai/hindsight) (MIT): optional remote memory server.
+- [cryptography](https://github.com/pyca/cryptography) (Apache-2.0 / BSD): inter-device encryption, fetched by `uv` at install time and not distributed with this repo.
+- [Model Context Protocol](https://modelcontextprotocol.io/): protocol between AI assistants and this server.
+- [Hindsight](https://github.com/hindsightai/hindsight) (MIT): optional remote memory service.
 
 ## License
 
