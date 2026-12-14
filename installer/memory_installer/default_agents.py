@@ -109,6 +109,7 @@ Every subagent developer instruction defines a YAML `SOUL_PROFILE` block (`soul_
 ## 6. Skills & Change Control
 
 - [SKILL_DIR] Official and customized skills directory: `~/.agents/skills`.
+- [SKILL_INSTALL] Before installing any new skill: (1) check both `~/.agents/skills` and your own native skills directory (e.g. `~/.claude/skills`, `~/.codex/skills`, `~/.gemini/antigravity/skills`) for a skill with the same name; if one exists, ask the user whether to update it in place or skip, and never create a second copy. (2) If it does not exist, ask the user whether to install it into the shared `~/.agents/skills` (available to every agent and synced to the user's other devices) or only for the current agent. Never install the same skill in both places. If your native skills directory is not linked to `~/.agents/skills`, tell the user that shared skills are only visible after running the installer's `skills --link`.
 - [SKILL_CHECK] Before install: verify source, trust, scan contents, and review permissions. Reject unknown remote execution and verify `.agentignore` compliance.
 - [CHANGE_CTRL] Before global or live system changes: timestamped backup -> executable restore script -> apply atomically -> verify -> report rollback procedure.
 

@@ -1,6 +1,13 @@
 # Changelog
 
-## 未發行
+## 1.3.1 (2026-12-14)
+
+### 新增
+- 安裝引導中英雙語：依系統語言自動判斷（macOS／Windows 以介面語言為準，Linux 依 LC_ALL／LANG），`--lang zh-TW|en` 可指定。
+- `skills` 模式：盤點 Claude Code、Codex、Gemini、Antigravity 的 skills 目錄，獨有的收進共用 `~/.agents/skills`，同名相同略過、同名不同列為衝突不處理；`--link` 會把助理目錄換成連到共用目錄的捷徑（先備份，附 `restore_skills.py`）。新安裝時詢問一次（預設否）。
+- 預設 `AGENTS.md` 新增 `[SKILL_INSTALL]` 規則與英文觸發語（Remember／Recall／Sync memory）；安裝觸發區塊加入英文說法。
+
+## 先前未發行項目（已含於 1.3.1）
 
 ### 新增
 - 新安裝提供預設全域 `AGENTS.md`：僅在 `new` 模式且檔案不存在時建立，納入交易可回滾；升級、更新、修復不使用。

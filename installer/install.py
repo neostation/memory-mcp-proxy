@@ -70,9 +70,10 @@ from memory_installer.hindsight import (  # noqa: E402
     setup_hindsight,
 )
 from memory_installer.shim import execute_shim  # noqa: E402
+from memory_installer.skills import BENEFITS_EN, BENEFITS_ZH, execute_skills  # noqa: E402
 from memory_installer.trigger import execute_trigger  # noqa: E402
 
-MODES_WITH_STATUS = VALID_MODES + ("status", "pair", "shim", "trigger", "hindsight")
+MODES_WITH_STATUS = VALID_MODES + ("status", "pair", "shim", "trigger", "hindsight", "skills")
 SERVICE_MODES = frozenset({"new", "upgrade", "update"})
 
 
@@ -166,6 +167,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--strict-permissions", action="store_true", default=False, help=tr("嚴格權限模式：僅在明確指定時收緊含 token 之設定檔權限（預設只警告）", "Strict permissions: tighten permissions of config files holding tokens (default: warn only)"))
     parser.add_argument("--agents-routes", type=str, default=None, help=tr("新安裝預設 AGENTS.md：要保留的預設子代理路由（逗號分隔；預設全部保留；給空字串則不保留）", "Default AGENTS.md for new installs: subagent routes to keep (comma-separated; default all; empty string keeps none)"))
     parser.add_argument("--agents-add-route", action="append", default=[], help=tr("新安裝預設 AGENTS.md：新增自訂路由「名稱: 說明」（可重複）", "Default AGENTS.md for new installs: add a custom route \"name: description\" (repeatable)"))
+    parser.add_argument("--link", action="store_true", help=tr("skills 模式：收進共用目錄後，把助理的 skills 目錄換成連到 ~/.agents/skills 的捷徑（原目錄先備份）", "skills mode: after merging, replace each assistant's skills folder with a link to ~/.agents/skills (original backed up first)"))
     parser.add_argument("--no-default-agents-md", action="store_true", help=tr("新安裝時不建立預設 AGENTS.md", "Do not create a default AGENTS.md on new installs"))
     parser.add_argument("--json", action="store_true", help=tr("以 JSON 格式輸出結果", "Output results as JSON"))
     parser.add_argument("--lang", choices=("zh-TW", "en"), default=None, help=tr("顯示語言（預設依系統語言自動判斷）", "Display language (default: detected from the system)"))
@@ -273,6 +275,15 @@ def run_cli(
             stream=sys.stdout if shim_res.get("ok") else sys.stderr,
         )
         return int(shim_res.get("exit_code", 0 if shim_res.get("ok") else 1))
+
+    if mode == "skills":
+        sel = [c.strip() for c in args.clients.split(",") if c.strip()] if args.clients else None
+        try:
+            sk_res = execute_skills(home_dir=home_dir, agents_home=agents_home, apply=bool(args.apply), link=bool(args.link), clients=sel)
+        except (OSError, PolicyViolationError) as exc:
+            sk_res = {"ok": False, "mode": "skills", "applied": False, "exit_code": 1, "error": str(exc)}
+        emit_json(sk_res, stream=sys.stdout if sk_res.get("ok") else sys.stderr)
+        return int(sk_res.get("exit_code", 0 if sk_res.get("ok") else 1))
 
     if mode == "trigger":
         try:
@@ -436,6 +447,26 @@ def run_cli(
         return 1
     if agents_md_info is not None:
         result["default_agents_md"] = agents_md_info
+    # 新安裝成功後（互動終端機）詢問是否把各助理的 skills 收進共用目錄；預設否
+    if (result.get("ok") and args.apply and plan.get("effective_mode") == "new" and not args.json
+            and stdin_is_interactive()):
+        preview = execute_skills(home_dir=home_dir, agents_home=agents_home, apply=False, link=True)
+        candidates = [a for a in preview.get("agents", []) if a.get("state") == "directory"]
+        if candidates:
+            print(tr(BENEFITS_ZH, BENEFITS_EN), file=sys.stderr)
+            for a in candidates:
+                c = a.get("counts", {})
+                print(tr(f"  - {a['client']}：獨有 {c.get('only_here', 0)}、相同 {c.get('same', 0)}、同名不同 {c.get('different', 0)}",
+                         f"  - {a['client']}: unique {c.get('only_here', 0)}, identical {c.get('same', 0)}, conflicting {c.get('different', 0)}"), file=sys.stderr)
+            try:
+                ans = input(tr("要收進共用目錄並改為連結嗎？[y/N]：", "Move them into the shared folder and link? [y/N]: ")).strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                ans = ""
+            if ans in ("y", "yes"):
+                result["skills"] = execute_skills(home_dir=home_dir, agents_home=agents_home, apply=True, link=True)
+            else:
+                result["skills"] = {"skipped": True, "hint": tr("之後可執行：./install.sh skills --link（先預覽），確認後加 --apply",
+                                                                "Later you can run: ./install.sh skills --link (preview), then add --apply")}
     if result.get("ok") and args.hindsight_policy != "keep":
         if args.hindsight_policy == "enable":
             hs_res = enable_hindsight(agents_home, config_file=args.config_file, apply=bool(args.apply))

@@ -74,6 +74,22 @@ memory-mcp-proxy 是在本機執行的 [MCP](https://modelcontextprotocol.io/) �
 
 設備之間需互通 UDP 49200 與 TCP 49201。
 
+## Skills（技能）共用
+
+`~/.agents/skills` 是所有 AI 助理共用的 skills 目錄，會隨記憶同步到你的其他設備。新安裝時這個目錄是空的；各助理原本的 skills 仍留在各自目錄（例如 `~/.claude/skills`、`~/.codex/skills`、`~/.gemini/antigravity/skills`）。
+
+收進共用目錄的好處：所有助理共用同一份、不用各裝一次；會同步到其他設備；只維護一份，不會出現同一個 skill 的不同版本。
+
+```sh
+./install.sh skills --link            # 預覽：各助理有哪些 skill、哪些已在共用目錄、哪些同名但內容不同
+./install.sh skills --link --apply    # 套用：獨有的複製進共用目錄，再把助理目錄換成連到共用目錄的捷徑
+```
+
+- 兩邊同名且內容相同的會略過；**同名但內容不同的不會自動處理**，該助理目錄也不會改成捷徑，請自行比對後保留一份。
+- 原目錄會先備份到 `~/.agents/backups/skills-<時間>/`，執行其中的 `restore_skills.py` 即可還原。
+- 不加 `--link` 時只複製、不改動助理目錄。新安裝時安裝程式也會詢問一次（預設否）。
+- 預設 `AGENTS.md` 會要求 AI 助理安裝新 skill 前先檢查兩邊是否已有同名 skill，並詢問你要裝到共用目錄還是只給目前的助理，不會重複安裝。
+
 ## 常用說法
 
 預設的 `AGENTS.md` 讓 AI 助理認得下列說法（中英文皆可），不需額外確認：

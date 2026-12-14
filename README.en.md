@@ -77,6 +77,22 @@ Follow the prompts for endpoint, bank and authentication; secrets are never echo
 
 Devices must reach each other on UDP 49200 and TCP 49201.
 
+## Sharing skills
+
+`~/.agents/skills` is the skills folder shared by all your AI assistants, and it syncs to your other devices with your memory. It starts empty on a new install; each assistant's existing skills stay in its own folder (e.g. `~/.claude/skills`, `~/.codex/skills`, `~/.gemini/antigravity/skills`).
+
+Why share: every assistant uses the same skills without installing them separately, they sync to your other devices, and there is only one copy to maintain, so versions never drift apart.
+
+```sh
+./install.sh skills --link            # preview: which skills each assistant has, which are already shared, which conflict
+./install.sh skills --link --apply    # apply: copy unique skills into the shared folder, then link each assistant's folder to it
+```
+
+- Identical skills are skipped. **Skills with the same name but different content are never handled automatically**, and that assistant's folder is not linked; compare them and keep one.
+- The original folder is backed up to `~/.agents/backups/skills-<time>/`; run `restore_skills.py` there to restore.
+- Without `--link`, skills are only copied and assistant folders are left alone. A new install also asks once (default: no).
+- The default `AGENTS.md` tells assistants to check both places for an existing skill before installing a new one, and to ask whether to install it shared or for the current assistant only, so nothing is installed twice.
+
 ## Phrases your assistant understands
 
 The default `AGENTS.md` teaches your AI assistants these phrases (English or Chinese), with no extra confirmation:
