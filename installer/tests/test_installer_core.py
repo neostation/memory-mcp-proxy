@@ -249,7 +249,7 @@ class TestInstallerCore(unittest.TestCase):
             svc_r = _FakeServiceController()
             svc_r.running = True
             env_r = probe_environment(home_dir=h_rep, payload_version="1.3.0", manifest=manifest, health_checker=svc_r.health, uv_finder=lambda _: "/bin/uv")
-            self.assertEqual(env_r["recommended_mode"], "repair")
+            self.assertEqual(env_r["recommended_mode"], "repair", env_r.get("indeterminate_reasons"))
             res_r = execute_apply(build_plan(env_r, payload_root=payload, manifest=manifest), home_dir=h_rep, agents_home=a_rep, payload_root=payload, apply=True, service_runner=svc_r.runner, health_checker=svc_r.health)
             self.assertTrue(res_r["ok"], res_r)
             self.assertEqual(res_r["mode"], "repair")
@@ -302,7 +302,7 @@ class TestInstallerCore(unittest.TestCase):
             (home / ".claude" / "CLAUDE.md").write_text("# Reset Claude\n", encoding="utf-8")
             proxy_before = (agents / "scripts" / "memory_mcp_proxy.py").read_bytes()
             env_r = probe_environment(home_dir=home, payload_version="1.3.0", manifest=manifest, health_checker=svc.health, uv_finder=lambda _: "/bin/uv")
-            self.assertEqual(env_r["recommended_mode"], "repair")
+            self.assertEqual(env_r["recommended_mode"], "repair", env_r.get("indeterminate_reasons"))
             svc.calls.clear()
             res_r = execute_apply(build_plan(env_r, payload_root=payload, manifest=manifest), home_dir=home, agents_home=agents, payload_root=payload, apply=True, service_runner=svc.runner, health_checker=svc.health)
             self.assertTrue(res_r["ok"])
