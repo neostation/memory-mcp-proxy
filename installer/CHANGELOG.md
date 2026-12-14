@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.4 (2026-12-14)
+
+### 修正
+- MCP 工具 `project_scaffold`／`project_health` 的說明改為實際使用的交接檔路徑 `docs/handoff.md`（原為過時的 `.herdr/handoff.md`）。
+
+### 文件
+- README 中英新增「專案骨架」章節。
+
 ## 1.3.3 (2026-12-14)
 
 ### 新增
