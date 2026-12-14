@@ -10,6 +10,12 @@ English: plain-text group key files and host mapping in ~/.agents/conf/*.key.
 
 from __future__ import annotations
 
+try:
+    from memory.i18n import tr
+except Exception:  # noqa: BLE001  語言模組缺席時維持中文
+    def tr(zh: str, en: str) -> str:  # type: ignore[misc]
+        return zh
+
 import hashlib
 import os
 import re
@@ -104,7 +110,7 @@ def create_key_file(
 ) -> Path:
     """建立純文字 .key 檔（預設自動產生高強度隨機 Key，並設為 0600 權限）。"""
     if not _GROUP_NAME_RE.fullmatch(group_name):
-        raise ValueError(f"群組名稱格式無效: {group_name}")
+        raise ValueError(tr(f"群組名稱格式無效: {group_name}", f"Invalid group name: {group_name}"))
     if conf_dir.is_symlink():
         raise RuntimeError(f"refuse symlink conf_dir: {conf_dir}")
     conf_dir.mkdir(parents=True, exist_ok=True)
@@ -114,7 +120,7 @@ def create_key_file(
 
     key_val = (secret_key or secrets.token_urlsafe(24)).strip()
     if not key_val:
-        raise ValueError("secret_key 不可為空")
+        raise ValueError(tr("secret_key 不可為空", "secret_key cannot be empty"))
 
     lines = [
         f"# Agent memory-sync 群組金鑰 ({group_name})",

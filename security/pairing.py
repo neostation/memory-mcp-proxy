@@ -15,6 +15,12 @@ English: zero-trust device identity, 6-digit SAS verification and allowlist.
 
 from __future__ import annotations
 
+try:
+    from memory.i18n import tr
+except Exception:  # noqa: BLE001  語言模組缺席時維持中文
+    def tr(zh: str, en: str) -> str:  # type: ignore[misc]
+        return zh
+
 import os
 import sys
 import json
@@ -115,7 +121,7 @@ class DevicePairingManager:
         }
         devices[fp] = record
         self.save_trusted_devices(devices)
-        print(f"🛡️ [Security] 設備 [{device_name}] ({fp}) 已成功核准並列入受信白名單！")
+        print(tr(f"🛡️ [Security] 設備 [{device_name}] ({fp}) 已成功核准並列入受信白名單！", f"🛡️ [Security] Device [{device_name}] ({fp}) approved and added to the trusted list"))
         return record
 
     def update_device_ip(self, fingerprint: str, ip: str) -> bool:
@@ -140,7 +146,7 @@ class DevicePairingManager:
             devices[fp]["status"] = "revoked"
             devices[fp]["revoked_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             self.save_trusted_devices(devices)
-            print(f"🚫 [Security] 設備指紋 [{fp}] 權限已被撤銷！")
+            print(tr(f"🚫 [Security] 設備指紋 [{fp}] 權限已被撤銷！", f"🚫 [Security] Device [{fp}] has been revoked"))
             return True
         return False
 
@@ -151,7 +157,7 @@ class DevicePairingManager:
         if fp in devices:
             del devices[fp]
             self.save_trusted_devices(devices)
-            print(f"🗑️ [Security] 設備指紋 [{fp}] 已自白名單中徹底刪除！")
+            print(tr(f"🗑️ [Security] 設備指紋 [{fp}] 已自白名單中徹底刪除！", f"🗑️ [Security] Device [{fp}] has been removed from the trusted list"))
             return True
         return False
 

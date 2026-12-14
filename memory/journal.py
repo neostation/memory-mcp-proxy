@@ -12,6 +12,12 @@ English: per-device append-only memory journal (event sourcing).
 
 from __future__ import annotations
 
+try:
+    from memory.i18n import tr
+except Exception:  # noqa: BLE001  語言模組缺席時維持中文
+    def tr(zh: str, en: str) -> str:  # type: ignore[misc]
+        return zh
+
 import errno
 import os
 import sys
@@ -425,6 +431,6 @@ class JournalManager:
                         f.writelines(lines_to_write)
                         f.flush()
         except Exception as e:
-            print(f"⚠️ [JournalManager] 導出 observations 至日誌失敗: {e}")
+            print(tr(f"⚠️ [JournalManager] 導出 observations 至日誌失敗: {e}", f"⚠️ [JournalManager] Failed to export observations to the journal: {e}"))
 
         return exported

@@ -68,6 +68,7 @@ WHITELIST_EXACT_PATHS = frozenset({
     "memory/__init__.py",
     "memory/journal.py",
     "memory/privacy_guard.py",
+    "memory/i18n.py",
     "memory/replay.py",
     "memory/hindsight_client/__init__.py",
     "memory/hindsight_client/common.py",

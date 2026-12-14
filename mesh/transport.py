@@ -15,6 +15,12 @@ English: end-to-end encrypted P2P transport with allowlist verification.
 
 from __future__ import annotations
 
+try:
+    from memory.i18n import tr
+except Exception:  # noqa: BLE001  語言模組缺席時維持中文
+    def tr(zh: str, en: str) -> str:  # type: ignore[misc]
+        return zh
+
 import os
 import sys
 import json
@@ -31,8 +37,8 @@ try:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 except ImportError as exc:
-    print("錯誤：P2P 無法啟動；缺少 cryptography，請在執行環境安裝 cryptography>=42。", file=sys.stderr)
-    raise ImportError("P2P 無法啟動：缺少 cryptography>=42") from exc
+    print(tr("錯誤：P2P 無法啟動；缺少 cryptography，請在執行環境安裝 cryptography>=42。", "Error: P2P cannot start; cryptography is missing. Install cryptography>=42 in the runtime environment."), file=sys.stderr)
+    raise ImportError(tr("P2P 無法啟動：缺少 cryptography>=42", "P2P cannot start: cryptography>=42 is missing")) from exc
 from security.pairing import DevicePairingManager
 
 def _env_setting(name: str, default: str) -> str:
@@ -55,11 +61,11 @@ class SecureTransport:
         self.allow_untimed = _env_setting("MEMORY_MCP_ALLOW_UNTIMED_V2", "0").lower() in ("1", "true", "yes", "on")
         self.send_version = _env_setting("MEMORY_MCP_MESH_SEND_VERSION", "3")
         if self.send_version not in ("2", "3"):
-            raise ValueError("不支援的發送協定版本")
+            raise ValueError(tr("不支援的發送協定版本", "Unsupported send protocol version"))
         try:
             self.replay_window_s = max(1, min(86400, int(_env_setting("MEMORY_MCP_REPLAY_WINDOW_S", "300"))))
         except ValueError as exc:
-            raise ValueError("MEMORY_MCP_REPLAY_WINDOW_S 必須為整數") from exc
+            raise ValueError(tr("MEMORY_MCP_REPLAY_WINDOW_S 必須為整數", "MEMORY_MCP_REPLAY_WINDOW_S must be an integer")) from exc
 
     def derive_session_key(self, peer_fingerprint: str) -> bytes:
         """基於雙方指紋與 Cluster Token 衍生對稱會話密鑰"""
@@ -70,7 +76,7 @@ class SecureTransport:
     def encrypt_payload(self, peer_fingerprint: str, payload: Mapping[str, Any]) -> bytes:
         """以隨機 nonce 與 AES-GCM 傳送第 2 版封包。"""
         if not self.pairing_mgr.is_trusted(peer_fingerprint):
-            raise PermissionError(f"設備 [{peer_fingerprint}] 未在信任白名單中，拒絕建立加密通道！")
+            raise PermissionError(tr(f"設備 [{peer_fingerprint}] 未在信任白名單中，拒絕建立加密通道！", f"Device [{peer_fingerprint}] is not trusted; refusing to open an encrypted channel"))
 
         serialized = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         sender = self.pairing_mgr.local_fingerprint.upper()
@@ -109,12 +115,12 @@ class SecureTransport:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute("CREATE TABLE IF NOT EXISTS replay_policy (name TEXT PRIMARY KEY, value INTEGER NOT NULL)")
             if conn.execute("SELECT value FROM replay_policy WHERE name='untimed_retired'").fetchone():
-                raise ValueError("無時間戳協定已永久停用；不得重新啟用")
+                raise ValueError(tr("無時間戳協定已永久停用；不得重新啟用", "The untimestamped protocol is permanently disabled and cannot be re-enabled"))
             conn.execute("CREATE TABLE IF NOT EXISTS received_nonces (digest BLOB PRIMARY KEY)")
             try:
                 conn.execute("INSERT INTO received_nonces(digest) VALUES (?)", (digest,))
             except sqlite3.IntegrityError as exc:
-                raise ValueError("拒絕重放封包") from exc
+                raise ValueError(tr("拒絕重放封包", "Replayed packet rejected")) from exc
 
     def _record_timed_nonce(self, key: bytes, sender: str, target: str, nonce: bytes, timestamp: int) -> None:
         """在同一交易內以單調水位檢查有效期限、清理過期項目並防重放。"""
@@ -129,7 +135,7 @@ class SecureTransport:
             row = conn.execute("SELECT highwater FROM replay_clock WHERE id = 1").fetchone()
             now = max(int(time.time()), row[0] if row else 0)
             if abs(timestamp - now) > self.replay_window_s:
-                raise ValueError("封包時間超出允許範圍")
+                raise ValueError(tr("封包時間超出允許範圍", "Packet timestamp outside the allowed window"))
             if not self.allow_untimed:
                 # 嚴格模式首次成功處理 v3 時原子退役無時間戳協定，避免清除舊紀錄後再開啟造成重放。
                 conn.execute("INSERT OR IGNORE INTO replay_policy(name, value) VALUES ('untimed_retired', 1)")
@@ -142,7 +148,7 @@ class SecureTransport:
                              # 保留至可設定的最大窗口，避免日後放寬設定後重新接受已清除的封包。
                              (digest, timestamp + 86400))
             except sqlite3.IntegrityError as exc:
-                raise ValueError("拒絕重放封包") from exc
+                raise ValueError(tr("拒絕重放封包", "Replayed packet rejected")) from exc
             conn.commit()
 
     def decrypt_payload(self, raw_bytes: bytes) -> tuple[str, dict[str, Any]]:
@@ -154,27 +160,27 @@ class SecureTransport:
         cipher_hex = envelope.get("cipher")
 
         if target_fp != self.pairing_mgr.local_fingerprint:
-            raise ValueError("封包目標設備指紋不符")
+            raise ValueError(tr("封包目標設備指紋不符", "Packet target fingerprint mismatch"))
 
         if not self.pairing_mgr.is_trusted(sender_fp):
-            raise PermissionError(f"發送端設備 [{sender_fp}] 未在信任白名單中，拒絕解密！")
+            raise PermissionError(tr(f"發送端設備 [{sender_fp}] 未在信任白名單中，拒絕解密！", f"Sender device [{sender_fp}] is not trusted; refusing to decrypt"))
 
         version = envelope.get("version")
         if type(version) is int and version in (2, 3):
             if version == 2 and not self.allow_untimed:
-                raise ValueError("未含時間戳的 v2 封包已停用")
+                raise ValueError(tr("未含時間戳的 v2 封包已停用", "Untimestamped v2 packets are disabled"))
             try:
                 nonce = bytes.fromhex(envelope["nonce"])
                 cipher = bytes.fromhex(cipher_hex)
                 if len(nonce) != 12:
-                    raise ValueError("nonce 長度錯誤")
+                    raise ValueError(tr("nonce 長度錯誤", "Invalid nonce length"))
                 timestamp = envelope.get("timestamp") if version == 3 else None
                 if version == 3 and (type(timestamp) is not int or timestamp < 0):
-                    raise ValueError("封包時間錯誤")
+                    raise ValueError(tr("封包時間錯誤", "Invalid packet timestamp"))
                 key = self._aead_key(sender_fp)
                 plain = AESGCM(key).decrypt(nonce, cipher, self._aad(sender_fp, target_fp, version, timestamp))
             except (KeyError, TypeError, ValueError, InvalidTag) as exc:
-                raise ValueError("封包認證失敗") from exc
+                raise ValueError(tr("封包認證失敗", "Packet authentication failed")) from exc
             payload = json.loads(plain.decode("utf-8"))
             if version == 3:
                 self._record_timed_nonce(key, sender_fp, target_fp, nonce, timestamp)
@@ -182,9 +188,9 @@ class SecureTransport:
                 self._record_nonce(key, sender_fp, target_fp, nonce)
             return sender_fp, payload
         if version is not None:
-            raise ValueError("不支援的封包版本")
+            raise ValueError(tr("不支援的封包版本", "Unsupported packet version"))
         if not self.allow_legacy_receive or not self.allow_untimed:
-            raise ValueError("舊版封包接收已停用")
+            raise ValueError(tr("舊版封包接收已停用", "Receiving legacy packets is disabled"))
 
         session_key = self.derive_session_key(sender_fp)
         cipher_bytes = bytes.fromhex(cipher_hex)
@@ -194,7 +200,7 @@ class SecureTransport:
         # 驗證 HMAC 認證標籤防篡改
         expected_tag = hmac.new(session_key, plain_bytes, hashlib.sha256).hexdigest()
         if not hmac.compare_digest(expected_tag, auth_tag):
-            raise ValueError("密文認證標籤不符 (Tampered payload)")
+            raise ValueError(tr("密文認證標籤不符 (Tampered payload)", "Ciphertext authentication tag mismatch (tampered payload)"))
 
         payload = json.loads(plain_bytes.decode("utf-8"))
         # 舊格式無 nonce；以認證標籤去重，可能拒絕相同明文的合法重傳。

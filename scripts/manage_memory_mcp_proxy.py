@@ -28,6 +28,22 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
+
+def _load_i18n_tr():
+    """載入同層 memory/i18n.py 的 tr()；找不到時一律回傳中文。"""
+    try:
+        import importlib.util as _ilu
+        path = Path(__file__).resolve().parent.parent / "memory" / "i18n.py"
+        spec = _ilu.spec_from_file_location("manage_i18n", path)
+        mod = _ilu.module_from_spec(spec)  # type: ignore[arg-type]
+        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+        return mod.tr
+    except Exception:  # noqa: BLE001
+        return lambda zh, en: zh
+
+
+tr = _load_i18n_tr()
+
 SERVICE_LABEL = "com.agents.memory-mcp-proxy"
 WINDOWS_TASK_NAME = "AgentsMemoryMcpProxy"
 DEFAULT_PORT = 49210
@@ -432,7 +448,7 @@ def cmd_install(
                     "ok": False,
                     "action": "install",
                     "platform": "win32",
-                    "error": (q_exist.stderr or q_exist.stdout or "schtasks 查詢失敗").strip(),
+                    "error": (q_exist.stderr or q_exist.stdout or tr("schtasks 查詢失敗", "schtasks query failed")).strip(),
                 }
         if dry_run:
             return {
@@ -723,7 +739,7 @@ def cmd_start(
                     "ok": False,
                     "action": "start",
                     "platform": "linux",
-                    "error": (getattr(r, "stderr", "") or f"{' '.join(cmd)} 失敗").strip(),
+                    "error": (getattr(r, "stderr", "") or tr(f"{' '.join(cmd)} 失敗", f"{' '.join(cmd)} failed")).strip(),
                     "token": tok_res,
                 }
         health = _wait_for_health(port, timeout_sec=wait_seconds)
@@ -878,7 +894,7 @@ def cmd_stop(
                 return {
                     "ok": False,
                     "action": "stop",
-                    "error": f"連接埠 {port} 被非本服務行程 (PID {listen_pid}) 占用，拒絕終止",
+                    "error": tr(f"連接埠 {port} 被非本服務行程 (PID {listen_pid}) 占用，拒絕終止", f"Port {port} is held by another process (PID {listen_pid}); refusing to kill it"),
                 }
             pid_val = listen_pid
     if dry_run:
@@ -894,7 +910,7 @@ def cmd_stop(
         if pid_val is not None:
             tk = subprocess.run(["taskkill", "/PID", str(pid_val), "/T", "/F"], capture_output=True, text=True, check=False)
             if tk.returncode != 0 and _is_pid_running(pid_val):
-                return {"ok": False, "action": "stop", "platform": "win32", "error": tk.stderr.strip() or "taskkill 失敗"}
+                return {"ok": False, "action": "stop", "platform": "win32", "error": tk.stderr.strip() or tr("taskkill 失敗", "taskkill failed")}
         if pid_path.is_file() and not pid_path.is_symlink():
             pid_path.unlink()
         return {"ok": True, "action": "stop", "platform": "win32", "stopped_pid": pid_val}
@@ -906,12 +922,12 @@ def cmd_stop(
             run_sc = systemctl_runner or _default_systemctl_runner
             r = run_sc(["systemctl", "--user", "stop", f"{SERVICE_LABEL}.service"])
             if getattr(r, "returncode", 1) != 0:
-                return {"ok": False, "action": "stop", "platform": "linux", "error": (getattr(r, "stderr", "") or "systemctl stop 失敗").strip()}
+                return {"ok": False, "action": "stop", "platform": "linux", "error": (getattr(r, "stderr", "") or tr("systemctl stop 失敗", "systemctl stop failed")).strip()}
         if pid_val is not None and _is_pid_running(pid_val):
             try:
                 os.kill(pid_val, signal.SIGTERM)
             except OSError as exc:
-                return {"ok": False, "action": "stop", "platform": "linux", "error": f"終止行程失敗: {exc}"}
+                return {"ok": False, "action": "stop", "platform": "linux", "error": tr(f"終止行程失敗: {exc}", f"Failed to terminate the process: {exc}")}
         if pid_path.is_file() and not pid_path.is_symlink():
             pid_path.unlink()
         return {"ok": True, "action": "stop", "platform": "linux", "stopped_pid": pid_val}
@@ -928,7 +944,7 @@ def cmd_stop(
         try:
             os.kill(pid_val, signal.SIGTERM)
         except OSError as exc:
-            return {"ok": False, "action": "stop", "platform": "darwin", "error": f"終止行程失敗: {exc}"}
+            return {"ok": False, "action": "stop", "platform": "darwin", "error": tr(f"終止行程失敗: {exc}", f"Failed to terminate the process: {exc}")}
     if pid_path.is_file() and not pid_path.is_symlink():
         pid_path.unlink()
     return {"ok": True, "action": "stop", "platform": "darwin", "stopped_pid": pid_val}
@@ -1029,7 +1045,7 @@ def cmd_status(
             return {
                 "ok": False,
                 "platform": "win32",
-                "error": (q.stderr or q.stdout or "schtasks 查詢失敗").strip(),
+                "error": (q.stderr or q.stdout or tr("schtasks 查詢失敗", "schtasks query failed")).strip(),
                 "task_name": WINDOWS_TASK_NAME,
             }
         return {
@@ -1054,7 +1070,7 @@ def cmd_status(
             state = (getattr(r, "stdout", "") or "").strip()
             # is-active 非 0 時 stdout 仍為 inactive/failed 等狀態；無輸出代表查詢本身失敗
             if not state:
-                return {"ok": False, "platform": "linux", "error": (getattr(r, "stderr", "") or "systemctl 查詢失敗").strip(), "unit_path": str(unit_path)}
+                return {"ok": False, "platform": "linux", "error": (getattr(r, "stderr", "") or tr("systemctl 查詢失敗", "systemctl query failed")).strip(), "unit_path": str(unit_path)}
             active = state == "active"
         return {
             "ok": True,
@@ -1091,7 +1107,7 @@ def cmd_status(
 def _pairing_manager(agents_home: Path):
     root = agents_home / "security"
     if not (root / "identity.pub").is_file():
-        raise ValueError("請先啟動服務以建立本機身分 identity.pub")
+        raise ValueError(tr("請先啟動服務以建立本機身分 identity.pub", "Start the service first to create the local identity (identity.pub)"))
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from security.pairing import DevicePairingManager
     return DevicePairingManager(root)
@@ -1099,7 +1115,7 @@ def _pairing_manager(agents_home: Path):
 
 def _peer_fingerprint(peer: str) -> str:
     if not re.fullmatch(r"[0-9A-Fa-f]{8}", peer):
-        raise ValueError("設備指紋必須是 8 位十六進位字元")
+        raise ValueError(tr("設備指紋必須是 8 位十六進位字元", "The device fingerprint must be 8 hexadecimal characters"))
     return peer.upper()
 
 
@@ -1110,7 +1126,7 @@ def cmd_pair_info(agents_home: Path, group: str, peer: Optional[str] = None) -> 
     from mesh.key_conf import load_key_groups
     groups = load_key_groups(agents_home / "conf", only_group=group)
     if len(groups) != 1:
-        raise ValueError("找不到有效的群組金鑰")
+        raise ValueError(tr("找不到有效的群組金鑰", "No valid group key found"))
     manager = _pairing_manager(agents_home)
     result = {"ok": True, "fingerprint": manager.local_fingerprint, "group": group, "key_id": groups[0].key_id}
     if peer:
@@ -1123,11 +1139,11 @@ def cmd_pair_approve(agents_home: Path, peer: str, sas: str, name: str, *, dry_r
     peer = _peer_fingerprint(peer)
     manager = _pairing_manager(agents_home)
     if peer == manager.local_fingerprint:
-        raise ValueError("不能核准本機指紋")
+        raise ValueError(tr("不能核准本機指紋", "Cannot approve this device's own fingerprint"))
     supplied = sas.replace(" ", "")
     expected = manager.calculate_sas(manager.local_fingerprint, peer).replace(" ", "")
     if not re.fullmatch(r"[0-9]{6}", supplied) or not hmac.compare_digest(supplied, expected):
-        raise ValueError("SAS 不符；請勿核准")
+        raise ValueError(tr("SAS 不符；請勿核准", "SAS mismatch; do not approve"))
     if not dry_run:
         with redirect_stdout(io.StringIO()):
             manager.approve_device(peer, name)

@@ -15,6 +15,12 @@ English: native desktop notifications and approval prompts.
 
 from __future__ import annotations
 
+try:
+    from memory.i18n import tr
+except Exception:  # noqa: BLE001  語言模組缺席時維持中文
+    def tr(zh: str, en: str) -> str:  # type: ignore[misc]
+        return zh
+
 import os
 import sys
 import subprocess
@@ -25,10 +31,14 @@ def prompt_desktop_approval(device_name: str, fingerprint: str, sas_code: str, t
     sys_name = platform.system()
     
     # 1. macOS 原生彈窗 (osascript)
+    title = tr("🛡️ AgentMesh 設備配對審核", "🛡️ AgentMesh device pairing review")
+    deny, approve = tr("拒絕", "Deny"), tr("核准", "Approve")
     if sys_name == "Darwin":
+        body = tr(f"偵測到新設備請求加入叢集網格：\n├─ 設備名稱: {device_name}\n├─ 設備指紋: {fingerprint}\n└─ 安全比對碼: [ {sas_code} ]\n\n是否核准此設備並同步 Agent 數據？",
+                  f"A new device wants to join the mesh:\n├─ Device name: {device_name}\n├─ Fingerprint: {fingerprint}\n└─ Security code: [ {sas_code} ]\n\nApprove this device and sync agent data?")
         applescript = f'''
-        set dialogResult to display alert "🛡️ AgentMesh 設備配對審核" message "偵測到新設備請求加入叢集網格：\n├─ 設備名稱: {device_name}\n├─ 設備指紋: {fingerprint}\n└─ 安全比對碼: [ {sas_code} ]\n\n是否核准此設備並同步 Agent 數據？" as informational buttons {{"拒絕", "核准"}} default button "核准" giving up after {timeout_sec}
-        if button returned of dialogResult is "核准" then
+        set dialogResult to display alert "{title}" message "{body}" as informational buttons {{"{deny}", "{approve}"}} default button "{approve}" giving up after {timeout_sec}
+        if button returned of dialogResult is "{approve}" then
             return "true"
         else
             return "false"
@@ -46,7 +56,7 @@ def prompt_desktop_approval(device_name: str, fingerprint: str, sas_code: str, t
     elif sys_name == "Windows":
         ps_cmd = f'''
         Add-Type -AssemblyName PresentationFramework
-        $result = [System.Windows.MessageBox]::Show("偵測到新設備請求加入網格：`n設備: {device_name}`n指紋: {fingerprint}`n比對碼: {sas_code}`n`n是否核准？", "🛡️ AgentMesh 設備配對審核", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Question)
+        $result = [System.Windows.MessageBox]::Show("{tr(f"偵測到新設備請求加入網格：`n設備: {device_name}`n指紋: {fingerprint}`n比對碼: {sas_code}`n`n是否核准？", f"A new device wants to join the mesh:`nDevice: {device_name}`nFingerprint: {fingerprint}`nSecurity code: {sas_code}`n`nApprove?")}", "{title}", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Question)
         if ($result -eq [System.Windows.MessageBoxResult]::Yes) {{ Write-Output "true" }} else {{ Write-Output "false" }}
         '''
         try:
@@ -59,11 +69,11 @@ def prompt_desktop_approval(device_name: str, fingerprint: str, sas_code: str, t
 
     # 3. 降級：終端機文字提示
     print("\n" + "="*50)
-    print("🛡️ [AgentMesh 安全審核通知]")
-    print(f"偵測到新設備請求加入網格：")
-    print(f"├─ 設備名稱: {device_name}")
-    print(f"├─ 設備指紋: {fingerprint}")
-    print(f"└─ 6 位數安全比對碼: [ {sas_code} ]")
+    print(tr("🛡️ [AgentMesh 安全審核通知]", "🛡️ [AgentMesh security review]"))
+    print(tr("偵測到新設備請求加入網格：", "A new device wants to join the mesh:"))
+    print(tr(f"├─ 設備名稱: {device_name}", f"├─ Device name: {device_name}"))
+    print(tr(f"├─ 設備指紋: {fingerprint}", f"├─ Fingerprint: {fingerprint}"))
+    print(tr(f"└─ 6 位數安全比對碼: [ {sas_code} ]", f"└─ 6-digit security code: [ {sas_code} ]"))
     print("="*50)
     
     # 若在非互動式環境，預設拒絕以保安全
@@ -71,7 +81,7 @@ def prompt_desktop_approval(device_name: str, fingerprint: str, sas_code: str, t
         return False
         
     try:
-        choice = input("👉 請確認兩端螢幕比對碼是否一致。輸入 [y] 核准 | [n] 拒絕 : ").strip().lower()
+        choice = input(tr("👉 請確認兩端螢幕比對碼是否一致。輸入 [y] 核准 | [n] 拒絕 : ", "👉 Check that both screens show the same code. Enter [y] approve | [n] deny: ")).strip().lower()
         return choice == "y"
     except Exception:
         return False

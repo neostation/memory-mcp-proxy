@@ -12,6 +12,12 @@ English: idempotent replay of device journals into the local SQLite memory.db.
 
 from __future__ import annotations
 
+try:
+    from memory.i18n import tr
+except Exception:  # noqa: BLE001  語言模組缺席時維持中文
+    def tr(zh: str, en: str) -> str:  # type: ignore[misc]
+        return zh
+
 import os
 import sys
 import json
@@ -534,7 +540,7 @@ class ReplayEngine:
                 except Exception as e:
                     if action == "memory_forget":
                         raise
-                    print(f"⚠️ [ReplayEngine] 寫入事件失敗 {event_id}: {e}")
+                    print(tr(f"⚠️ [ReplayEngine] 寫入事件失敗 {event_id}: {e}", f"⚠️ [ReplayEngine] Failed to write event {event_id}: {e}"))
 
                 last_line = line_idx
                 last_event_id = event_id

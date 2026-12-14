@@ -17,6 +17,12 @@ English: LAN peer-to-peer incremental sync engine with conflict-safe merging.
 
 from __future__ import annotations
 
+try:
+    from memory.i18n import tr
+except Exception:  # noqa: BLE001  語言模組缺席時維持中文
+    def tr(zh: str, en: str) -> str:  # type: ignore[misc]
+        return zh
+
 import base64
 from collections import OrderedDict
 from contextlib import contextmanager, ExitStack
@@ -263,7 +269,7 @@ def get_cluster_token(security_root: Path) -> bytes:
             with os.fdopen(fd, "wb") as fh:
                 fh.write(value)
     if value == hashlib.sha256(b"agent_mesh_sovereign_cluster_v1").digest():
-        print("警告：仍使用舊版預設集群金鑰，請在各裝置安全遷移並重新配對。", file=sys.stderr)
+        print(tr("警告：仍使用舊版預設集群金鑰，請在各裝置安全遷移並重新配對。", "Warning: still using the legacy default cluster key; migrate safely and re-pair on every device."), file=sys.stderr)
     return value
 
 
@@ -303,7 +309,7 @@ def recv_framed_msg(sock: socket.socket, timeout: float = 10.0) -> Optional[byte
         header += chunk
     length = int.from_bytes(header, byteorder="big")
     if length > 20 * 1024 * 1024:
-        raise ValueError(f"封包過大: {length} bytes")
+        raise ValueError(tr(f"封包過大: {length} bytes", f"Packet too large: {length} bytes"))
     payload = b""
     while len(payload) < length:
         chunk = sock.recv(min(length - len(payload), 65536))
@@ -501,7 +507,7 @@ def _preserve_displaced(disp: Path, dest: Path) -> Path:
         disp.unlink()
         _fsync_dir(dest.parent)
         return target
-    raise FileExistsError("無法建立本機衝突副本")
+    raise FileExistsError(tr("無法建立本機衝突副本", "Could not create the local conflict copy"))
 
 
 _DISPLACED_KEEP_SECONDS = 7 * 86400
@@ -565,7 +571,7 @@ def _finalize_displaced(disp: Path, dest: Path, expected: bytes, archive: Option
             _prune_displaced_archive(archive)
             return
         else:
-            raise FileExistsError("無法建立移走舊檔的保留名稱")
+            raise FileExistsError(tr("無法建立移走舊檔的保留名稱", "Could not reserve a name for moving the old file aside"))
     disp.unlink()
 
 
@@ -822,7 +828,7 @@ class MeshDaemon:
 
         self.cluster_token = cluster_token or get_cluster_token(self.security_root)
         if cluster_token is not None and self.cluster_token == hashlib.sha256(b"agent_mesh_sovereign_cluster_v1").digest():
-            print("警告：仍使用舊版預設集群金鑰，請在各裝置安全遷移並重新配對。", file=sys.stderr)
+            print(tr("警告：仍使用舊版預設集群金鑰，請在各裝置安全遷移並重新配對。", "Warning: still using the legacy default cluster key; migrate safely and re-pair on every device."), file=sys.stderr)
         self.discovery_port = discovery_port
         self.sync_port = sync_port
 
@@ -979,7 +985,7 @@ class MeshDaemon:
     def _load_vector_clocks(self) -> dict[str, dict[str, Any]]:
         """檔案不存在才視為空；讀取錯誤和損毀不可重設既有水位。"""
         if self.vector_clock_file.is_symlink():
-            raise RuntimeError("vector clock 為符號連結")
+            raise RuntimeError(tr("vector clock 為符號連結", "vector clock is a symlink"))
         try:
             text = _read_vector_clock_with_retry(self.vector_clock_file)
         except FileNotFoundError:
@@ -995,14 +1001,14 @@ class MeshDaemon:
         try:
             data = json.loads(text, object_pairs_hook=_unique_json_object)
             if not isinstance(data, dict):
-                raise ValueError("vector clock 格式錯誤")
+                raise ValueError(tr("vector clock 格式錯誤", "vector clock format error"))
             for rel, record in data.items():
                 if not isinstance(rel, str) or not isinstance(record, dict):
-                    raise ValueError("vector clock 記錄損毀")
+                    raise ValueError(tr("vector clock 記錄損毀", "vector clock record corrupted"))
                 vc = record.get("vc")
                 if (not isinstance(record.get("sha256"), str) or not isinstance(vc, dict)
                     or any(not isinstance(k, str) or not k or type(v) is not int or v < 0 for k, v in vc.items())):
-                    raise ValueError("vector clock 水位損毀")
+                    raise ValueError(tr("vector clock 水位損毀", "vector clock watermark corrupted"))
             return data
         except (ValueError, TypeError):
             try:
@@ -1037,11 +1043,11 @@ class MeshDaemon:
                 if fd >= 0:
                     os.close(fd)
             return
-        raise FileExistsError("無法建立損毀時鐘備份")
+        raise FileExistsError(tr("無法建立損毀時鐘備份", "Could not back up the corrupted clock"))
 
     def _save_vector_clocks(self, clocks: Mapping[str, Any], *, must_exist: bool = False) -> None:
         if must_exist and not self.vector_clock_file.is_file():
-            raise FileNotFoundError("vector clock 在更新期間消失")
+            raise FileNotFoundError(tr("vector clock 在更新期間消失", "vector clock disappeared during update"))
         encoded = json.dumps(clocks, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
         _atomic_write_bytes(self.vector_clock_file, encoded)
 
@@ -2478,7 +2484,7 @@ class MeshDaemon:
                     sock.settimeout(1.0)
                 except Exception as e:
                     sock.close()
-                    print(f"❌ [MeshDaemon] TCP 同步伺服器綁定失敗 ({self.sync_port}): {e}")
+                    print(tr(f"❌ [MeshDaemon] TCP 同步伺服器綁定失敗 ({self.sync_port}): {e}", f"❌ [MeshDaemon] TCP sync server failed to bind ({self.sync_port}): {e}"))
                     return
                 self._server_sock = sock
         finally:
@@ -2759,7 +2765,7 @@ class MeshDaemon:
         # 持有自己的 socket 區域參照，stop() 清除共用參照後不會 AttributeError。
         with self._server_sock_lock:
             if self.is_running:
-                raise RuntimeError("MeshDaemon 已在執行中，serve_once() 不可與 start() 並用")
+                raise RuntimeError(tr("MeshDaemon 已在執行中，serve_once() 不可與 start() 並用", "MeshDaemon is already running; serve_once() cannot be used with start()"))
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -2961,7 +2967,7 @@ class MeshDaemon:
                     udp.settimeout(1.0)
                 except Exception as e:
                     udp.close()
-                    print(f"❌ [MeshDaemon] UDP 探針監聽綁定失敗 ({self.discovery_port}): {e}")
+                    print(tr(f"❌ [MeshDaemon] UDP 探針監聽綁定失敗 ({self.discovery_port}): {e}", f"❌ [MeshDaemon] UDP discovery listener failed to bind ({self.discovery_port}): {e}"))
                     return
                 self._udp_sock = udp
         finally:
@@ -3069,12 +3075,12 @@ class MeshDaemon:
         if not listening:
             # TCP 綁定失敗或逾時：停止本世代，讓呼叫端可直接重試 start()
             self.stop(generation)
-            raise RuntimeError(f"MeshDaemon TCP 同步伺服器未就緒（綁定失敗或逾時），Port: {self.sync_port}")
+            raise RuntimeError(tr(f"MeshDaemon TCP 同步伺服器未就緒（綁定失敗或逾時），Port: {self.sync_port}", f"MeshDaemon TCP sync server not ready (bind failed or timed out), Port: {self.sync_port}"))
         self.broadcast_hello()
         if discovery_ok:
-            print(f"🌐 [MeshDaemon] 守護程序已就緒 (Fingerprint: {self.pairing_mgr.local_fingerprint}, Port: {self.sync_port})")
+            print(tr(f"🌐 [MeshDaemon] 守護程序已就緒 (Fingerprint: {self.pairing_mgr.local_fingerprint}, Port: {self.sync_port})", f"🌐 [MeshDaemon] Daemon ready (Fingerprint: {self.pairing_mgr.local_fingerprint}, Port: {self.sync_port})"))
         else:
-            print(f"⚠️ [MeshDaemon] TCP 同步已就緒，但 UDP 探索監聽未啟動 (Fingerprint: {self.pairing_mgr.local_fingerprint}, Port: {self.sync_port}, Discovery: {self.discovery_port})")
+            print(tr(f"⚠️ [MeshDaemon] TCP 同步已就緒，但 UDP 探索監聽未啟動 (Fingerprint: {self.pairing_mgr.local_fingerprint}, Port: {self.sync_port}, Discovery: {self.discovery_port})", f"⚠️ [MeshDaemon] TCP sync ready, but UDP discovery is not listening (Fingerprint: {self.pairing_mgr.local_fingerprint}, Port: {self.sync_port}, Discovery: {self.discovery_port})"))
 
         if not background:
             try:
@@ -3112,4 +3118,4 @@ class MeshDaemon:
                         owned.close()
                     except OSError:
                         pass
-        print("🛑 [MeshDaemon] 守護程序已安全停止。")
+        print(tr("🛑 [MeshDaemon] 守護程序已安全停止。", "🛑 [MeshDaemon] Daemon stopped safely."))

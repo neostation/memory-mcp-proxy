@@ -45,7 +45,7 @@ memory-mcp-proxy 是在本機執行的 [MCP](https://modelcontextprotocol.io/) �
 
 3. 重新啟動 AI 助理即可使用。確認服務：`./install.sh status`。
 
-`auto` 會自動判斷要新安裝、升級、更新或修復。安裝程式依系統語言顯示正體中文或英文，可用 `--lang zh-TW` 或 `--lang en` 指定。新安裝時會詢問並建立預設的 `~/.agents/AGENTS.md`（已存在則不動）。
+`auto` 會自動判斷要新安裝、升級、更新或修復。安裝程式與服務訊息（同步進度、寫入回執等）依系統語言顯示正體中文或英文；安裝程式可用 `--lang zh-TW` 或 `--lang en` 指定，服務可設定環境變數 `MEMORY_MCP_LANG`。新安裝時會詢問並建立預設的 `~/.agents/AGENTS.md`（已存在則不動）。
 
 ### 資料位置
 

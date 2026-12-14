@@ -16,7 +16,7 @@ memory-mcp-proxy is a local [MCP](https://modelcontextprotocol.io/) server. Clau
 - Platforms: macOS, Windows, Linux
 - Requirements: Python 3.11+; [uv](https://docs.astral.sh/uv/) recommended
 
-> The installer follows your system language (English or Traditional Chinese); force it with `--lang en` or `--lang zh-TW`. Developer docs (AGENTS.md, CONTRIBUTING.md) are in Traditional Chinese.
+> The installer and service messages (sync progress, write receipts, etc.) follow your system language (English or Traditional Chinese); force the installer with `--lang en` / `--lang zh-TW`, or the service with the `MEMORY_MCP_LANG` environment variable. Developer docs (AGENTS.md, CONTRIBUTING.md) are in Traditional Chinese.
 
 ![Architecture](assets/architecture.en.svg)
 

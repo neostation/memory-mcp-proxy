@@ -47,10 +47,27 @@ if sys.platform == "win32":
 
 import hashlib as _hashlib
 
-PROXY_VERSION = "1.3.2"
+
+def _load_i18n_tr() -> Callable[[str, str], str]:
+    """載入同層 memory/i18n.py 的 tr()；找不到時一律回傳中文（與舊版行為相同）。"""
+    try:
+        path = Path(__file__).resolve().parent.parent / "memory" / "i18n.py"
+        spec = importlib.util.spec_from_file_location("proxy_i18n", path)
+        if spec is None or spec.loader is None:
+            raise ImportError(str(path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.tr  # type: ignore[no-any-return]
+    except Exception:  # noqa: BLE001
+        return lambda zh, en: zh
+
+
+tr = _load_i18n_tr()
+
+PROXY_VERSION = "1.3.3"
 PROXY_CODE_SHA256 = _hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 PROXY_INSTRUCTIONS = (
-    "Memory MCP Proxy (Option B v1.3.2) is the unified runtime for memory, cross-device P2P sync, "
+    "Memory MCP Proxy (Option B v1.3.3) is the unified runtime for memory, cross-device P2P sync, "
     "project scaffolding, and .agentignore security checks (zero host PreToolUse hooks required). "
     "Use ONLY these 9 tools: "
     "(1) memory_recall / memory_reflect for Layer 1 memory.db and Layer 2 Hindsight reads; "
@@ -472,23 +489,23 @@ def _render_group_progress(report: Mapping[str, Any], lines: list[str]) -> None:
     peers = [x for x in peers if isinstance(x, dict)]
     failed = [x for x in failed if isinstance(x, dict)]
     if report.get("mode") == "dry-run":
-        lines.append("預覽（dry-run）：未執行任何同步，也未探測對端是否在線")
+        lines.append(tr("預覽（dry-run）：未執行任何同步，也未探測對端是否在線", "Preview (dry-run): no sync was performed and peers were not probed"))
         return
     if not peers and not failed:
         err = report.get("error")
         if err and err != "no_online_peers":
             # 群組不存在、mesh 模組不可用等是「同步沒有執行」，不能推斷成對端離線。
-            lines.append(f"{_progress_bar(0, 1)}  同步未執行（{err}）")
+            lines.append(tr(f"{_progress_bar(0, 1)}  同步未執行（{err}）", f"{_progress_bar(0, 1)}  Sync not performed ({err})"))
         else:
-            lines.append(f"{_progress_bar(0, 1)}  沒有在線對端（{err or '無資料'}）")
+            lines.append(tr(f"{_progress_bar(0, 1)}  沒有在線對端（{err or '無資料'}）", f"{_progress_bar(0, 1)}  No online peers ({err or 'no data'})"))
         return
     for item in peers:
         st = item.get("stats") if isinstance(item.get("stats"), dict) else {}
         source_unreadable = _as_int(st.get("source_unreadable"))
-        state = "部分完成" if source_unreadable else "完成"
-        lines.append(f"{_progress_bar(99, 100) if source_unreadable else _progress_bar(1, 1)}  對端 {item.get('fingerprint', '?')} ({item.get('ip', '?')}) {state}")
+        state = tr("部分完成", "partially done") if source_unreadable else tr("完成", "done")
+        lines.append(tr(f"{_progress_bar(99, 100) if source_unreadable else _progress_bar(1, 1)}  對端 {item.get('fingerprint', '?')} ({item.get('ip', '?')}) {state}", f"{_progress_bar(99, 100) if source_unreadable else _progress_bar(1, 1)}  Peer {item.get('fingerprint', '?')} ({item.get('ip', '?')}) {state}"))
         if source_unreadable:
-            lines.append(f"  注意：{source_unreadable} 個本機來源項目無法讀取，尚未同步")
+            lines.append(tr(f"  注意：{source_unreadable} 個本機來源項目無法讀取，尚未同步", f"  Note: {source_unreadable} local item(s) could not be read and were not synced"))
         # outgoing_portable_failed 已包含尚未到期的 deferred，不可再加一次；
         # 舊版對端無法確認落地的檔案（unverified）要計入總數，避免誤報 100%。
         # failed 與 unverified 是兩個彙總數，同一檔可能同時被計入（先失敗、重試時遇舊版 ACK），
@@ -499,25 +516,25 @@ def _render_group_progress(report: Mapping[str, Any], lines: list[str]) -> None:
         out_total = out_ok + max(failed_out, unverified)
         out_note = ""
         if failed_out and unverified:
-            out_note = f"（失敗 {failed_out}、未確認 {unverified}，可能重疊，總數為下限）"
+            out_note = tr(f"（失敗 {failed_out}、未確認 {unverified}，可能重疊，總數為下限）", f" ({failed_out} failed, {unverified} unconfirmed; may overlap, totals are lower bounds)")
         elif unverified:
-            out_note = f"（{unverified} 個未確認）"
+            out_note = tr(f"（{unverified} 個未確認）", f" ({unverified} unconfirmed)")
         in_ok = _as_int(st.get("incoming_portable"))
         in_total = in_ok + _as_int(st.get("incoming_portable_failed"))
         rows = (
-            ("事件   傳入", _as_int(st.get("incoming_events")), _as_int(st.get("incoming_events")), ""),
-            ("事件   傳出", _as_int(st.get("outgoing_events")), _as_int(st.get("outgoing_events")), ""),
-            ("Skills 傳入", _as_int(st.get("incoming_skills")), _as_int(st.get("incoming_skills")), ""),
-            ("Skills 傳出", _as_int(st.get("outgoing_skills")), _as_int(st.get("outgoing_skills")), ""),
-            ("檔案   傳入", in_ok, in_total, ""),
-            ("檔案   傳出", out_ok, out_total, out_note),
+            (tr("事件   傳入", "Events    in "), _as_int(st.get("incoming_events")), _as_int(st.get("incoming_events")), ""),
+            (tr("事件   傳出", "Events    out"), _as_int(st.get("outgoing_events")), _as_int(st.get("outgoing_events")), ""),
+            (tr("Skills 傳入", "Skills    in "), _as_int(st.get("incoming_skills")), _as_int(st.get("incoming_skills")), ""),
+            (tr("Skills 傳出", "Skills    out"), _as_int(st.get("outgoing_skills")), _as_int(st.get("outgoing_skills")), ""),
+            (tr("檔案   傳入", "Files     in "), in_ok, in_total, ""),
+            (tr("檔案   傳出", "Files     out"), out_ok, out_total, out_note),
         )
         for label, done, total, note in rows:
             lines.append(f"  {label} {_progress_bar(done, total)}  {done}/{total}{note}")
         if item.get("warning"):
-            lines.append(f"  注意：{item['warning']}")
+            lines.append(tr(f"  注意：{item['warning']}", f"  Note: {item['warning']}"))
     for item in failed:
-        lines.append(f"{_progress_bar(0, 1)}  對端 {item.get('fingerprint', '?')} ({item.get('ip', '?')}) 失敗")
+        lines.append(tr(f"{_progress_bar(0, 1)}  對端 {item.get('fingerprint', '?')} ({item.get('ip', '?')}) 失敗", f"{_progress_bar(0, 1)}  Peer {item.get('fingerprint', '?')} ({item.get('ip', '?')}) failed"))
 
 
 def render_sync_progress(report: Mapping[str, Any]) -> str:
@@ -528,17 +545,17 @@ def render_sync_progress(report: Mapping[str, Any]) -> str:
     - multi_key 回報（含 groups 清單）會逐群組各顯示一段。
     """
     if not isinstance(report, Mapping):
-        return "記憶同步進度：無資料"
+        return tr("記憶同步進度：無資料", "Memory sync progress: no data")
     groups = report.get("groups")
     if isinstance(groups, list) and groups:
         lines: list[str] = []
         for g in groups:
             if not isinstance(g, Mapping):
                 continue
-            lines.append(f"記憶同步進度（群組 {g.get('group', '-')}）")
+            lines.append(tr(f"記憶同步進度（群組 {g.get('group', '-')}）", f"Memory sync progress (group {g.get('group', '-')})"))
             _render_group_progress(g, lines)
-        return "\n".join(lines) if lines else "記憶同步進度：無資料"
-    lines = [f"記憶同步進度（群組 {report.get('group', '-')}）"]
+        return "\n".join(lines) if lines else tr("記憶同步進度：無資料", "Memory sync progress: no data")
+    lines = [tr(f"記憶同步進度（群組 {report.get('group', '-')}）", f"Memory sync progress (group {report.get('group', '-')})")]
     _render_group_progress(report, lines)
     return "\n".join(lines)
 
@@ -553,9 +570,10 @@ class SyncProgress:
     DISCOVER_WEIGHT = 10
     PEER_STAGES = (("connect", 10), ("exchange", 20), ("apply_in", 25),
                    ("send_out", 20), ("confirm", 10), ("replay", 5))
-    LABELS = {"discover": "探測對端", "connect": "建立連線", "exchange": "交換清單",
-              "apply_in": "套用對端變更", "send_out": "傳送本機變更",
-              "confirm": "等待對端確認", "replay": "重放記憶"}
+    LABELS = {"discover": tr("探測對端", "Discovering peers"), "connect": tr("建立連線", "Connecting"),
+              "exchange": tr("交換清單", "Exchanging manifests"), "apply_in": tr("套用對端變更", "Applying peer changes"),
+              "send_out": tr("傳送本機變更", "Sending local changes"), "confirm": tr("等待對端確認", "Waiting for peer"),
+              "replay": tr("重放記憶", "Replaying memory")}
     _ORDER = ("discover",) + tuple(n for n, _ in PEER_STAGES)
 
     def __init__(self) -> None:
@@ -737,7 +755,7 @@ class SyncJobRunner:
                 if background:
                     return {"ok": True, "started": False, "reason": "already_running", "status": snap}
                 return {"ok": False, "error": "sync_already_running", "status": snap,
-                        "hint": "已有同步進行中，請改用 memory_sync_status 查看進度。"}
+                        "hint": tr("已有同步進行中，請改用 memory_sync_status 查看進度。", "A sync is already running; use memory_sync_status to check progress.")}
             if background:
                 t = threading.Thread(target=self._execute, args=(kw,), name="memory-sync-bg", daemon=True)
                 self._thread = t
@@ -747,7 +765,7 @@ class SyncJobRunner:
                     progress.finish(False, "thread_start_failed")
                     return {"ok": False, "error": "thread_start_failed", "status": progress.snapshot()}
                 return {"ok": True, "started": True, "status": progress.snapshot(),
-                        "hint": "同步已在背景開始，請用 memory_sync_status 或 scripts/sync_watch.py 查看進度。"}
+                        "hint": tr("同步已在背景開始，請用 memory_sync_status 或 scripts/sync_watch.py 查看進度。", "Sync started in the background; use memory_sync_status or scripts/sync_watch.py to check progress.")}
         return self._execute(kw)
 
     def _execute(self, kw: Mapping[str, Any]) -> dict[str, Any]:
@@ -755,7 +773,7 @@ class SyncJobRunner:
         run_id = progress.snapshot()["run_id"]
         ok, error, partial = False, "sync_crashed", None
         report: dict[str, Any] = {"ok": False, "error": "sync_crashed", "via": "memory_mcp_proxy"}
-        text = "同步發生內部錯誤（sync_crashed）"
+        text = tr("同步發生內部錯誤（sync_crashed）", "Internal sync error (sync_crashed)")
         try:
             try:
                 report = self._p2p.sync_now(**kw)
@@ -773,7 +791,7 @@ class SyncJobRunner:
             try:
                 text = render_sync_progress(report)
             except Exception:
-                text = "（進度摘要產生失敗，請改看 JSON 結果）"
+                text = tr("（進度摘要產生失敗，請改看 JSON 結果）", "(Failed to build the progress summary; see the JSON result)")
             # 先寫入本回合結果、最後才 finish：finish 之前不會有新回合，舊回合不可能覆寫新回合的結果。
             self._last = {"run_id": run_id, "ok": ok, "error": error, "progress_text": text}
         finally:
@@ -1891,9 +1909,11 @@ class BackgroundP2PSyncManager:
                         "synced_peers": [],
                         "failed_peers": [],
                         "error": "no_online_peers",
-                        "hint": (
+                        "hint": tr(
                             "目前未發現同 Key 在線設備；本機被動監聽持續開啟中，"
-                            "對端上線後背景將自動收斂，或可隨時再次單邊呼叫「記憶同步」。"
+                            "對端上線後背景將自動收斂，或可隨時再次單邊呼叫「記憶同步」。",
+                            "No online devices with the same key were found; this device keeps listening, "
+                            "peers will converge automatically once online, or trigger \"sync memory\" again anytime.",
                         ),
                     }
 
@@ -1923,11 +1943,11 @@ class BackgroundP2PSyncManager:
                         denied = int(stats.get("outgoing_access_denied", 0)) + int(stats.get("incoming_access_denied", 0))
                         failed = int(stats.get("outgoing_portable_failed", 0)) + int(stats.get("incoming_portable_failed", 0))
                         if denied:
-                            peer_result["warning"] = f"{denied} 個檔案因存取被拒未同步，將稍後重試"
+                            peer_result["warning"] = tr(f"{denied} 個檔案因存取被拒未同步，將稍後重試", f"{denied} file(s) not synced due to access denied; will retry later")
                         elif failed:
-                            peer_result["warning"] = f"{failed} 個檔案尚未同步，將稍後重試"
+                            peer_result["warning"] = tr(f"{failed} 個檔案尚未同步，將稍後重試", f"{failed} file(s) not synced yet; will retry later")
                         elif stats.get("outgoing_portable_unverified"):
-                            peer_result["warning"] = f"舊版對端未確認 {stats['outgoing_portable_unverified']} 個檔案是否落地"
+                            peer_result["warning"] = tr(f"舊版對端未確認 {stats['outgoing_portable_unverified']} 個檔案是否落地", f"Older peer did not confirm whether {stats['outgoing_portable_unverified']} file(s) were written")
                         synced_peers.append(peer_result)
                     else:
                         if getattr(daemon, "last_sync_error", None) in ("vector_clock_corrupt", "manifest_unstable"):
@@ -1964,7 +1984,7 @@ class BackgroundP2PSyncManager:
                     "synced_peers": [],
                     "failed_peers": failed_peers,
                     "error": "peer_unreachable",
-                    "hint": "探測到目標但無法建立 TCP 同步連線，請確認對端 Proxy 已啟動及防火牆設定。",
+                    "hint": tr("探測到目標但無法建立 TCP 同步連線，請確認對端 Proxy 已啟動及防火牆設定。", "Target found but a TCP sync connection could not be made; check that the peer proxy is running and the firewall allows it."),
                 }
 
     def sync_now(
@@ -2319,8 +2339,10 @@ class MemoryProxyService:
                 if not done or remaining:
                     raise RuntimeError("tombstone replay verification failed")
         receipt = ("```text\n🧠 [Memory Gateway Receipt]\n"
-                   f"├─ 💾 Layer 1 (Machine Core) : 已標記刪除 {target}，標記事件 {event['event_id']}，將經 journal 同步\n"
-                   "└─ 🌐 Layer 2 (Hindsight Index): 未執行遠端刪除；既有及待傳送資料可能仍存在\n```")
+                   + tr(f"├─ 💾 Layer 1 (Machine Core) : 已標記刪除 {target}，標記事件 {event['event_id']}，將經 journal 同步\n",
+                        f"├─ 💾 Layer 1 (Machine Core) : marked {target} as deleted, tombstone event {event['event_id']}, synced via journal\n")
+                   + tr("└─ 🌐 Layer 2 (Hindsight Index): 未執行遠端刪除；既有及待傳送資料可能仍存在\n```",
+                        "└─ 🌐 Layer 2 (Hindsight Index): no remote deletion performed; existing or queued data may remain\n```"))
         return {"content": [{"type": "text", "text": receipt}], "isError": False}
 
     def _tool_memory_retain(self, args: Mapping[str, Any]) -> dict[str, Any]:
@@ -2445,8 +2467,10 @@ class MemoryProxyService:
             receipt_text = (
                 "```text\n"
                 "🧠 [Memory Gateway Receipt]\n"
-                f"├─ 💾 Layer 1 (Machine Core) : 寫入失敗（{err_msg}）\n"
-                "└─ 🌐 Layer 2 (Hindsight Index): 未排入（因 Layer 1 寫入失敗而中止）\n"
+                + tr(f"├─ 💾 Layer 1 (Machine Core) : 寫入失敗（{err_msg}）\n", f"├─ 💾 Layer 1 (Machine Core) : write failed ({err_msg})\n")
+                + tr("└─ 🌐 Layer 2 (Hindsight Index): 未排入（因 Layer 1 寫入失敗而中止）\n",
+                     "└─ 🌐 Layer 2 (Hindsight Index): not queued (aborted because Layer 1 failed)\n")
+                + 
                 "```"
             )
             return {
@@ -2457,15 +2481,15 @@ class MemoryProxyService:
         # Layer 2 outbox enqueue (only if privacy guard + local_only permit)
         if not allow_remote:
             if isolation_layer == "layer1_secret_blocked":
-                layer2_msg = "已略過遠端同步（僅本機保存：已套用第 1 層機密遮罩）"
+                layer2_msg = tr("已略過遠端同步（僅本機保存：已套用第 1 層機密遮罩）", "Remote sync skipped (stored locally only: Layer 1 secret masking applied)")
             else:
-                layer2_msg = f"已略過遠端同步（僅本機保存：{isolation_reason}）"
+                layer2_msg = tr(f"已略過遠端同步（僅本機保存：{isolation_reason}）", f"Remote sync skipped (stored locally only: {isolation_reason})")
         elif self._privacy_guard.contains_secret_pattern(sanitized_text):
-            layer2_msg = "已略過遠端同步（僅本機保存：第 1 層機密檢查保護）"
+            layer2_msg = tr("已略過遠端同步（僅本機保存：第 1 層機密檢查保護）", "Remote sync skipped (stored locally only: protected by Layer 1 secret check)")
         else:
             hs_mode, _hs_reason, _hs_cfg, _hs_client = self.get_hindsight_mode()
             if hs_mode == "local_only":
-                layer2_msg = "已略過（Hindsight 未啟用，僅本機保存）"
+                layer2_msg = tr("已略過（Hindsight 未啟用，僅本機保存）", "Skipped (Hindsight not enabled; stored locally only)")
             else:
                 outbox_tags = list(
                     dict.fromkeys(
@@ -2493,13 +2517,13 @@ class MemoryProxyService:
                 pass
             elif st_after and st_after.get("status") == "synced":
                 op_id = st_after.get("operation_id")
-                id_info = f"操作 ID: {op_id}" if op_id else f"事件 ID: {event_id}"
-                layer2_msg = f"同步成功（範疇: {project_id}，{id_info}）"
+                id_info = tr(f"操作 ID: {op_id}", f"operation ID: {op_id}") if op_id else tr(f"事件 ID: {event_id}", f"event ID: {event_id}")
+                layer2_msg = tr(f"同步成功（範疇: {project_id}，{id_info}）", f"Synced (scope: {project_id}, {id_info})")
             else:
                 pending_cnt = self.outbox.counts().get("pending", 1)
-                layer2_msg = f"遠端暫時離線，已排入背景重試佇列（待傳送: {pending_cnt} 筆，事件 ID: {event_id}）"
+                layer2_msg = tr(f"遠端暫時離線，已排入背景重試佇列（待傳送: {pending_cnt} 筆，事件 ID: {event_id}）", f"Remote temporarily offline; queued for background retry (pending: {pending_cnt}, event ID: {event_id})")
 
-        layer1_msg = f"成功寫入（{self.memory_db_path}，事件 ID: {event_id}）"
+        layer1_msg = tr(f"成功寫入（{self.memory_db_path}，事件 ID: {event_id}）", f"Written ({self.memory_db_path}, event ID: {event_id})")
         receipt_text = (
             "```text\n"
             "🧠 [Memory Gateway Receipt]\n"
@@ -2952,18 +2976,18 @@ class MemoryProxyService:
     def _background_notice(report: Mapping[str, Any]) -> str:
         snap = report.get("status") if isinstance(report.get("status"), dict) else {}
         if report.get("ok") is False:
-            return f"背景同步未啟動（{snap.get('error') or report.get('error') or 'unknown'}）"
-        head = "背景同步已開始" if report.get("started") else "已有同步進行中（未重複啟動）"
-        return f"{head}\n{snap.get('bar', '')}  {snap.get('stage_label', '')}\n用 memory_sync_status 或 scripts/sync_watch.py 查看即時進度"
+            return tr(f"背景同步未啟動（{snap.get('error') or report.get('error') or 'unknown'}）", f"Background sync not started ({snap.get('error') or report.get('error') or 'unknown'})")
+        head = tr("背景同步已開始", "Background sync started") if report.get("started") else tr("已有同步進行中（未重複啟動）", "A sync is already running (not started again)")
+        return f"{head}\n{snap.get('bar', '')}  {snap.get('stage_label', '')}\n" + tr("用 memory_sync_status 或 scripts/sync_watch.py 查看即時進度", "Use memory_sync_status or scripts/sync_watch.py for live progress")
 
     def _tool_memory_sync_status(self, args: Mapping[str, Any]) -> dict[str, Any]:
         st = self.sync_jobs.status()
         snap = st["progress"]
         if snap["state"] == "idle":
-            human = "目前沒有進行中的同步，也沒有最近的同步紀錄"
+            human = tr("目前沒有進行中的同步，也沒有最近的同步紀錄", "No sync is running and there is no recent sync record")
         else:
-            tail = {"running": "進行中", "done": "完成", "failed": f"失敗（{snap['error']}）",
-                    "partial": f"部分未完成（{snap['error']}）"}[snap["state"]]
+            tail = {"running": tr("進行中", "running"), "done": tr("完成", "done"), "failed": tr(f"失敗（{snap['error']}）", f"failed ({snap['error']})"),
+                    "partial": tr(f"部分未完成（{snap['error']}）", f"partially incomplete ({snap['error']})")}[snap["state"]]
             human = f"{snap['bar']}  {snap['stage_label']}  {tail}  {snap['elapsed_s']}s"
             last = st.get("last_report")
             if snap["state"] != "running" and last:

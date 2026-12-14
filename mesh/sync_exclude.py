@@ -6,6 +6,12 @@ English: skill deletion tombstones and sync exclusion lists.
 
 from __future__ import annotations
 
+try:
+    from memory.i18n import tr
+except Exception:  # noqa: BLE001  語言模組缺席時維持中文
+    def tr(zh: str, en: str) -> str:  # type: ignore[misc]
+        return zh
+
 import argparse
 import contextlib
 import datetime as dt
@@ -62,7 +68,7 @@ def _cross_process_lock(lock_path: Path, *, retries: int = 80, delay: float = 0.
                 if attempt + 1 < retries:
                     time.sleep(delay)
         if not acquired:
-            raise _CrossProcessLockTimeout(f"無法取得跨程序鎖: {lock_path.name}")
+            raise _CrossProcessLockTimeout(tr(f"無法取得跨程序鎖: {lock_path.name}", f"Could not acquire the cross-process lock: {lock_path.name}"))
         try:
             yield
         finally:
@@ -293,7 +299,7 @@ class SyncExcludeManager:
 
             self._skills_paused = paused
             if paused:
-                self.last_warning = "因暫時性讀取錯誤，本輪暫停技能同步"
+                self.last_warning = tr("因暫時性讀取錯誤，本輪暫停技能同步", "Skill sync paused for this round due to a temporary read error")
 
     @property
     def excluded_skills(self) -> Set[str]:
@@ -536,7 +542,7 @@ class SyncExcludeManager:
                         self.last_warning = f"{kind}_corrupt_backup_failed"
                         self._skills_paused = True
                         return "corrupt_backup_failed", None
-                    self.last_warning = "因暫時性讀取錯誤，本輪暫停技能同步"
+                    self.last_warning = tr("因暫時性讀取錯誤，本輪暫停技能同步", "Skill sync paused for this round due to a temporary read error")
                     self._skills_paused = True
                     return "read_error_paused", None
                 new_data, result = mutator(fresh_data)
@@ -647,24 +653,24 @@ class SyncExcludeManager:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="FEAT-05 技能刪除標記與同步排除清單管理 CLI")
-    parser.add_argument("--agents-home", type=Path, default=Path.home() / ".agents", help="agents 家目錄路徑")
-    parser.add_argument("--apply", action="store_true", help="實際寫入設定（預設僅乾跑預覽）")
+    parser = argparse.ArgumentParser(description=tr("FEAT-05 技能刪除標記與同步排除清單管理 CLI", "Manage skill tombstones and sync exclusions"))
+    parser.add_argument("--agents-home", type=Path, default=Path.home() / ".agents", help=tr("agents 家目錄路徑", "Path to the agents home directory"))
+    parser.add_argument("--apply", action="store_true", help=tr("實際寫入設定（預設僅乾跑預覽）", "Actually write the settings (default: dry-run preview)"))
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_add = sub.add_parser("exclude-add", help="新增排除技能或路徑樣式")
-    p_add.add_argument("target", help="技能名稱或相對路徑樣式")
-    p_add.add_argument("--path", action="store_true", help="將 target 視為相對路徑樣式")
+    p_add = sub.add_parser("exclude-add", help=tr("新增排除技能或路徑樣式", "Add an excluded skill or path pattern"))
+    p_add.add_argument("target", help=tr("技能名稱或相對路徑樣式", "Skill name or relative path pattern"))
+    p_add.add_argument("--path", action="store_true", help=tr("將 target 視為相對路徑樣式", "Treat target as a relative path pattern"))
 
-    p_rm = sub.add_parser("exclude-remove", help="移除排除技能或路徑樣式")
-    p_rm.add_argument("target", help="技能名稱或相對路徑樣式")
-    p_rm.add_argument("--path", action="store_true", help="將 target 視為相對路徑樣式")
+    p_rm = sub.add_parser("exclude-remove", help=tr("移除排除技能或路徑樣式", "Remove an excluded skill or path pattern"))
+    p_rm.add_argument("target", help=tr("技能名稱或相對路徑樣式", "Skill name or relative path pattern"))
+    p_rm.add_argument("--path", action="store_true", help=tr("將 target 視為相對路徑樣式", "Treat target as a relative path pattern"))
 
-    sub.add_parser("tombstone-list", help="列出目前刪除標記")
-    p_tc = sub.add_parser("tombstone-clear", help="清除指定技能之刪除標記")
-    p_tc.add_argument("skill", help="技能名稱")
+    sub.add_parser("tombstone-list", help=tr("列出目前刪除標記", "List current tombstones"))
+    p_tc = sub.add_parser("tombstone-clear", help=tr("清除指定技能之刪除標記", "Clear the tombstone for a skill"))
+    p_tc.add_argument("skill", help=tr("技能名稱", "Skill name"))
 
-    sub.add_parser("status", help="顯示目前排除與標記狀態")
+    sub.add_parser("status", help=tr("顯示目前排除與標記狀態", "Show current exclusions and tombstones"))
 
     args = parser.parse_args(argv)
     mgr = SyncExcludeManager(args.agents_home)
