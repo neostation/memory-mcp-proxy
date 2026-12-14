@@ -2,6 +2,7 @@
 
 # memory-mcp-proxy
 
+[![Tests](https://github.com/neostation/memory-mcp-proxy/actions/workflows/test.yml/badge.svg)](https://github.com/neostation/memory-mcp-proxy/actions/workflows/test.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)
 ![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg)
