@@ -69,6 +69,78 @@ Every apply leaves a backup in `~/.agents/backups/installer-<version>-<time>/`. 
 
 Follow the prompts for endpoint, bank and authentication; secrets are never echoed. To go back to local-only: `--hindsight-action disable --apply`.
 
+## Install and maintain through your AI assistant
+
+Besides running commands yourself, you can ask an AI assistant to do it. Assistants only preview first; **anything that writes (`--apply`) is confirmed with you**.
+
+**First install**: paste this to any AI assistant (Claude Code, Codex, Gemini CLI or Antigravity):
+
+> Install memory-mcp-proxy for me following the README at https://github.com/neostation/memory-mcp-proxy: download the latest Release bundle and verify SHA256SUMS, run `auto` as a preview and explain the changes, and only add `--apply` after I confirm.
+
+**Maintain by voice after installing**: run these two commands and assistants will understand the maintenance phrases:
+
+```sh
+./install.sh shim --apply      # create the memory-installer shortcut
+./install.sh trigger --apply   # add the maintenance trigger block to ~/.agents/AGENTS.md
+```
+
+| Say | What the assistant does |
+|---|---|
+| "memory install status" /「記憶安裝狀態」 | Show the current install status (runs directly) |
+| "install memory" /「記憶安裝」 | Preview a new install; applies only after you confirm |
+| "upgrade memory" /「記憶升級」 | Preview an upgrade or update; applies only after you confirm |
+| "repair memory" /「記憶修復」 | Preview repairing each assistant's connection; applies only after you confirm |
+
+The trigger block only pre-authorizes previews and status checks; every write or service change needs your explicit approval each time. To remove it: `./install.sh trigger --remove --apply`.
+
+## Per-assistant setup
+
+The installer detects and configures the assistants you have; to limit it, add `--clients claude,codex`. Each assistant gets two things: an **MCP connection** (so it can call this service's tools) and a **managed block in its global instructions file that imports `~/.agents/AGENTS.md`** (so it follows the shared rules). The managed block is marked `<!-- BEGIN MEMORY_MCP_POLICY_IMPORT -->`; your own content is left untouched.
+
+### Claude Code
+
+| Item | Location |
+|---|---|
+| MCP connection | Written to `~/.claude.json` via `claude mcp add --scope user` |
+| Global instructions | `~/.claude/CLAUDE.md` |
+| Skills | `~/.claude/skills` |
+
+- Requires a working `claude` command; without it, `~/.claude.json` is not edited directly and the result says manual wiring is needed.
+- Check: run `/mcp` in Claude Code and look for `memory-mcp-proxy`.
+
+### Codex
+
+| Item | Location |
+|---|---|
+| MCP connection | `[mcp_servers.memory_mcp_proxy]` in `~/.codex/config.toml` |
+| Global instructions | `~/.codex/AGENTS.md` |
+| Skills | `~/.codex/skills` |
+
+- If `config.toml` can't be parsed safely it is skipped rather than force-edited.
+- Check: run `/mcp` in Codex and look for `memory_mcp_proxy`.
+
+### Gemini CLI
+
+| Item | Location |
+|---|---|
+| MCP connection | `mcpServers` in `~/.gemini/settings.json` |
+| Global instructions | `~/.gemini/GEMINI.md` |
+| Skills | `~/.gemini/skills` |
+
+- Check: run `/mcp` in Gemini CLI.
+
+### Antigravity
+
+| Item | Location |
+|---|---|
+| MCP connection | `~/.gemini/config/mcp_config.json` (older location: `~/.gemini/antigravity/mcp_config.json`) |
+| Global instructions | Shares `~/.gemini/GEMINI.md` with Gemini CLI |
+| Skills | `~/.gemini/antigravity/skills` (Antigravity's built-in skills are managed by Antigravity; `skills` mode skips them by default) |
+
+- Check: `memory-mcp-proxy` should appear in Antigravity's MCP server settings.
+
+**Restart each assistant** after setup so the new MCP connection and instructions take effect.
+
 ## Sync across devices
 
 1. On the first device, generate a group key: `./install.sh pair --generate-key --group <group> --apply`

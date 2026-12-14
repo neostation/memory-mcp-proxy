@@ -66,6 +66,78 @@ memory-mcp-proxy 是在本機執行的 [MCP](https://modelcontextprotocol.io/) �
 
 依提示輸入端點、bank 與驗證方式；金鑰不會顯示在畫面上。切回純本機：`--hindsight-action disable --apply`。
 
+## 透過 AI 助理安裝與維護
+
+除了自己執行指令，也可以請 AI 助理代勞。助理只會先預覽，**任何實際寫入（`--apply`）都會先問過你**。
+
+**首次安裝**：把下面這段話貼給任一 AI 助理（Claude Code、Codex、Gemini CLI、Antigravity 皆可）：
+
+> 請依 https://github.com/neostation/memory-mcp-proxy 的 README 幫我安裝 memory-mcp-proxy：下載最新 Release 的安裝包並驗證 SHA256SUMS，先執行 `auto` 預覽並說明會做哪些變更，等我確認後再加 `--apply` 套用。
+
+**安裝後用說的維護**：執行下面兩個指令後，助理就認得維護用語：
+
+```sh
+./install.sh shim --apply      # 建立 memory-installer 快捷指令
+./install.sh trigger --apply   # 在 ~/.agents/AGENTS.md 加入維護觸發區塊
+```
+
+| 對助理說 | 助理會做的事 |
+|---|---|
+| 「記憶安裝狀態」／"memory install status" | 查看目前安裝狀態（可直接執行） |
+| 「記憶安裝」／"install memory" | 預覽全新安裝，確認後才套用 |
+| 「記憶升級」／"upgrade memory" | 預覽升級或更新，確認後才套用 |
+| 「記憶修復」／"repair memory" | 預覽修復各助理的連線設定，確認後才套用 |
+
+觸發區塊只預先允許「預覽」與「狀態查詢」；任何寫入或服務變更每次都需要你明確同意。移除觸發區塊：`./install.sh trigger --remove --apply`。
+
+## 各 AI 助理的設定
+
+安裝程式會自動偵測並設定已安裝的助理；只想處理部分助理時加 `--clients claude,codex`。每個助理會被設定兩件事：**MCP 連線**（讓助理能呼叫本服務的工具），以及在它的全域規範檔加入一段**引用 `~/.agents/AGENTS.md` 的受管區塊**（讓助理遵守共同規範）。受管區塊以 `<!-- BEGIN MEMORY_MCP_POLICY_IMPORT -->` 標記，你原有的內容不會被改動。
+
+### Claude Code
+
+| 項目 | 位置 |
+|---|---|
+| MCP 連線 | 由 `claude mcp add --scope user` 寫入 `~/.claude.json` |
+| 全域規範 | `~/.claude/CLAUDE.md` |
+| Skills | `~/.claude/skills` |
+
+- 需要可執行的 `claude` 指令；找不到時不會直接改寫 `~/.claude.json`，安裝結果會標示「需手動接線」。
+- 確認：在 Claude Code 中執行 `/mcp`，應看到 `memory-mcp-proxy`。
+
+### Codex
+
+| 項目 | 位置 |
+|---|---|
+| MCP 連線 | `~/.codex/config.toml` 的 `[mcp_servers.memory_mcp_proxy]` |
+| 全域規範 | `~/.codex/AGENTS.md` |
+| Skills | `~/.codex/skills` |
+
+- `config.toml` 格式無法安全判定時會略過，不會硬改。
+- 確認：在 Codex 中執行 `/mcp`，應看到 `memory_mcp_proxy`。
+
+### Gemini CLI
+
+| 項目 | 位置 |
+|---|---|
+| MCP 連線 | `~/.gemini/settings.json` 的 `mcpServers` |
+| 全域規範 | `~/.gemini/GEMINI.md` |
+| Skills | `~/.gemini/skills` |
+
+- 確認：在 Gemini CLI 中執行 `/mcp`。
+
+### Antigravity
+
+| 項目 | 位置 |
+|---|---|
+| MCP 連線 | `~/.gemini/config/mcp_config.json`（舊版位置 `~/.gemini/antigravity/mcp_config.json`） |
+| 全域規範 | 與 Gemini CLI 共用 `~/.gemini/GEMINI.md` |
+| Skills | `~/.gemini/antigravity/skills`（Antigravity 內建 skills 由它自行管理，`skills` 模式預設不寫入） |
+
+- 確認：在 Antigravity 的 MCP 伺服器設定中應看到 `memory-mcp-proxy`。
+
+所有助理設定完成後請**重新啟動助理**，新的 MCP 連線與規範才會生效。
+
 ## 多台設備同步
 
 1. 第一台產生群組金鑰：`./install.sh pair --generate-key --group <群組> --apply`
