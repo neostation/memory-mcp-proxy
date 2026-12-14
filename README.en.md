@@ -196,6 +196,18 @@ The installer auto-detects and configures installed assistants; pass `--clients 
 
 After configuring, **restart your assistants** for the new MCP connections and rules to take effect.
 
+### AI assistants installed later
+
+If you install a new AI assistant after memory-mcp-proxy (for example Codex or Antigravity later on), connect it in any of these ways, then restart that assistant:
+
+| Way | How |
+|---|---|
+| `nmem` (easiest) | Run `nmem` → choose `6 Update / repair the install` → review the preview and enter `y` |
+| Command | From the installer folder: macOS / Linux `./install.sh repair` to preview, `./install.sh repair --apply` to apply; Windows `.\install.ps1 repair`, `.\install.ps1 repair --apply` (or `memory-installer repair --apply` if you created the `memory-installer` command) |
+| Ask your assistant | "repair memory" /「記憶修復」 (after setting up the trigger in "Install and maintain through your AI assistant"); it previews first and applies only after you confirm |
+
+Repair only adds the MCP connection and the `@~/.agents/AGENTS.md` import for newly detected assistants; already configured assistants, the service and your memory data are left as they are. The new assistant also follows the shared rules and uses `~/.agents/skills`.
+
 ## Project scaffold (`project_health` / `project_scaffold`)
 
 Gives every new project a consistent starting point and lets different AI assistants hand off work to each other. No hooks need to be installed in any assistant — the MCP tools handle it directly.

@@ -27,7 +27,7 @@
   <rect x="272" y="80" width="230" height="130" rx="10" class="core"/>
   <text x="387" y="108" text-anchor="middle" class="t" font-weight="600">memory-mcp-proxy</text>
   <text x="387" y="134" text-anchor="middle" class="s">隱私閘門・.agentignore 檢查</text>
-  <text x="387" y="156" text-anchor="middle" class="s">本機 SQLite 全文索引記憶</text>
+  <text x="387" y="156" text-anchor="middle" class="s">共用記憶・AGENTS.md・skills</text>
   <text x="387" y="178" text-anchor="middle" class="s">同步規範檔與技能</text>
 
   <rect x="272" y="300" width="230" height="56" rx="10" class="opt"/>
@@ -46,5 +46,5 @@
   <text x="742" y="152" text-anchor="middle" class="t">memory-mcp-proxy</text><text x="742" y="172" text-anchor="middle" class="s">桌機</text>
   <rect x="645" y="196" width="195" height="56" rx="10" class="peer"/>
   <text x="742" y="220" text-anchor="middle" class="t">memory-mcp-proxy</text><text x="742" y="240" text-anchor="middle" class="s">工作機</text>
-  <text x="742" y="280" text-anchor="middle" class="s">新設備須人工核對指紋才會被信任</text>
+  <text x="742" y="280" text-anchor="middle" class="s">同一群組金鑰自動互信（nmem 管理）</text>
 </svg>

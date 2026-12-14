@@ -196,6 +196,18 @@ memory-mcp-proxy 是在本機執行的 [MCP](https://modelcontextprotocol.io/) �
 
 所有助理設定完成後請**重新啟動助理**，新的 MCP 連線與規範才會生效。
 
+### 之後才安裝的 AI 助理
+
+memory-mcp-proxy 裝好之後才安裝新的 AI 助理（例如後來才裝 Codex 或 Antigravity），用下列任一方式幫它接上服務，接好後重新啟動該助理即可：
+
+| 方式 | 做法 |
+|---|---|
+| `nmem`（最簡單） | 執行 `nmem` → 選 `6 更新／修復安裝` → 確認預覽後輸入 `y` |
+| 指令 | 在安裝包目錄：macOS / Linux `./install.sh repair` 預覽、`./install.sh repair --apply` 套用；Windows `.\install.ps1 repair`、`.\install.ps1 repair --apply`（已建立 `memory-installer` 指令時也可用 `memory-installer repair --apply`） |
+| 對 AI 助理說 | 「記憶修復」／"repair memory"（需先完成「透過 AI 助理安裝與維護」中的 trigger 設定），助理會先預覽，經你確認才套用 |
+
+修復只會為新偵測到的助理加入 MCP 連線與 `@~/.agents/AGENTS.md` 引用，不會更動已設定好的助理、服務或記憶資料；新助理也會自動依共同規範使用 `~/.agents/skills`。
+
 ## 專案骨架（project_health／project_scaffold）
 
 讓每個新專案都有一致的起點，並讓不同 AI 助理可以互相接手。不需要在各助理安裝任何 hook，由 MCP 工具直接處理。
