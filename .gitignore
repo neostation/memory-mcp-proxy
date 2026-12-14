@@ -76,3 +76,6 @@ feature_list.json
 progress.md
 init.sh
 init.py
+
+# graphify 知識圖譜輸出（本機分析用，不納入版本控制）
+graphify-out/
