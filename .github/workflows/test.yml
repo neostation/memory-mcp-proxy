@@ -29,7 +29,8 @@ jobs:
       PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10
+      # setup-uv 自 v10 起不提供浮動主版本標籤，必須寫完整版本
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           # 專案只用標準函式庫加執行時才取得的 cryptography，沒有依賴鎖定檔，快取無從失效，故關閉
           enable-cache: false
