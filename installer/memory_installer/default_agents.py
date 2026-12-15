@@ -81,6 +81,13 @@ _HEADER = """# AGENTS.md - Unified Agent Master Policy
   - 「記住：…」 / 「幫我記住…」 / "Remember: …" / "Remember that …" -> call `memory_retain` immediately and output the receipt.
   - 「查記憶：…」 / 「之前記過…」 / "Recall: …" / "What did I note about …" -> call `memory_recall` (or `memory_reflect` for synthesis).
   - 「記憶同步」 / 「記憶同步 <群組>」 / "Sync memory" / "Sync memory <group>" -> call `memory_sync` immediately (single-sided; peer stays passive).
+  - 「整理記憶」 / 「核對記憶」 / "Review memory" -> call `memory_consolidate`, check each item against the original files or records, then mark it with `memory_verify`.
+- [MEMORY_LAYERS] **Layered, verifiable memory (purpose: let any agent or device resume a project without re-asking the user):**
+  - Read before acting: on entering a project, read `memory_index` from `project_health` (verified notes only); look up details with `memory_recall`.
+  - Write little and only at milestones (task done, before handoff, end of work): failures and their lessons, verified rules, and decisions with reasons. No running logs, no transcripts.
+  - Retain with `kind` and `evidence` (file path + quote, or an event ID). Notes without evidence stay `unverified`: treat them as leads, never as facts, and never act on them without checking.
+  - Never record personal traits, habits, schedules, or devices of the user unless the user explicitly says "remember".
+  - When a note turns out wrong or outdated, mark it with `memory_verify` (`wrong` / `stale`) instead of writing a contradicting note.
 - [MEMORY_STRICT_OVERRIDE] **PROHIBITED PATTERNS:** Never write durable memories as `.md` files or external note-app notes (e.g. Obsidian) (the agent's own memory is `memory_retain`), and **never call raw `hindsight-memory` `retain`, `sync_retain`, or `delete_*` directly** (enforced by local ACL veto on `memory-mcp-proxy`). **Exception (host built-in memory):** an agent's own CLI or Desktop app may read and write the standalone memory files that the app itself manages in its own directory. This is the app's native mechanism, not a substitute for `memory_retain`: facts the user wants kept across agents and devices still go through `memory_retain`; never write such files into the project tree, `~/.agents/`, or an Obsidian vault.
 - [RECEIPT_FORMAT] After durable memory submission, output the exact transparent Memory Gateway Receipt in a ```text code block:
 ```text

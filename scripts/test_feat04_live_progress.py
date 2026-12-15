@@ -443,7 +443,7 @@ class TestToolRegistration(unittest.TestCase):
         self.assertIn("memory_sync_status", proxy.ALLOWED_TOOLS)
         sync = next(t for t in proxy.TOOL_DEFINITIONS if t["name"] == "memory_sync")
         self.assertIn("background", sync["inputSchema"]["properties"])
-        self.assertIn("9 tools", proxy.PROXY_INSTRUCTIONS)
+        self.assertIn("11 tools", proxy.PROXY_INSTRUCTIONS)
 
     def test_sync_background_arg_must_be_boolean(self):
         svc = SimpleNamespace(sync_jobs=SimpleNamespace(run=lambda kw, background: {"ok": True}))

@@ -251,6 +251,33 @@ The default `AGENTS.md` teaches AI assistants these phrases (in English or Chine
 | `"Remember: …" /「記住：…」` | Write to memory |
 | `"Recall: …" /「查記憶：…」` | Search memory |
 | `"Sync memory" /「記憶同步」` | Sync with other devices immediately |
+| `"Review memory" /「整理記憶」` | List notes awaiting review; check them against the original files and mark them right or wrong |
+
+## Automatic memory: layered and verifiable
+
+When a different AI assistant or another device picks up a project, it knows where things stand as soon as it enters, without you repeating yourself. The design follows Anthropic's "The components of agent memory": write down little but important things on the spot, then check and tidy them later.
+
+| Layer | Contents | Rule |
+|---|---|---|
+| Original records | journals (append-only, synced across devices) | The factual basis for every note |
+| Notes | `memory_retain` with a kind (fact / decision / failure lesson / rule), evidence (file + quoted text, or an event ID), and an owning assistant | Evidence is checked on write: passes = verified, none = unverified, mismatch = stale |
+| Project index | `memory_index` returned by `project_health` | Links to verified notes only, capped at 4 KB / 60 lines |
+
+**Fewer memory hallucinations**
+
+- Notes without evidence are leads only: searches flag them as unverified, and they never enter the project index.
+- The service checks evidence mechanically (file exists, quoted text still present, content hash), with no AI judgment.
+- On "Review memory", `memory_consolidate` lists unverified and stale notes with their evidence (read-only, writes nothing); the assistant checks them and marks each with `memory_verify`. Volatile and frequently used notes come first.
+- New unverified notes unused for 30 days are archived automatically (not deleted; `include_archived` still finds them). Memories from before the upgrade are never auto-archived.
+- The rules forbid recording your personal traits, habits, schedule, or devices unless you explicitly say "remember". There are no wiki-style summary pages, so no personal profile gets assembled.
+
+**No database bloat or SSD wear**
+
+- Writes happen only at milestones (task done, before a handoff, end of work); identical content is deduplicated and not written.
+- Structured notes are capped at 2048 characters; a status change is one small event; archiving is derived at query time and writes nothing.
+- Access counts accumulate in memory and are written to a local file at most every 5 minutes, never synced.
+- The WAL file is capped at 8 MB; free pages are reclaimed only above 20%, incrementally after the first time.
+- `storage` in `memory_status` shows database size, free-page ratio, and writes in the last 24 hours, and warns above 200 MB.
 
 ## MCP tools
 
@@ -258,7 +285,8 @@ The default `AGENTS.md` teaches AI assistants these phrases (in English or Chine
 |---|---|
 | `memory_retain` / `memory_recall` / `memory_reflect` | Write, search, and summarize memory |
 | `memory_sync` / `memory_sync_status` | Sync immediately, check progress |
-| `memory_status` | Health and sync diagnostics |
+| `memory_status` | Health, sync, and storage diagnostics |
+| `memory_verify` / `memory_consolidate` | Mark a note's status, list notes awaiting review |
 | `agentignore_check` | Check if a path is protected |
 | `project_health` / `project_scaffold` | Check and create project scaffold |
 

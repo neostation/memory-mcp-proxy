@@ -161,6 +161,10 @@ class ReplayEngine:
             cursor.execute("""
             CREATE INDEX IF NOT EXISTS idx_origin_device ON memory_events(origin_device);
             """)
+            # v1.6.0：筆記狀態事件依 action 查詢
+            cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_events_action ON memory_events(action, project_namespace);
+            """)
             cursor.execute("""
             CREATE TABLE IF NOT EXISTS memory_tombstones (
                 target_event_id TEXT NOT NULL,

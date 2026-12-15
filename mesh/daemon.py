@@ -213,6 +213,8 @@ _PORTABLE_MEMORY_FILES = frozenset({
     "memory/__init__.py",
     "memory/journal.py",
     "memory/replay.py",
+    "memory/notes.py",
+    "memory/i18n.py",
     "memory/privacy_guard.py",
     "memory/privacy_policy.json",
 })

@@ -64,12 +64,12 @@ def _load_i18n_tr() -> Callable[[str, str], str]:
 
 tr = _load_i18n_tr()
 
-PROXY_VERSION = "1.5.0"
+PROXY_VERSION = "1.6.0"
 PROXY_CODE_SHA256 = _hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 PROXY_INSTRUCTIONS = (
-    "Memory MCP Proxy (Option B v1.5.0) is the unified runtime for memory, cross-device P2P sync, "
+    "Memory MCP Proxy (Option B v1.6.0) is the unified runtime for memory, cross-device P2P sync, "
     "project scaffolding, and .agentignore security checks (zero host PreToolUse hooks required). "
-    "Use ONLY these 9 tools: "
+    "Use ONLY these 11 tools: "
     "(1) memory_recall / memory_reflect for Layer 1 memory.db and Layer 2 Hindsight reads; "
     "(2) memory_retain for durable memory persistence (Layer 1 privacy & .agentignore gate, SQLite commit, Hindsight outbox); "
     "(3) memory_sync for immediate single-sided cross-device P2P sync on '記憶同步' or 'sync memory' "
@@ -77,7 +77,9 @@ PROXY_INSTRUCTIONS = (
     "and memory_sync_status to read the live sync progress bar; "
     "(4) project_scaffold / project_health when creating or onboarding a project missing init.sh, init.py, feature_list.json, or progress.md; "
     "(5) agentignore_check to verify whether file paths are protected by global ~/.agents/agentignore or project .agentignore; "
-    "(6) memory_status for health, outbox, and P2P diagnostics. "
+    "(6) memory_status for health, outbox, storage, and P2P diagnostics; "
+    "(7) memory_verify / memory_consolidate for layered verifiable notes: retain with kind and evidence, "
+    "treat unverified notes as leads not facts, and re-check stale or unverified notes against original records. "
     "Forbidden: writing memory as .md/Obsidian notes, or calling raw hindsight-memory retain/sync_retain/delete_* directly."
 )
 DEFAULT_HOST = "127.0.0.1"
@@ -106,6 +108,8 @@ ALLOWED_TOOLS = frozenset({
     "project_scaffold",
     "project_health",
     "agentignore_check",
+    "memory_verify",
+    "memory_consolidate",
 })
 
 VETOED_TOOLS = frozenset({
@@ -1034,8 +1038,20 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "project_root": {
                     "type": "string",
-                    "description": "Optional project root directory used to resolve project .agentignore rules.",
+                    "description": "Optional project root directory used to resolve project .agentignore rules and relative evidence paths.",
                 },
+                "kind": {
+                    "type": "string",
+                    "enum": ["fact", "decision", "failure", "rule", "note"],
+                    "description": "Note type. Prefer failure lessons and verified rules; non-note kinds are capped at 2048 characters.",
+                },
+                "evidence": {
+                    "type": "array",
+                    "description": "Evidence checked mechanically: {type:'file', path, quote?, sha256?} or {type:'event', event_id}. Without evidence the note stays unverified and is never injected into the project index.",
+                    "items": {"type": "object"},
+                },
+                "owner": {"type": "string", "description": "Agent that owns this note."},
+                "volatility": {"type": "string", "enum": ["stable", "volatile"], "description": "volatile notes are re-checked first."},
             },
             "required": ["content"],
             "additionalProperties": False,
@@ -1058,6 +1074,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "include_remote": {
                     "type": "boolean",
                     "description": "If true, also query Hindsight read-only recall with graceful degradation.",
+                },
+                "include_archived": {
+                    "type": "boolean",
+                    "description": "Include archived notes (unverified, untouched for 30 days).",
                 },
             },
             "required": ["query"],
@@ -1161,6 +1181,37 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "memory_verify",
+        "description": "Set a note's status (verified/wrong/stale/unverified) after checking it against original records. verified with evidence is re-checked mechanically first. Written as a synced journal event.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "event_id": {"type": "string"},
+                "status": {"type": "string", "enum": ["verified", "wrong", "stale", "unverified"]},
+                "evidence": {"type": "array", "items": {"type": "object"}},
+                "reason": {"type": "string"},
+                "actor": {"type": "string"},
+                "project_root": {"type": "string", "description": "Base directory for relative evidence paths."},
+            },
+            "required": ["event_id", "status"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "memory_consolidate",
+        "description": "Read-only review list for 'dreaming': unverified, stale, or failing-recheck notes with their evidence, volatile and frequently used first. Writes nothing.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+                "recheck": {"type": "boolean"},
+                "project_root": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "project_health",
         "description": "Inspect project scaffold files and .agentignore rule availability without modifying disk.",
         "inputSchema": {
@@ -1169,6 +1220,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "project_root": {
                     "type": "string",
                     "description": "Project directory path to inspect.",
+                },
+                "project_id": {
+                    "type": "string",
+                    "description": "Memory project namespace for memory_index (defaults to the directory name).",
                 },
                 "herdr": {
                     "type": "boolean",
@@ -2224,6 +2279,14 @@ class BackgroundP2PSyncManager:
         return report
 
 
+class _DuplicateMemory(Exception):
+    """retain 去重：內容與同專案既有記憶相同，不再寫入。"""
+
+    def __init__(self, event_id: str):
+        super().__init__(event_id)
+        self.event_id = event_id
+
+
 class MemoryProxyService:
     """Core MCP request dispatcher, Layer 1 gateway, and Layer 2 async outbox worker."""
 
@@ -2255,6 +2318,10 @@ class MemoryProxyService:
         self._replay_engine_cls: Optional[Any] = None
 
         self._privacy_guard, self._journal_cls, self._replay_cls = _load_memory_modules(agents_home)
+        import importlib
+        self._notes = importlib.import_module("memory.notes")
+        # 存取統計：記憶體累積、合併寫入本機檔，不進 journal、不同步
+        self._access = self._notes.AccessTracker(self.memory_root / "note_access.json")
         self._load_hindsight_config, self._hindsight_client_cls = _load_hindsight_support(agents_home)
 
         self.memory_root.mkdir(parents=True, exist_ok=True)
@@ -2281,6 +2348,11 @@ class MemoryProxyService:
 
         self._worker_thread: Optional[threading.Thread] = None
         if start_worker:
+            # 空頁比例超過門檻才回收；平常不做任何額外寫入
+            try:
+                self._notes.maybe_reclaim(self.memory_db_path)
+            except Exception:
+                pass
             self._worker_thread = threading.Thread(
                 target=self._outbox_worker_loop,
                 name="memory-mcp-outbox-worker",
@@ -2296,6 +2368,10 @@ class MemoryProxyService:
         self.p2p.stop()
         if self._worker_thread is not None and self._worker_thread.is_alive():
             self._worker_thread.join(timeout=2.0)
+        try:
+            self._access.maybe_flush(force=True)
+        except Exception:
+            pass
 
     def get_hindsight_mode(self) -> tuple[str, str, Optional[dict[str, Any]], Optional[Any]]:
         """FEAT-06：單一函式判斷 Hindsight 模式（remote / local_only / error），每次呼叫即時重判免重啟。"""
@@ -2566,6 +2642,17 @@ class MemoryProxyService:
 
         local_only_arg = bool(args.get("local_only", False))
 
+        # v1.6.0 結構化筆記：類型、證據、負責者、易變度（全部未提供時維持舊行為）
+        try:
+            note_args = self._notes.parse_note_args(args)
+        except self._notes.NoteError as exc:
+            raise JSONRPCError(-32602, f"{exc.code}: {exc}") from exc
+        if note_args and note_args["kind"] != "note" and len(raw_content.strip()) > self._notes.NOTE_MAX_CHARS:
+            raise JSONRPCError(
+                -32602,
+                f"note_too_large: '{note_args['kind']}' notes are limited to {self._notes.NOTE_MAX_CHARS} characters; keep notes short and link details as evidence",
+            )
+
         raw_source_path = args.get("source_path")
         raw_proj_root = args.get("project_root")
         proj_root_path: Optional[Path] = None
@@ -2612,21 +2699,43 @@ class MemoryProxyService:
 
         # Layer 1 write under in-process threading.Lock
         event_id = ""
+        # 證據檢查與檔案讀取在鎖外進行（只讀），避免拖慢其他記憶操作與同步
+        note_meta: Optional[dict[str, Any]] = None
+        if note_args is not None:
+            note_meta = self._check_note_evidence(note_args, proj_root_path)
+        # 附證據的寫入不去重（新證據需要保存）；內容被隱私遮罩過也不去重（避免遮罩後碰撞）
+        allow_dedup = (note_args is None or not note_args["evidence"]) and sanitized_text == raw_content.strip()
         try:
             with self._layer1_lock:
+                if allow_dedup and self.memory_db_path.is_file():
+                    with closing(sqlite3.connect(str(self.memory_db_path), timeout=5.0)) as conn:
+                        try:
+                            duplicate_of = self._notes.find_duplicate(
+                                conn, project_id, sanitized_text,
+                                local_only=not allow_remote, privacy_layer=isolation_layer,
+                                note_key=self._notes.note_meta_key(note_args),
+                            )
+                        except sqlite3.Error:
+                            duplicate_of = None
+                    if duplicate_of is not None:
+                        raise _DuplicateMemory(duplicate_of)
+                retain_payload: dict[str, Any] = {
+                    "content": sanitized_text,
+                    "content_hash": self._notes.content_hash(sanitized_text),
+                    "session_id": session_id,
+                    "trigger": trigger,
+                    "tags": tags,
+                    "local_only": not allow_remote,
+                    "privacy_layer": isolation_layer,
+                    "timestamp": _utc_now(),
+                }
+                if note_meta is not None:
+                    retain_payload["note"] = note_meta
                 jm = self._journal_cls(memory_root=self.memory_root)
                 event = jm.append_event(
                     project_namespace=project_id,
                     action="memory_retain",
-                    payload={
-                        "content": sanitized_text,
-                        "session_id": session_id,
-                        "trigger": trigger,
-                        "tags": tags,
-                        "local_only": not allow_remote,
-                        "privacy_layer": isolation_layer,
-                        "timestamp": _utc_now(),
-                    },
+                    payload=retain_payload,
                 )
                 event_id = str(event.get("event_id") or "")
                 if not event_id:
@@ -2648,6 +2757,15 @@ class MemoryProxyService:
                         raise RuntimeError(
                             f"Layer 1 verification failed: {event_id} not persisted in memory.db"
                         )
+        except _DuplicateMemory as dup:
+            info = {"ok": True, "deduplicated": True, "event_id": dup.event_id, "project_id": project_id}
+            return {
+                "content": [{"type": "text", "text": tr(
+                    f"內容與既有記憶相同，未重複寫入（事件 ID: {dup.event_id}）",
+                    f"Same content already stored; not written again (event ID: {dup.event_id})")}],
+                "structuredContent": info,
+                "isError": False,
+            }
         except Exception as exc:
             err_msg = _safe_error_summary(exc)
             receipt_text = (
@@ -2717,8 +2835,16 @@ class MemoryProxyService:
             f"└─ 🌐 Layer 2 (Hindsight Index): {layer2_msg}\n"
             "```"
         )
+        structured: dict[str, Any] = {"ok": True, "deduplicated": False, "event_id": event_id, "project_id": project_id}
+        if note_meta is not None:
+            structured["note"] = {k: note_meta[k] for k in ("kind", "status", "volatility", "owner", "problems")}
+            if note_meta["status"] != "verified":
+                receipt_text += tr(
+                    f"\n筆記狀態：{note_meta['status']}（未驗證筆記只作為線索，不會放進專案索引）",
+                    f"\nNote status: {note_meta['status']} (unverified notes are leads only and are never put in the project index)")
         return {
             "content": [{"type": "text", "text": receipt_text}],
+            "structuredContent": structured,
             "isError": False,
         }
 
@@ -2880,6 +3006,8 @@ class MemoryProxyService:
                 event_rows.extend(conn.execute(sql, params).fetchall())
                 for row in event_rows:
                     event_id = str(row["event_id"])
+                    if row["action"] == "memory_note_status":
+                        continue
                     if event_id in seen_ids:
                         continue
                     try:
@@ -2915,6 +3043,7 @@ class MemoryProxyService:
                     results.append(
                         {
                             "id": event_id,
+                            "event_id": event_id,
                             "source": "memory_events",
                             "project_id": row["project_namespace"],
                             "created_at": row["timestamp"],
@@ -2957,8 +3086,13 @@ class MemoryProxyService:
         limit = max(1, min(limit, 100))
 
         include_remote = bool(args.get("include_remote", False))
+        include_archived = bool(args.get("include_archived", False))
 
-        local_results = self._search_local_db(query, project_id, limit)
+        # 多取一些候選，排除封存後仍盡量湊滿 limit
+        local_results = self._annotate_notes(
+            self._search_local_db(query, project_id, min(limit * 3, 300)), include_archived
+        )[:limit]
+        self._access.touch(r["event_id"] for r in local_results if r.get("event_id"))
         remote_results: list[Any] = []
         remote_status = "skipped"
 
@@ -2998,6 +3132,169 @@ class MemoryProxyService:
         }
         return {
             "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}],
+            "isError": False,
+        }
+
+    def _check_note_evidence(self, note_args: dict[str, Any], project_root: Optional[Path]) -> dict[str, Any]:
+        """淨化並機械驗證證據（鎖外、唯讀）；不合規的證據以參數錯誤回報。"""
+        matcher = AgentIgnoreMatcher(self.agents_home, project_root=project_root)
+        try:
+            evidence = self._notes.sanitize_evidence(
+                note_args["evidence"],
+                project_root=project_root,
+                is_ignored=lambda path: matcher.check_path(path)[0],
+                has_secret=self._privacy_guard.contains_secret_pattern,
+            )
+        except self._notes.NoteError as exc:
+            raise JSONRPCError(-32602, f"{exc.code}: {exc}") from exc
+        conn_ctx = None
+        if self.memory_db_path.is_file():
+            conn_ctx = closing(sqlite3.connect(f"file:{self.memory_db_path}?mode=ro", uri=True, timeout=5.0))
+        if conn_ctx is not None:
+            with conn_ctx as conn:
+                ok, problems = self._notes.check_evidence(evidence, project_root=project_root, conn=conn)
+        else:
+            ok, problems = self._notes.check_evidence(evidence, project_root=project_root, conn=None)
+        return dict(note_args, evidence=evidence, status=self._notes.initial_status(evidence, ok),
+                    checked_at=_utc_now(), problems=problems)
+
+    def _annotate_notes(self, results: list[dict[str, Any]], include_archived: bool) -> list[dict[str, Any]]:
+        """為 retain 結果附上筆記狀態；預設排除封存，非 verified 附上「未驗證」提醒。"""
+        ids = [r["event_id"] for r in results if r.get("action") == "memory_retain" and r.get("event_id")]
+        if not ids or not self.memory_db_path.is_file():
+            return results
+        with closing(sqlite3.connect(str(self.memory_db_path), timeout=5.0)) as conn:
+            statuses = self._notes.latest_status_events(conn)
+            marks = ",".join("?" * len(ids))
+            rows = {
+                str(r[0]): (r[1], r[2])
+                for r in conn.execute(
+                    f"SELECT event_id, timestamp, payload_json FROM memory_events WHERE event_id IN ({marks});", ids
+                ).fetchall()
+            }
+        out: list[dict[str, Any]] = []
+        for item in results:
+            row = rows.get(str(item.get("event_id"))) if item.get("action") == "memory_retain" else None
+            if row is None:
+                out.append(item)
+                continue
+            try:
+                payload = json.loads(row[1])
+            except Exception:
+                payload = {}
+            view = self._notes.note_view(str(item["event_id"]), row[0], payload if isinstance(payload, dict) else {}, statuses, self._access)
+            if view["status"] == "archived" and not include_archived:
+                continue
+            item["note_status"] = view["status"]
+            item["kind"] = view["kind"]
+            if view["status"] != "verified":
+                item["unverified_notice"] = tr(
+                    "未驗證或已失效：只能當線索，使用前請先對照原始檔案或紀錄確認",
+                    "Not verified or no longer valid: treat as a lead and confirm against the original files or records first")
+            out.append(item)
+        return out
+
+    def _tool_memory_verify(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        event_id = args.get("event_id")
+        status = args.get("status")
+        if not isinstance(event_id, str) or not event_id.strip():
+            raise JSONRPCError(-32602, "'event_id' must be a non-empty string")
+        if status not in self._notes.STATUSES:
+            raise JSONRPCError(-32602, "'status' must be verified, wrong, stale, or unverified")
+        event_id = event_id.strip()
+        try:
+            evidence = self._notes.normalize_evidence(args.get("evidence"))
+        except self._notes.NoteError as exc:
+            raise JSONRPCError(-32602, f"{exc.code}: {exc}") from exc
+        reason = str(args.get("reason") or "")[:500]
+        actor = str(args.get("actor") or "")[:64]
+        # 會同步的自由文字欄位同樣經過密鑰檢查
+        if self._privacy_guard.contains_secret_pattern(reason) or self._privacy_guard.contains_secret_pattern(actor):
+            raise JSONRPCError(-32602, "reason_secret: 'reason' or 'actor' looks like a secret; remove it")
+        proj_root = None
+        raw_root = args.get("project_root")
+        if isinstance(raw_root, str) and raw_root.strip():
+            cand = Path(raw_root.strip()).expanduser()
+            if cand.is_dir():
+                proj_root = cand.resolve()
+        if not self.memory_db_path.is_file():
+            raise JSONRPCError(-32602, "event_not_found")
+        if evidence:
+            checked = self._check_note_evidence({"evidence": evidence}, proj_root)
+            evidence = checked["evidence"]
+            if status == "verified" and checked["status"] != "verified":
+                raise JSONRPCError(-32602, "evidence_failed: " + "; ".join(checked["problems"]))
+        with self._layer1_lock:
+            with closing(sqlite3.connect(str(self.memory_db_path), timeout=5.0)) as conn:
+                row = conn.execute(
+                    "SELECT project_namespace FROM memory_events WHERE event_id = ? AND action = 'memory_retain';",
+                    (event_id,),
+                ).fetchone()
+                if row is None:
+                    raise JSONRPCError(-32602, "event_not_found")
+                project_id = str(row[0])
+                # 因果鏈：記下此刻看到的最新狀態事件，跨設備排序不依賴時鐘
+                current = self._notes.latest_status_events(conn, project_id, target=event_id).get(event_id)
+                prev = current["heads"] if current else []
+                if not evidence and current and current.get("evidence"):
+                    evidence = current["evidence"]  # 未附新證據時沿用目前有效的證據
+            jm = self._journal_cls(memory_root=self.memory_root)
+            ev = jm.append_event(
+                project_namespace=project_id,
+                action="memory_note_status",
+                payload={
+                    "target_event_id": event_id,
+                    "prev": prev,
+                    "status": status,
+                    "evidence": evidence,
+                    "reason": reason,
+                    "actor": actor,
+                    "timestamp": _utc_now(),
+                },
+            )
+            if self._replay_engine is None or self._replay_engine_cls is not self._replay_cls:
+                self._replay_engine = self._replay_cls(memory_root=self.memory_root)
+                self._replay_engine_cls = self._replay_cls
+            self._replay_engine.replay_all_journals()
+        info = {"ok": True, "event_id": event_id, "status": status, "status_event_id": ev.get("event_id")}
+        return {
+            "content": [{"type": "text", "text": json.dumps(info, ensure_ascii=False, indent=2)}],
+            "structuredContent": info,
+            "isError": False,
+        }
+
+    def _tool_memory_consolidate(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        raw_project = args.get("project_id")
+        project_id = raw_project.strip() if isinstance(raw_project, str) and raw_project.strip() else None
+        raw_limit = args.get("limit", 20)
+        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int):
+            raise JSONRPCError(-32602, "'limit' must be an integer")
+        recheck = bool(args.get("recheck", True))
+        proj_root = None
+        raw_root = args.get("project_root")
+        if isinstance(raw_root, str) and raw_root.strip():
+            cand = Path(raw_root.strip()).expanduser()
+            if cand.is_dir():
+                proj_root = cand.resolve()
+        items: list[dict[str, Any]] = []
+        if self.memory_db_path.is_file():
+            with closing(sqlite3.connect(f"file:{self.memory_db_path}?mode=ro", uri=True, timeout=5.0)) as conn:
+                matcher = AgentIgnoreMatcher(self.agents_home, project_root=proj_root)
+                items = self._notes.consolidate_candidates(
+                    conn, project_id, self._access, limit=raw_limit, recheck=recheck, project_root=proj_root,
+                    is_ignored=lambda path: matcher.check_path(path)[0],
+                )
+        info = {
+            "project_id": project_id,
+            "items": items,
+            "total": len(items),
+            "guide": tr(
+                "逐筆對照原始檔案或紀錄：正確就用 memory_verify 標 verified 並附證據；錯誤標 wrong；過時標 stale。此工具不寫入任何資料。",
+                "Check each item against original files or records: mark correct ones verified with evidence via memory_verify, wrong ones wrong, outdated ones stale. This tool writes nothing."),
+        }
+        return {
+            "content": [{"type": "text", "text": json.dumps(info, ensure_ascii=False, indent=2)}],
+            "structuredContent": info,
             "isError": False,
         }
 
@@ -3102,6 +3399,7 @@ class MemoryProxyService:
             "p2p_sync_port": self.p2p.sync_port,
             "p2p_groups_count": self.p2p.groups_count(),
             "last_sync_at": self.p2p.last_sync_at,
+            "storage": self._notes.storage_stats(self.memory_db_path),
         }
         return {
             "content": [
@@ -3213,6 +3511,21 @@ class MemoryProxyService:
             "global_agentignore_rules": matcher.global_rule_count,
             "project_agentignore_rules": matcher.project_rule_count,
         }
+        raw_pid = args.get("project_id")
+        index_project = raw_pid.strip() if isinstance(raw_pid, str) and raw_pid.strip() else project_dir.name
+        notes_mod = getattr(self, "_notes", None)
+        db_path = getattr(self, "memory_db_path", None)
+        if notes_mod is not None:
+            payload["memory_project_id"] = index_project
+            payload["memory_index"] = ""
+        if notes_mod is not None and db_path is not None and db_path.is_file():
+            try:
+                with closing(sqlite3.connect(f"file:{self.memory_db_path}?mode=ro", uri=True, timeout=5.0)) as conn:
+                    idx = notes_mod.build_memory_index(conn, index_project, getattr(self, "_access", None))
+                payload["memory_index"] = "\n".join(idx["lines"])
+                payload["memory_index_meta"] = {k: idx[k] for k in ("bytes", "verified_total", "truncated", "hint")}
+            except sqlite3.Error:
+                pass
         return {
             "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}],
             "isError": False,
@@ -3414,6 +3727,12 @@ class MemoryProxyService:
                     result = self._tool_project_health(tool_args)
                 elif tool_name == "agentignore_check":
                     result = self._tool_agentignore_check(tool_args)
+                elif tool_name == "memory_verify":
+                    result = self._tool_memory_verify(tool_args)
+                    if _hb is not None and not result.get("isError"):
+                        _hb.note_local_change()
+                elif tool_name == "memory_consolidate":
+                    result = self._tool_memory_consolidate(tool_args)
                 else:
                     result = self._tool_memory_status(tool_args)
             else:
