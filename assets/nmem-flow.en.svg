@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="14">
+  <style>
+    .bg{fill:#ffffff}
+    .lane{fill:#f6f8fa;stroke:#d0d7de;stroke-width:1}
+    .step{fill:#ffffff;stroke:#57606a;stroke-width:1.5}
+    .key{fill:#fff8c5;stroke:#9a6700;stroke-width:1.5}
+    .ok{fill:#dafbe1;stroke:#1a7f37;stroke-width:1.5}
+    .warn{fill:#ffebe9;stroke:#cf222e;stroke-width:1.5}
+    .t{fill:#1f2328}
+    .b{font-weight:600}
+    .s{fill:#57606a;font-size:12}
+    .ln{stroke:#57606a;stroke-width:1.5;fill:none;marker-end:url(#a)}
+    .kl{stroke:#9a6700;stroke-width:1.8;fill:none;stroke-dasharray:6 4;marker-end:url(#k)}
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#57606a"/></marker>
+    <marker id="k" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#9a6700"/></marker>
+  </defs>
+  <rect class="bg" x="0" y="0" width="960" height="400" rx="12"/>
+
+  <rect class="lane" x="16" y="16" width="928" height="100" rx="10"/>
+  <text x="32" y="44" class="t b">Device 1</text>
+  <rect class="step" x="150" y="40" width="170" height="52" rx="8"/><text x="235" y="63" text-anchor="middle" class="t">Run nmem</text><text x="235" y="82" text-anchor="middle" class="s">Available after install</text>
+  <path d="M320 66 L366 66" class="ln"/>
+  <rect class="step" x="370" y="40" width="190" height="52" rx="8"/><text x="465" y="63" text-anchor="middle" class="t">2 Create a sync group</text><text x="465" y="82" text-anchor="middle" class="s">Name it, e.g. home</text>
+  <path d="M560 66 L606 66" class="ln"/>
+  <rect class="key" x="610" y="40" width="210" height="52" rx="8"/><text x="715" y="63" text-anchor="middle" class="t">The group key is shown</text><text x="715" y="82" text-anchor="middle" class="s">Once only: save it safely</text>
+
+  <rect class="lane" x="16" y="136" width="928" height="100" rx="10"/>
+  <text x="32" y="164" class="t b">Devices 2+</text>
+  <rect class="step" x="150" y="160" width="170" height="52" rx="8"/><text x="235" y="183" text-anchor="middle" class="t">Install, run nmem</text><text x="235" y="202" text-anchor="middle" class="s">Same on every device</text>
+  <path d="M320 186 L366 186" class="ln"/>
+  <rect class="step" x="370" y="160" width="190" height="52" rx="8"/><text x="465" y="183" text-anchor="middle" class="t">3 Join a sync group</text><text x="465" y="202" text-anchor="middle" class="s">Same group name</text>
+  <path d="M560 186 L606 186" class="ln"/>
+  <rect class="key" x="610" y="160" width="150" height="52" rx="8"/><text x="685" y="183" text-anchor="middle" class="t">Paste the key</text><text x="685" y="202" text-anchor="middle" class="s">Input is hidden</text>
+  <path d="M760 186 L796 186" class="ln"/>
+  <rect class="ok" x="800" y="160" width="130" height="52" rx="8"/><text x="865" y="183" text-anchor="middle" class="t">Auto-trusted</text><text x="865" y="202" text-anchor="middle" class="s">Heartbeat sync</text>
+  <path d="M715 92 L700 156" class="kl"/>
+  <text x="716" y="130" class="s">Pass offline (never via chat)</text>
+
+  <rect class="lane" x="16" y="256" width="928" height="128" rx="10"/>
+  <text x="32" y="284" class="t b">Remove</text>
+  <rect class="step" x="150" y="280" width="170" height="52" rx="8"/><text x="235" y="303" text-anchor="middle" class="t">nmem → 4</text><text x="235" y="322" text-anchor="middle" class="s">Pick it from the list</text>
+  <path d="M320 306 L366 306" class="ln"/>
+  <rect class="warn" x="370" y="280" width="190" height="52" rx="8"/><text x="465" y="303" text-anchor="middle" class="t">Revoked, key rotated</text><text x="465" y="322" text-anchor="middle" class="s">It can no longer sync</text>
+  <path d="M560 306 L606 306" class="ln"/>
+  <rect class="key" x="610" y="280" width="320" height="52" rx="8"/><text x="770" y="303" text-anchor="middle" class="t">Other devices: nmem → 3, paste new key</text><text x="770" y="322" text-anchor="middle" class="s">Sync resumes</text>
+  <text x="150" y="362" class="s">Leave a group: nmem → 5 (key backed up first).   Devices must share a LAN (UDP 49200, TCP 49201).</text>
+</svg>

@@ -1,7 +1,4 @@
-# 測試工作流程
-# - 推送與 PR：只在 Ubuntu 執行（倉庫為 private 時節省 Actions 分鐘數；macOS 計費倍率 10、Windows 為 2）。
-# - 手動觸發（Actions → Tests → Run workflow）或推送版本標籤 v*：三平台完整執行。
-# 倉庫公開後標準執行環境免費，可把 push 也改為三平台（將下方 matrix 條件改為一律 full）。
+# 測試工作流程：推送到 main、PR、手動觸發與版本標籤皆在 Ubuntu／macOS／Windows 三平台執行（公開倉庫免費）。
 name: Tests
 
 on:
@@ -25,14 +22,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')) && '["ubuntu-latest","macos-latest","windows-latest"]' || '["ubuntu-latest"]') }}
+        os: [ubuntu-latest, macos-latest, windows-latest]
     timeout-minutes: 30
     env:
       MEMORY_INSTALLER_LANG: zh-TW
       PYTHONUTF8: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+        with:
+          # 專案只用標準函式庫加執行時才取得的 cryptography，沒有依賴鎖定檔，快取無從失效，故關閉
+          enable-cache: false
       - name: Installer tests
         working-directory: installer
         run: uv run --no-project --python 3.13 python -m unittest discover -s tests

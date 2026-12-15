@@ -49,7 +49,41 @@ memory-mcp-proxy is a local [MCP](https://modelcontextprotocol.io/) server. Clau
 
 **Restore a previous install**: every apply creates `~/.agents/backups/installer-<version>-<timestamp>/`. Run `restore.sh` (`restore.ps1` on Windows) inside it.
 
+## Uninstall
+
+Run `nmem` and choose `7 Uninstall` (easiest), or run from the unzipped installer folder:
+
+| | macOS / Linux | Windows (PowerShell) |
+|---|---|---|
+| Preview | `./install.sh uninstall` | `.\install.ps1 uninstall` |
+| Uninstall | `./install.sh uninstall --apply` | `.\install.ps1 uninstall --apply` |
+| Uninstall and delete all data | `./install.sh uninstall --apply --purge` | `.\install.ps1 uninstall --apply --purge` |
+
+Uninstalling will:
+
+- Stop and remove the background service.
+- Remove the `@~/.agents/AGENTS.md` import block added during installation from `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, and `~/.gemini/GEMINI.md` (your own content is preserved).
+- Remove the `memory-mcp-proxy` MCP connection from each assistant's config (Claude Code, Codex, Gemini CLI, Antigravity).
+- Remove the `nmem` and `memory-installer` commands.
+- Memory data, keys, skills, and `~/.agents/AGENTS.md` are **kept by default**; only `--purge` (or typing `DELETE` in the menu) archives `~/.agents` as a backup and deletes it.
+
+All modified or deleted files are backed up first to `.memory-mcp-proxy-uninstall-<timestamp>/` in your home directory. Run `restore_uninstall.py` inside it to restore the files, then re-run the installer to bring the service back.
+
+## Connect remote Hindsight (optional)
+
+[Hindsight](https://github.com/hindsightai/hindsight) is another open-source (MIT) AI agent memory service you can self-host (Docker) or use in the cloud. **Skip this section if you don't need it**; when enabled, memory is also written to Hindsight, queued when offline, and flushed once reconnected. This installer only configures the connection and does not install Hindsight itself.
+
+| | macOS / Linux | Windows (PowerShell) |
+|---|---|---|
+| Guided setup | `./install.sh hindsight --hindsight-action setup --apply` | `.\install.ps1 hindsight --hindsight-action setup --apply` |
+| Check status | `./install.sh hindsight --hindsight-action status` | `.\install.ps1 hindsight --hindsight-action status` |
+| Switch to local-only | `./install.sh hindsight --hindsight-action disable --apply` | `.\install.ps1 hindsight --hindsight-action disable --apply` |
+
+Follow the prompts to enter the endpoint, bank, and auth method; keys are hidden on screen.
+
 ## Multi-device sync (nmem)
+
+![nmem multi-device sync flow](assets/nmem-flow.en.svg)
 
 Run `nmem` in your terminal and pick an option by number:
 
@@ -87,69 +121,6 @@ Run `nmem` in your terminal and pick an option by number:
 - Devices must be on the same LAN with UDP 49200 and TCP 49201 reachable between them.
 - Tell your AI assistant `"Sync memory" /「記憶同步」` to trigger an immediate sync.
 - All devices must run the same major version (1.5.0 or later); older devices do not sync, and `p2p_outdated_peers` in `memory_status` lists the ones that need updating.
-
-## Uninstall
-
-Run `nmem` and choose `7 Uninstall` (easiest), or run from the unzipped installer folder:
-
-| | macOS / Linux | Windows (PowerShell) |
-|---|---|---|
-| Preview | `./install.sh uninstall` | `.\install.ps1 uninstall` |
-| Uninstall | `./install.sh uninstall --apply` | `.\install.ps1 uninstall --apply` |
-| Uninstall and delete all data | `./install.sh uninstall --apply --purge` | `.\install.ps1 uninstall --apply --purge` |
-
-Uninstalling will:
-
-- Stop and remove the background service.
-- Remove the `@~/.agents/AGENTS.md` import block added during installation from `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, and `~/.gemini/GEMINI.md` (your own content is preserved).
-- Remove the `memory-mcp-proxy` MCP connection from each assistant's config (Claude Code, Codex, Gemini CLI, Antigravity).
-- Remove the `nmem` and `memory-installer` commands.
-- Memory data, keys, skills, and `~/.agents/AGENTS.md` are **kept by default**; only `--purge` (or typing `DELETE` in the menu) archives `~/.agents` as a backup and deletes it.
-
-All modified or deleted files are backed up first to `.memory-mcp-proxy-uninstall-<timestamp>/` in your home directory. Run `restore_uninstall.py` inside it to restore the files, then re-run the installer to bring the service back.
-
-## Connect remote Hindsight (optional)
-
-[Hindsight](https://github.com/hindsightai/hindsight) is another open-source (MIT) AI agent memory service you can self-host (Docker) or use in the cloud. **Skip this section if you don't need it**; when enabled, memory is also written to Hindsight, queued when offline, and flushed once reconnected. This installer only configures the connection and does not install Hindsight itself.
-
-| | macOS / Linux | Windows (PowerShell) |
-|---|---|---|
-| Guided setup | `./install.sh hindsight --hindsight-action setup --apply` | `.\install.ps1 hindsight --hindsight-action setup --apply` |
-| Check status | `./install.sh hindsight --hindsight-action status` | `.\install.ps1 hindsight --hindsight-action status` |
-| Switch to local-only | `./install.sh hindsight --hindsight-action disable --apply` | `.\install.ps1 hindsight --hindsight-action disable --apply` |
-
-Follow the prompts to enter the endpoint, bank, and auth method; keys are hidden on screen.
-
-## Shared skills
-
-`~/.agents/skills` is the shared skills folder for all AI assistants and syncs to your other devices along with your memory.
-
-- The default `AGENTS.md` tells each assistant to also look in `~/.agents/skills` when it needs a skill, and to install new skills there by default so other assistants inherit them automatically.
-- Assistants ask before installing, and skip if a skill with the same name already exists.
-- Each assistant's own skills folder is left untouched.
-
-## Install and maintain via an AI assistant
-
-**First-time install**: paste this prompt into any AI assistant (Claude Code, Codex, Gemini CLI, or Antigravity):
-
-> Install memory-mcp-proxy for me following the README at https://github.com/neostation/memory-mcp-proxy: download the latest Release bundle and verify SHA256SUMS, run `auto` as a preview and explain the changes, and only add `--apply` after I confirm.
-
-**Voice/chat maintenance after install**: run these two commands first so your assistant recognizes the maintenance phrases.
-
-| | macOS / Linux | Windows (PowerShell) |
-|---|---|---|
-| Create `memory-installer` command | `./install.sh shim --apply` | `.\install.ps1 shim --apply` |
-| Add maintenance trigger block | `./install.sh trigger --apply` | `.\install.ps1 trigger --apply` |
-| Remove trigger block | `./install.sh trigger --remove --apply` | `.\install.ps1 trigger --remove --apply` |
-
-| Say to your assistant | What the assistant does |
-|---|---|
-| `"memory install status" /「記憶安裝狀態」` | Check install status (runs directly) |
-| `"install memory" /「記憶安裝」` | Preview fresh install; applies only after you confirm |
-| `"upgrade memory" /「記憶升級」` | Preview upgrade or update; applies only after you confirm |
-| `"repair memory" /「記憶修復」` | Preview repair of assistant connections; applies only after you confirm |
-
-Assistants only preview first; **any write or service change requires your explicit confirmation every time**. For multi-device sync (creating, joining, or removing devices), use `nmem` directly instead of an AI assistant so keys never enter chat history.
 
 ## Per-assistant configuration
 
@@ -210,6 +181,37 @@ If you install a new AI assistant after memory-mcp-proxy (for example Codex or A
 | Ask your assistant | "repair memory" /「記憶修復」 (after setting up the trigger in "Install and maintain through your AI assistant"); it previews first and applies only after you confirm |
 
 Repair only adds the MCP connection and the `@~/.agents/AGENTS.md` import for newly detected assistants; already configured assistants, the service and your memory data are left as they are. The new assistant also follows the shared rules and uses `~/.agents/skills`.
+
+## Install and maintain via an AI assistant
+
+**First-time install**: paste this prompt into any AI assistant (Claude Code, Codex, Gemini CLI, or Antigravity):
+
+> Install memory-mcp-proxy for me following the README at https://github.com/neostation/memory-mcp-proxy: download the latest Release bundle and verify SHA256SUMS, run `auto` as a preview and explain the changes, and only add `--apply` after I confirm.
+
+**Voice/chat maintenance after install**: run these two commands first so your assistant recognizes the maintenance phrases.
+
+| | macOS / Linux | Windows (PowerShell) |
+|---|---|---|
+| Create `memory-installer` command | `./install.sh shim --apply` | `.\install.ps1 shim --apply` |
+| Add maintenance trigger block | `./install.sh trigger --apply` | `.\install.ps1 trigger --apply` |
+| Remove trigger block | `./install.sh trigger --remove --apply` | `.\install.ps1 trigger --remove --apply` |
+
+| Say to your assistant | What the assistant does |
+|---|---|
+| `"memory install status" /「記憶安裝狀態」` | Check install status (runs directly) |
+| `"install memory" /「記憶安裝」` | Preview fresh install; applies only after you confirm |
+| `"upgrade memory" /「記憶升級」` | Preview upgrade or update; applies only after you confirm |
+| `"repair memory" /「記憶修復」` | Preview repair of assistant connections; applies only after you confirm |
+
+Assistants only preview first; **any write or service change requires your explicit confirmation every time**. For multi-device sync (creating, joining, or removing devices), use `nmem` directly instead of an AI assistant so keys never enter chat history.
+
+## Shared skills
+
+`~/.agents/skills` is the shared skills folder for all AI assistants and syncs to your other devices along with your memory.
+
+- The default `AGENTS.md` tells each assistant to also look in `~/.agents/skills` when it needs a skill, and to install new skills there by default so other assistants inherit them automatically.
+- Assistants ask before installing, and skip if a skill with the same name already exists.
+- Each assistant's own skills folder is left untouched.
 
 ## Project scaffold (`project_health` / `project_scaffold`)
 

@@ -49,7 +49,41 @@ memory-mcp-proxy 是在本機執行的 [MCP](https://modelcontextprotocol.io/) �
 
 **還原某次安裝**：每次套用都會留下 `~/.agents/backups/installer-<版本>-<時間>/`，執行其中的 `restore.sh`（Windows：`restore.ps1`）。
 
+## 解除安裝
+
+執行 `nmem` 選 `7 解除安裝`（最簡單），或在安裝包解壓後的目錄執行：
+
+| | macOS / Linux | Windows（PowerShell） |
+|---|---|---|
+| 預覽 | `./install.sh uninstall` | `.\install.ps1 uninstall` |
+| 解除安裝 | `./install.sh uninstall --apply` | `.\install.ps1 uninstall --apply` |
+| 連同資料全部刪除 | `./install.sh uninstall --apply --purge` | `.\install.ps1 uninstall --apply --purge` |
+
+解除安裝會：
+
+- 停止並移除背景服務。
+- 從 `~/.claude/CLAUDE.md`、`~/.codex/AGENTS.md`、`~/.gemini/GEMINI.md` 移除安裝時加入的 `@~/.agents/AGENTS.md` 引用區塊（你原本的內容保留）。
+- 移除各助理設定中的 `memory-mcp-proxy` MCP 連線（Claude Code、Codex、Gemini CLI、Antigravity）。
+- 移除 `nmem` 與 `memory-installer` 指令。
+- 記憶資料、金鑰、skills 與 `~/.agents/AGENTS.md` **預設保留**；加 `--purge`（或在選單輸入 `DELETE`）才會把整個 `~/.agents` 打包備份後刪除。
+
+所有被修改或刪除的檔案都會先備份到家目錄下的 `.memory-mcp-proxy-uninstall-<時間>/`，執行其中的 `restore_uninstall.py` 即可還原檔案；之後重新執行安裝程式即可恢復服務。
+
+## 連接遠端 Hindsight（選用）
+
+[Hindsight](https://github.com/hindsightai/hindsight) 是另一個開源（MIT）的 AI 代理記憶服務，可自行架設（Docker）或使用其雲端版本。**不需要時可略過本節**；啟用後，記憶會同時寫入 Hindsight，離線時先排入佇列，恢復連線後補送。本安裝程式只設定連線，不會安裝 Hindsight 本身。
+
+| | macOS / Linux | Windows（PowerShell） |
+|---|---|---|
+| 引導式設定 | `./install.sh hindsight --hindsight-action setup --apply` | `.\install.ps1 hindsight --hindsight-action setup --apply` |
+| 查看狀態 | `./install.sh hindsight --hindsight-action status` | `.\install.ps1 hindsight --hindsight-action status` |
+| 切回純本機 | `./install.sh hindsight --hindsight-action disable --apply` | `.\install.ps1 hindsight --hindsight-action disable --apply` |
+
+依提示輸入端點、bank 與驗證方式；金鑰不會顯示在畫面上。
+
 ## 多台設備同步（nmem）
+
+![nmem 多台設備同步流程](assets/nmem-flow.svg)
 
 在終端機輸入 `nmem`，用數字選擇要做的事：
 
@@ -87,69 +121,6 @@ memory-mcp-proxy 是在本機執行的 [MCP](https://modelcontextprotocol.io/) �
 - 設備需在同一個區域網路，並互通 UDP 49200 與 TCP 49201。
 - 對 AI 助理說「記憶同步」／"Sync memory" 可立即同步一次。
 - 所有設備需使用相同主要版本（1.5.0 起）；舊版設備不會同步，`memory_status` 的 `p2p_outdated_peers` 會列出需要更新的設備。
-
-## 解除安裝
-
-執行 `nmem` 選 `7 解除安裝`（最簡單），或在安裝包解壓後的目錄執行：
-
-| | macOS / Linux | Windows（PowerShell） |
-|---|---|---|
-| 預覽 | `./install.sh uninstall` | `.\install.ps1 uninstall` |
-| 解除安裝 | `./install.sh uninstall --apply` | `.\install.ps1 uninstall --apply` |
-| 連同資料全部刪除 | `./install.sh uninstall --apply --purge` | `.\install.ps1 uninstall --apply --purge` |
-
-解除安裝會：
-
-- 停止並移除背景服務。
-- 從 `~/.claude/CLAUDE.md`、`~/.codex/AGENTS.md`、`~/.gemini/GEMINI.md` 移除安裝時加入的 `@~/.agents/AGENTS.md` 引用區塊（你原本的內容保留）。
-- 移除各助理設定中的 `memory-mcp-proxy` MCP 連線（Claude Code、Codex、Gemini CLI、Antigravity）。
-- 移除 `nmem` 與 `memory-installer` 指令。
-- 記憶資料、金鑰、skills 與 `~/.agents/AGENTS.md` **預設保留**；加 `--purge`（或在選單輸入 `DELETE`）才會把整個 `~/.agents` 打包備份後刪除。
-
-所有被修改或刪除的檔案都會先備份到家目錄下的 `.memory-mcp-proxy-uninstall-<時間>/`，執行其中的 `restore_uninstall.py` 即可還原檔案；之後重新執行安裝程式即可恢復服務。
-
-## 連接遠端 Hindsight（選用）
-
-[Hindsight](https://github.com/hindsightai/hindsight) 是另一個開源（MIT）的 AI 代理記憶服務，可自行架設（Docker）或使用其雲端版本。**不需要時可略過本節**；啟用後，記憶會同時寫入 Hindsight，離線時先排入佇列，恢復連線後補送。本安裝程式只設定連線，不會安裝 Hindsight 本身。
-
-| | macOS / Linux | Windows（PowerShell） |
-|---|---|---|
-| 引導式設定 | `./install.sh hindsight --hindsight-action setup --apply` | `.\install.ps1 hindsight --hindsight-action setup --apply` |
-| 查看狀態 | `./install.sh hindsight --hindsight-action status` | `.\install.ps1 hindsight --hindsight-action status` |
-| 切回純本機 | `./install.sh hindsight --hindsight-action disable --apply` | `.\install.ps1 hindsight --hindsight-action disable --apply` |
-
-依提示輸入端點、bank 與驗證方式；金鑰不會顯示在畫面上。
-
-## Skills 共用
-
-`~/.agents/skills` 是所有 AI 助理共用的 skills 資料夾，會隨記憶同步到你的其他設備。
-
-- 預設 `AGENTS.md` 會告訴每個助理：需要 skill 時也到 `~/.agents/skills` 找；安裝新 skill 時預設裝到這裡，讓其他助理自動繼承。
-- 助理安裝前會先問你，且同名 skill 已存在時不會重複安裝。
-- 各助理原本的 skills 資料夾不受影響。
-
-## 透過 AI 助理安裝與維護
-
-**首次安裝**：把下面這段話貼給任一 AI 助理（Claude Code、Codex、Gemini CLI、Antigravity 皆可）：
-
-> 請依 https://github.com/neostation/memory-mcp-proxy 的 README 幫我安裝 memory-mcp-proxy：下載最新 Release 的安裝包並驗證 SHA256SUMS，先執行 `auto` 預覽並說明會做哪些變更，等我確認後再加 `--apply` 套用。
-
-**安裝後用說的維護**：先執行下面兩個指令，助理就認得維護用語。
-
-| | macOS / Linux | Windows（PowerShell） |
-|---|---|---|
-| 建立 `memory-installer` 指令 | `./install.sh shim --apply` | `.\install.ps1 shim --apply` |
-| 加入維護觸發區塊 | `./install.sh trigger --apply` | `.\install.ps1 trigger --apply` |
-| 移除觸發區塊 | `./install.sh trigger --remove --apply` | `.\install.ps1 trigger --remove --apply` |
-
-| 對助理說 | 助理會做的事 |
-|---|---|
-| 「記憶安裝狀態」／"memory install status" | 查看安裝狀態（可直接執行） |
-| 「記憶安裝」／"install memory" | 預覽全新安裝，確認後才套用 |
-| 「記憶升級」／"upgrade memory" | 預覽升級或更新，確認後才套用 |
-| 「記憶修復」／"repair memory" | 預覽修復各助理的連線設定，確認後才套用 |
-
-助理只會先預覽；**任何寫入或服務變更每次都需要你明確同意**。多台設備同步（建立、加入、移除設備）請自己用 `nmem` 操作，不透過 AI 助理，避免金鑰進入對話紀錄。
 
 ## 各 AI 助理的設定
 
@@ -210,6 +181,37 @@ memory-mcp-proxy 裝好之後才安裝新的 AI 助理（例如後來才裝 Code
 | 對 AI 助理說 | 「記憶修復」／"repair memory"（需先完成「透過 AI 助理安裝與維護」中的 trigger 設定），助理會先預覽，經你確認才套用 |
 
 修復只會為新偵測到的助理加入 MCP 連線與 `@~/.agents/AGENTS.md` 引用，不會更動已設定好的助理、服務或記憶資料；新助理也會自動依共同規範使用 `~/.agents/skills`。
+
+## 透過 AI 助理安裝與維護
+
+**首次安裝**：把下面這段話貼給任一 AI 助理（Claude Code、Codex、Gemini CLI、Antigravity 皆可）：
+
+> 請依 https://github.com/neostation/memory-mcp-proxy 的 README 幫我安裝 memory-mcp-proxy：下載最新 Release 的安裝包並驗證 SHA256SUMS，先執行 `auto` 預覽並說明會做哪些變更，等我確認後再加 `--apply` 套用。
+
+**安裝後用說的維護**：先執行下面兩個指令，助理就認得維護用語。
+
+| | macOS / Linux | Windows（PowerShell） |
+|---|---|---|
+| 建立 `memory-installer` 指令 | `./install.sh shim --apply` | `.\install.ps1 shim --apply` |
+| 加入維護觸發區塊 | `./install.sh trigger --apply` | `.\install.ps1 trigger --apply` |
+| 移除觸發區塊 | `./install.sh trigger --remove --apply` | `.\install.ps1 trigger --remove --apply` |
+
+| 對助理說 | 助理會做的事 |
+|---|---|
+| 「記憶安裝狀態」／"memory install status" | 查看安裝狀態（可直接執行） |
+| 「記憶安裝」／"install memory" | 預覽全新安裝，確認後才套用 |
+| 「記憶升級」／"upgrade memory" | 預覽升級或更新，確認後才套用 |
+| 「記憶修復」／"repair memory" | 預覽修復各助理的連線設定，確認後才套用 |
+
+助理只會先預覽；**任何寫入或服務變更每次都需要你明確同意**。多台設備同步（建立、加入、移除設備）請自己用 `nmem` 操作，不透過 AI 助理，避免金鑰進入對話紀錄。
+
+## Skills 共用
+
+`~/.agents/skills` 是所有 AI 助理共用的 skills 資料夾，會隨記憶同步到你的其他設備。
+
+- 預設 `AGENTS.md` 會告訴每個助理：需要 skill 時也到 `~/.agents/skills` 找；安裝新 skill 時預設裝到這裡，讓其他助理自動繼承。
+- 助理安裝前會先問你，且同名 skill 已存在時不會重複安裝。
+- 各助理原本的 skills 資料夾不受影響。
 
 ## 專案骨架（project_health／project_scaffold）
 

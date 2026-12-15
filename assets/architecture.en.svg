@@ -1,50 +1,71 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 870 380" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="14">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 470" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="14">
   <style>
+    .bg{fill:#ffffff}
     .box{fill:#f6f8fa;stroke:#57606a;stroke-width:1.5}
     .core{fill:#ddf4ff;stroke:#0969da;stroke-width:2}
     .peer{fill:#dafbe1;stroke:#1a7f37;stroke-width:1.5}
+    .proj{fill:#fbefff;stroke:#8250df;stroke-width:1.5}
     .opt{fill:#fff8c5;stroke:#9a6700;stroke-width:1.5;stroke-dasharray:5 4}
     .t{fill:#1f2328}
+    .b{font-weight:600}
     .s{fill:#57606a;font-size:12}
     .ln{stroke:#57606a;stroke-width:1.5;fill:none;marker-end:url(#a)}
+    .hand{stroke:#8250df;stroke-width:1.8;fill:none;stroke-dasharray:6 4;marker-end:url(#p)}
     .p2p{stroke:#1a7f37;stroke-width:2;fill:none;marker-end:url(#g);marker-start:url(#gs)}
   </style>
   <defs>
     <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#57606a"/></marker>
+    <marker id="p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#8250df"/></marker>
     <marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#1a7f37"/></marker>
     <marker id="gs" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M10 0L0 5L10 10z" fill="#1a7f37"/></marker>
   </defs>
-  <rect x="0" y="0" width="870" height="380" rx="12" fill="#ffffff"/>
+  <rect class="bg" x="0" y="0" width="960" height="470" rx="12"/>
 
-  <text x="20" y="28" class="t" font-weight="600">This computer</text>
-  <rect x="20" y="64" width="150" height="40" rx="8" class="box"/><text x="95" y="89" text-anchor="middle" class="t">Claude Code</text>
-  <rect x="20" y="125" width="150" height="40" rx="8" class="box"/><text x="95" y="150" text-anchor="middle" class="t">Codex</text>
-  <rect x="20" y="186" width="150" height="40" rx="8" class="box"/><text x="95" y="211" text-anchor="middle" class="t">Antigravity</text>
+  <text x="24" y="32" class="t b">This computer</text>
+  <text x="190" y="52" class="s">MCP · local only · token</text>
+  <rect x="24" y="48" width="150" height="40" rx="8" class="box"/><text x="99" y="73" text-anchor="middle" class="t">Claude Code</text>
+  <rect x="24" y="100" width="150" height="40" rx="8" class="box"/><text x="99" y="125" text-anchor="middle" class="t">Codex</text>
+  <rect x="24" y="152" width="150" height="40" rx="8" class="box"/><text x="99" y="177" text-anchor="middle" class="t">Antigravity</text>
+  <path d="M174 68 L278 104" class="ln"/><path d="M174 120 L278 120" class="ln"/><path d="M174 172 L278 136" class="ln"/>
 
-  <path d="M170 84 L268 132" class="ln"/><path d="M170 145 L268 145" class="ln"/><path d="M170 206 L268 158" class="ln"/>
-  <text x="20" y="266" class="s">MCP: 127.0.0.1:49210</text><text x="20" y="284" class="s">Local only · token auth</text>
+  <rect x="282" y="56" width="250" height="132" rx="10" class="core"/>
+  <text x="407" y="84" text-anchor="middle" class="t b">memory-mcp-proxy</text>
+  <text x="407" y="108" text-anchor="middle" class="s">Shared memory (full-text)</text>
+  <text x="407" y="128" text-anchor="middle" class="s">Shared AGENTS.md rules · skills</text>
+  <text x="407" y="148" text-anchor="middle" class="s">Privacy gate · .agentignore</text>
+  <text x="407" y="168" text-anchor="middle" class="s">Heartbeat sync (only on change)</text>
 
-  <rect x="272" y="80" width="230" height="130" rx="10" class="core"/>
-  <text x="387" y="108" text-anchor="middle" class="t" font-weight="600">memory-mcp-proxy</text>
-  <text x="387" y="134" text-anchor="middle" class="s">Privacy gate, .agentignore</text>
-  <text x="387" y="156" text-anchor="middle" class="s">Memory, AGENTS.md, skills</text>
-  <text x="387" y="178" text-anchor="middle" class="s">Syncs policies and skills</text>
+  <rect x="24" y="214" width="150" height="56" rx="10" class="opt"/>
+  <text x="99" y="238" text-anchor="middle" class="t">Hindsight (optional)</text>
+  <text x="99" y="258" text-anchor="middle" class="s">Remote memory</text>
+  <path d="M282 176 L178 226" class="ln"/>
 
-  <rect x="272" y="300" width="230" height="56" rx="10" class="opt"/>
-  <text x="387" y="324" text-anchor="middle" class="t">Remote Hindsight (optional)</text>
-  <text x="387" y="344" text-anchor="middle" class="s">Queued while offline</text>
-  <path d="M387 210 L387 296" class="ln"/>
+  <rect x="24" y="300" width="508" height="140" rx="10" class="proj"/>
+  <text x="40" y="324" class="t b">Your project folder (scaffold)</text>
+  <text x="40" y="346" class="s">docs/handoff.md: owner · goal · done · next steps</text>
+  <text x="40" y="364" class="s">progress.md · feature_list.json: progress and tasks</text>
+  <rect x="40" y="380" width="140" height="42" rx="8" class="box"/><text x="110" y="406" text-anchor="middle" class="t">Agent A writes</text>
+  <rect x="376" y="380" width="140" height="42" rx="8" class="box"/><text x="446" y="406" text-anchor="middle" class="t">Agent B resumes</text>
+  <path d="M180 401 L372 401" class="hand"/>
+  <text x="276" y="393" text-anchor="middle" class="s">Hand off</text>
+  <path d="M407 188 L407 296" class="ln"/>
+  <text x="414" y="250" class="s">Memory and rules</text>
 
-  <path d="M502 145 L640 145" class="p2p"/>
-  <text x="571" y="132" text-anchor="middle" class="s">P2P sync</text>
-  <text x="571" y="166" text-anchor="middle" class="s">AES-GCM</text>
+  <path d="M532 122 L696 122" class="p2p"/>
+  <text x="614" y="110" text-anchor="middle" class="s">Encrypted P2P sync</text>
+  <text x="614" y="142" text-anchor="middle" class="s">Same key = trusted</text>
 
-  <text x="645" y="28" class="t" font-weight="600">Your other computers</text>
-  <rect x="645" y="60" width="195" height="56" rx="10" class="peer"/>
-  <text x="742" y="84" text-anchor="middle" class="t">memory-mcp-proxy</text><text x="742" y="104" text-anchor="middle" class="s">Laptop</text>
-  <rect x="645" y="128" width="195" height="56" rx="10" class="peer"/>
-  <text x="742" y="152" text-anchor="middle" class="t">memory-mcp-proxy</text><text x="742" y="172" text-anchor="middle" class="s">Desktop</text>
-  <rect x="645" y="196" width="195" height="56" rx="10" class="peer"/>
-  <text x="742" y="220" text-anchor="middle" class="t">memory-mcp-proxy</text><text x="742" y="240" text-anchor="middle" class="s">Work PC</text>
-  <text x="742" y="280" text-anchor="middle" class="s">Same group key = trusted (nmem)</text>
+  <text x="700" y="32" class="t b">Your other computers (nmem)</text>
+  <rect x="700" y="48" width="236" height="140" rx="10" class="peer"/>
+  <text x="818" y="74" text-anchor="middle" class="t b">memory-mcp-proxy</text>
+  <text x="818" y="96" text-anchor="middle" class="s">Same memory · rules · skills</text>
+  <rect x="714" y="110" width="208" height="62" rx="8" class="box"/>
+  <text x="818" y="136" text-anchor="middle" class="t">AI assistant (other PC)</text>
+  <text x="818" y="156" text-anchor="middle" class="s">Continues the same project</text>
+
+  <rect x="700" y="208" width="236" height="44" rx="10" class="peer"/>
+  <text x="818" y="235" text-anchor="middle" class="t">3rd, 4th device… join to sync</text>
+
+  <path d="M818 252 L818 360 L536 360" class="hand"/>
+  <text x="680" y="350" text-anchor="middle" class="s">Open the project on another PC</text>
 </svg>
