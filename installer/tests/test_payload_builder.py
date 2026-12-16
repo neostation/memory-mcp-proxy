@@ -22,6 +22,8 @@ class TestPayloadBuilder(unittest.TestCase):
     def test_whitelist_mapping_excludes_sensitive_and_tests(self) -> None:
         self.assertEqual(build_payload.map_whitelist_path("scripts/memory_mcp_proxy.py"), "scripts/memory_mcp_proxy.py")
         self.assertEqual(build_payload.map_whitelist_path("scripts/manage_memory_mcp_proxy.py"), "scripts/manage_memory_mcp_proxy.py")
+        self.assertEqual(build_payload.map_whitelist_path("scripts/journal_compact.py"), "scripts/journal_compact.py")
+        self.assertEqual(build_payload.map_whitelist_path("memory/compaction.py"), "memory/compaction.py")
         self.assertEqual(build_payload.map_whitelist_path("mesh/daemon.py"), "mesh/daemon.py")
         self.assertEqual(
             build_payload.map_whitelist_path("memory/hindsight_client/common.py"),

@@ -48,10 +48,13 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, Mapping, Optional
 
 from memory.journal import JournalManager, journal_append_lock
+from memory.compaction import CompactedSet, CompactedSetError, _rewrite_journal_locked, event_id_hash
 from memory.replay import ReplayEngine, _retry_on_permission_error
 from mesh.discovery import (
     DEFAULT_DISCOVERY_PORT,
     DEFAULT_SYNC_PORT,
+    MIN_PROTO_VERSION,
+    PROTO_VERSION,
     create_discovery_packet,
     verify_discovery_packet,
 )
@@ -826,6 +829,8 @@ class MeshDaemon:
         base_scope = key_id if key_id else "default"
         self.sync_base_dir = self.memory_root / "sync_base" / base_scope
         self.vector_clock_file = self.memory_root / f"sync_vectors_{base_scope}.json"
+        # FEAT-170：已壓縮事件 ID 雜湊集合；送出與接收都依此攔截，避免回填
+        self.compacted = CompactedSet(Path(self.memory_root))
         self.sync_exclude = SyncExcludeManager(self.agents_root, clock=exclude_clock)
         self._applying_skills_lock = threading.Lock()
         self._applying_skills_counts: Dict[str, int] = {}
@@ -2195,8 +2200,11 @@ class MeshDaemon:
         journal_name: str,
         from_line: int,
         peer_event_ids: Optional[set[str]] = None,
+        peer_compacted: Optional[set[str]] = None,
     ) -> list[str]:
         p = self.journal_mgr.journals_dir / journal_name
+        # FEAT-170：本機或對端已壓縮的事件一律不送出
+        blocked = set(self.compacted.load()) | set(peer_compacted or ())
         if not p.exists():
             return []
         try:
@@ -2214,11 +2222,25 @@ class MeshDaemon:
                     eid = str(json.loads(s).get("event_id") or "")
                 except Exception:
                     eid = ""
+                if eid and blocked and event_id_hash(eid) in blocked:
+                    continue
                 if not eid or eid not in peer_event_ids:
                     out.append(self._redact_journal_line(s) + "\n")
             return out
 
-        return [self._redact_journal_line(line.rstrip("\r\n")) + "\n" for line in lines[from_line:] if line.strip()]
+        out = []
+        for line in lines[from_line:]:
+            if not line.strip():
+                continue
+            if blocked:
+                try:
+                    eid = str(json.loads(line).get("event_id") or "")
+                except Exception:
+                    eid = ""
+                if eid and event_id_hash(eid) in blocked:
+                    continue
+            out.append(self._redact_journal_line(line.rstrip("\r\n")) + "\n")
+        return out
 
     def _append_journal_lines(self, journal_name: str, lines: list[str]) -> int:
         if not lines:
@@ -2232,7 +2254,11 @@ class MeshDaemon:
     def _append_journal_lines_locked(self, p: Path, journal_name: str, lines: list[str]) -> int:
         """_append_journal_lines 的本體；呼叫端須持有 p 的 journal_append_lock。"""
         existing_ids = self._read_journal_event_ids(journal_name)
+        blocked = self.compacted.load()
+        existed_before = p.exists()
+        orig_size = p.stat().st_size if existed_before else 0
         added = 0
+        written_ids: set[str] = set()
         try:
             with open(p, "a", encoding="utf-8", newline="\n") as f:
                 for raw in lines:
@@ -2245,13 +2271,57 @@ class MeshDaemon:
                         eid = ""
                     if eid and eid in existing_ids:
                         continue
+                    # FEAT-170：拒收本機已壓縮的事件
+                    if eid and blocked and event_id_hash(eid) in blocked:
+                        continue
                     if eid:
                         existing_ids.add(eid)
+                        written_ids.add(eid)
                     f.write(s + "\n")
                     added += 1
+                if added > 0:
+                    f.flush()
+                    os.fsync(f.fileno())
+
+            # FIX-170L / FIX-170N：寫入並 fsync 後仍在同一把 J 鎖內複查已壓縮集合；
+            # 若有新寫入事件已進入集合則立即原子重寫移除並扣除新增筆數。
+            # 與寫入流程共用單一 try：寫入、flush、fsync、複查 load、移除重寫任一步失敗皆統一回滾。
+            if written_ids:
+                recheck_blocked = self.compacted.load()
+                late_blocked = {eid for eid in written_ids if event_id_hash(eid) in recheck_blocked}
+                if late_blocked:
+                    removed = _rewrite_journal_locked(p, late_blocked, skip_if_unchanged=True)
+                    added = max(0, added - removed)
             return added
-        except Exception:
-            return added
+        except Exception as write_exc:
+            # FIX-170M / FIX-170N：寫入／flush／fsync／寫入後複查／移除重寫任一步失敗時，
+            # 一律於持 J 鎖下截回原長度（新建檔則刪除）並 fsync，記錄錯誤後回傳 0。
+            rollback_ok = False
+            try:
+                if not existed_before:
+                    if p.exists():
+                        p.unlink()
+                else:
+                    with open(p, "r+b") as rf:
+                        rf.truncate(orig_size)
+                        rf.flush()
+                        os.fsync(rf.fileno())
+                rollback_ok = True
+            except Exception as rb_exc:
+                print(f"❌ [MeshDaemon] journal 寫入失敗後截回失敗 ({p.name}): {rb_exc}")
+
+            if rollback_ok:
+                print(f"❌ [MeshDaemon] journal 寫入失敗已截回原狀 ({p.name}): {write_exc}")
+                return 0
+
+            # 截回本身失敗時改執行寫入後複查移除已壓縮事件；複查或重寫也失敗則拋出例外中止本輪同步
+            if written_ids and p.exists():
+                recheck_blocked = self.compacted.load()
+                late_blocked = {eid for eid in written_ids if event_id_hash(eid) in recheck_blocked}
+                if late_blocked:
+                    _rewrite_journal_locked(p, late_blocked, skip_if_unchanged=True)
+            print(f"❌ [MeshDaemon] journal 寫入與截回失敗，已完成複查清理 ({p.name}): {write_exc}")
+            return 0
 
     # BUG-04：讀取期間檔案持續變動時，最多重新計數的次數
     _JOURNAL_COUNT_ATTEMPTS = 3
@@ -2354,9 +2424,28 @@ class MeshDaemon:
                 return
             if self.key_id and query.get("key_id") != self.key_id:
                 return
+            # FIX-170A：TCP 同步版本檢查；缺少或低於 MIN_PROTO_VERSION 一律中止並列入 outdated
+            q_proto = query.get("proto")
+            if not isinstance(q_proto, int) or isinstance(q_proto, bool) or q_proto < MIN_PROTO_VERSION:
+                self.outdated_peers[addr[0]] = time.time()
+                print(tr(
+                    f"⚠️ [MeshDaemon] 拒絕舊版協定同步請求 (peer={addr[0]}, proto={q_proto!r} < {MIN_PROTO_VERSION})",
+                    f"⚠️ [MeshDaemon] Rejected outdated sync query (peer={addr[0]}, proto={q_proto!r} < {MIN_PROTO_VERSION})",
+                ))
+                return
+            # FIX-170A：已壓縮集合損毀時失敗即封閉，中止本輪不送也不收 journal
+            try:
+                local_compacted = self.compacted.load()
+            except CompactedSetError as exc:
+                print(tr(
+                    f"❌ [MeshDaemon] 已壓縮集合讀取失敗，中止本輪同步: {exc}",
+                    f"❌ [MeshDaemon] Failed to load compacted set, aborting sync: {exc}",
+                ))
+                return
 
             peer_checkpoints = query.get("checkpoints", {})
             peer_event_ids_map = query.get("journal_event_ids") or {}
+            peer_compacted = set(query.get("compacted_event_hashes") or [])
             peer_skills = query.get("skills_manifest", {})
             peer_portable = query.get("portable_manifest")
 
@@ -2365,7 +2454,7 @@ class MeshDaemon:
             for j_file in self.journal_mgr.list_all_journals():
                 peer_line = peer_checkpoints.get(j_file.name, 0)
                 peer_ids = set(peer_event_ids_map[j_file.name]) if j_file.name in peer_event_ids_map else None
-                new_lines = self._read_journal_lines_for_peer(j_file.name, peer_line, peer_ids)
+                new_lines = self._read_journal_lines_for_peer(j_file.name, peer_line, peer_ids, peer_compacted)
                 if new_lines:
                     deltas_for_peer.append({"journal": j_file.name, "lines": new_lines})
             self.last_sync_stats["outgoing_events"] += sum(len(d["lines"]) for d in deltas_for_peer)
@@ -2395,10 +2484,12 @@ class MeshDaemon:
             my_event_ids = _perf_call(self.agents_root, "server", "own_mf_event_ids", self._get_all_journal_event_ids, )
             resp_payload: Dict[str, Any] = {
                 "type": "sync_response",
+                "proto": PROTO_VERSION,
                 "key_id": self.key_id,
                 "deltas": deltas_for_peer,
                 "my_checkpoints": my_status,
                 "my_journal_event_ids": my_event_ids,
+                "compacted_event_hashes": sorted(local_compacted),
                 "skills_packages": server_skills_packages,
                 "skills_requested": skills_needed_from_peer,
                 "portable_manifest": my_portable,
@@ -2566,11 +2657,22 @@ class MeshDaemon:
             local_hashes = {hashlib.sha256(rel.encode("utf-8", errors="surrogatepass")).hexdigest(): rel for rel in my_portable}
             active_retries = {h: rec for h, rec in retry_state.items() if h in local_hashes and isinstance(rec, dict)
                               and rec.get("sha256") == my_portable[local_hashes[h]]["sha256"]}
+            # FIX-170A：發起同步前先讀已壓縮集合，損毀時失敗即封閉，不送也不收
+            try:
+                local_compacted = self.compacted.load()
+            except CompactedSetError as exc:
+                print(tr(
+                    f"❌ [MeshDaemon] 已壓縮集合讀取失敗，中止同步: {exc}",
+                    f"❌ [MeshDaemon] Failed to load compacted set, aborting sync: {exc}",
+                ))
+                return False
             query_payload = {
                 "type": "watermark_query",
+                "proto": PROTO_VERSION,
                 "key_id": self.key_id,
                 "checkpoints": my_status,
                 "journal_event_ids": my_event_ids,
+                "compacted_event_hashes": sorted(local_compacted),
                 "skills_manifest": my_skills,
                 "portable_manifest": my_portable,
             }
@@ -2585,12 +2687,22 @@ class MeshDaemon:
             _, resp = _perf_call(self.agents_root, "client", "decrypt_response", self.transport.decrypt_payload, raw_resp)
             if self.key_id and resp.get("key_id") != self.key_id:
                 return False
+            # FIX-170A：檢查對端回應協定版本，缺少或低於 MIN_PROTO_VERSION 即中止並列入 outdated
+            r_proto = resp.get("proto")
+            if not isinstance(r_proto, int) or isinstance(r_proto, bool) or r_proto < MIN_PROTO_VERSION:
+                self.outdated_peers[peer_ip] = time.time()
+                print(tr(
+                    f"⚠️ [MeshDaemon] 拒絕舊版協定同步回應 (peer={peer_ip}, proto={r_proto!r} < {MIN_PROTO_VERSION})",
+                    f"⚠️ [MeshDaemon] Rejected outdated sync response (peer={peer_ip}, proto={r_proto!r} < {MIN_PROTO_VERSION})",
+                ))
+                return False
             self._emit_progress("apply_in")
 
             _apply_start = _perf_start()
             peer_deltas = resp.get("deltas", [])
             peer_checkpoints = resp.get("my_checkpoints", {})
             peer_event_ids_map = resp.get("my_journal_event_ids") or {}
+            peer_compacted = set(resp.get("compacted_event_hashes") or [])
             incoming_skills = resp.get("skills_packages", {})
             skills_requested = resp.get("skills_requested", [])
             peer_portable = resp.get("portable_manifest")
@@ -2653,7 +2765,7 @@ class MeshDaemon:
             for j_file in self.journal_mgr.list_all_journals():
                 peer_line = peer_checkpoints.get(j_file.name, 0)
                 peer_ids = set(peer_event_ids_map[j_file.name]) if j_file.name in peer_event_ids_map else None
-                new_lines = self._read_journal_lines_for_peer(j_file.name, peer_line, peer_ids)
+                new_lines = self._read_journal_lines_for_peer(j_file.name, peer_line, peer_ids, peer_compacted)
                 if new_lines:
                     deltas_for_peer.append({"journal": j_file.name, "lines": new_lines})
             self.last_sync_stats["outgoing_events"] += sum(len(d["lines"]) for d in deltas_for_peer)

@@ -39,6 +39,7 @@ except ImportError:  # pragma: no cover - Windows 專用
     except ImportError:
         msvcrt = None
 
+from memory.compaction import CompactedSet, event_id_hash
 from memory.journal import JournalManager, journal_append_lock
 
 # SQLite 鎖等待秒數（busy_timeout），沿用 sqlite3.connect 的既有預設值
@@ -91,6 +92,7 @@ class ReplayEngine:
         self.db_path = self.memory_root / "memory.db"
         self.checkpoints_path = self.memory_root / "checkpoints.json"
         self.journal_manager = JournalManager(memory_root=self.memory_root)
+        self.compacted_set = CompactedSet(self.memory_root)
         
         self.memory_root.mkdir(parents=True, exist_ok=True)
         self._init_db_schema()
@@ -418,6 +420,8 @@ class ReplayEngine:
         with closing(self._connect()) as conn, conn:
             # 序列化 tombstone 與原事件，避免不同 journal 的並行重播復活資料。
             conn.execute("BEGIN IMMEDIATE")
+            # FIX-170B：在 BEGIN IMMEDIATE 之後讀取已壓縮集合，與 apply 的 DB 刪除交易序列化，避免競態復活
+            compacted_hashes = self.compacted_set.load()
             cursor = conn.cursor()
             last_offset = saved_offset
             for line_idx, event, end_offset in new_events:
@@ -431,6 +435,9 @@ class ReplayEngine:
                 signature = event.get("signature", "")
 
                 try:
+                    if event_id and compacted_hashes and event_id_hash(str(event_id)) in compacted_hashes:
+                        last_line, last_event_id, last_offset = line_idx, event_id, end_offset
+                        continue
                     if action == "memory_forget":
                         target = payload.get("target_event_id") if isinstance(payload, dict) else None
                         actor = payload.get("actor") if isinstance(payload, dict) else None

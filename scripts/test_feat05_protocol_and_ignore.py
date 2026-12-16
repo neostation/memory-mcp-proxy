@@ -19,18 +19,22 @@ from security.pairing import DevicePairingManager
 
 BASELINE_SYNC_REQUEST_KEYS = {
     "type",
+    "proto",  # FIX-170A（TCP 同步版本檢查）
     "key_id",
     "checkpoints",
     "journal_event_ids",
+    "compacted_event_hashes",  # FEAT-170（維護者已同意新增）
     "skills_manifest",
     "portable_manifest",
 }
 BASELINE_SYNC_RESPONSE_KEYS = {
     "type",
+    "proto",  # FIX-170A（TCP 同步版本檢查）
     "key_id",
     "deltas",
     "my_checkpoints",
     "my_journal_event_ids",
+    "compacted_event_hashes",  # FEAT-170
     "skills_packages",
     "skills_requested",
     "portable_manifest",

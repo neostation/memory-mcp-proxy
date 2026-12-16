@@ -120,7 +120,16 @@ Run `nmem` in your terminal and pick an option by number:
 - The group key is membership: any device holding it is a member. Guard it like a password and never paste it into chat or hand it to an AI assistant (paste it yourself at the prompt when joining).
 - Devices must be on the same LAN with UDP 49200 and TCP 49201 reachable between them.
 - Tell your AI assistant `"Sync memory" /「記憶同步」` to trigger an immediate sync.
-- All devices must run the same major version (1.5.0 or later); older devices do not sync, and `p2p_outdated_peers` in `memory_status` lists the ones that need updating.
+- All devices must run 1.7.0 or later (sync protocol v5); older devices do not sync, and `p2p_outdated_peers` in `memory_status` lists the ones that need updating. Upgrade all devices together.
+
+**Journal compaction (1.7.0)**
+
+`turn_checkpoint` events written by older versions contain local paths and conversation snippets. `scripts/journal_compact.py` removes them from the local journals and memory.db and prevents other devices from syncing them back.
+
+- Dry run by default: it lists how many events and bytes would be removed. Add `--apply --confirm turn_checkpoint` to actually remove them. Run and confirm on each device separately.
+- Before applying, a backup with a `restore.py` (stop the service, then run it with `--apply` for a merge restore) is written to `~/.agents/memory/compaction_backups/`. Backups contain the original text and can be deleted after you verify; `compaction_ledger.jsonl` and `compacted_event_hashes.json` contain no original text and **must not be deleted** — they are what prevents backfill.
+- This is a logical deletion from the database; it does not guarantee physical erasure on SSDs, filesystem snapshots, or other copies. `--vacuum` additionally rebuilds the database file.
+- If the compacted set is corrupted, sync pauses and the `compaction` field in `memory_status` points to `--repair-set --confirm repair-set`, which rebuilds it from the compaction ledger.
 
 ## Per-assistant configuration
 
@@ -308,6 +317,16 @@ See [AGENTS.md](AGENTS.md) for the dev environment, tests, and guidelines (inclu
 - [cryptography](https://github.com/pyca/cryptography) (Apache-2.0 / BSD): inter-device encryption, fetched by `uv` at install time and not distributed with this repo.
 - [Model Context Protocol](https://modelcontextprotocol.io/): protocol between AI assistants and this server.
 - [Hindsight](https://github.com/hindsightai/hindsight) (MIT): optional remote memory service.
+
+### Co-authors
+
+This project is developed together with the following AI assistants, credited in commit messages with `Co-authored-by`:
+
+```text
+Co-authored-by: Claude <noreply@anthropic.com>
+Co-authored-by: Codex <267193182+codex@users.noreply.github.com>
+Co-authored-by: Google Antigravity <antigravity@google.com>
+```
 
 ## License
 

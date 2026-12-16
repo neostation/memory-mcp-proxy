@@ -64,10 +64,10 @@ def _load_i18n_tr() -> Callable[[str, str], str]:
 
 tr = _load_i18n_tr()
 
-PROXY_VERSION = "1.6.0"
+PROXY_VERSION = "1.7.0"
 PROXY_CODE_SHA256 = _hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 PROXY_INSTRUCTIONS = (
-    "Memory MCP Proxy (Option B v1.6.0) is the unified runtime for memory, cross-device P2P sync, "
+    "Memory MCP Proxy (Option B v1.7.0) is the unified runtime for memory, cross-device P2P sync, "
     "project scaffolding, and .agentignore security checks (zero host PreToolUse hooks required). "
     "Use ONLY these 11 tools: "
     "(1) memory_recall / memory_reflect for Layer 1 memory.db and Layer 2 Hindsight reads; "
@@ -1368,6 +1368,8 @@ def _load_mesh_support(agents_home: Path) -> Optional[dict[str, Any]]:
     try:
         from mesh.daemon import MeshDaemon, send_framed_msg, recv_framed_msg, _perf_call, _perf_start, _perf_end, invalidate_manifest_cache  # type: ignore
         from mesh.discovery import (  # type: ignore
+            MIN_PROTO_VERSION,
+            PROTO_VERSION,
             create_discovery_packet,
             verify_discovery_packet,
             verify_packet_for_tokens,
@@ -1386,6 +1388,8 @@ def _load_mesh_support(agents_home: Path) -> Optional[dict[str, Any]]:
         "create_discovery_packet": create_discovery_packet,
         "verify_discovery_packet": verify_discovery_packet,
         "verify_packet_for_tokens": verify_packet_for_tokens,
+        "PROTO_VERSION": PROTO_VERSION,
+        "MIN_PROTO_VERSION": MIN_PROTO_VERSION,
         "load_key_groups": load_key_groups,
         "DevicePairingManager": DevicePairingManager,
     }
@@ -1723,12 +1727,26 @@ class BackgroundP2PSyncManager:
 
                 if daemon is None or query is None:
                     return
+                # FIX-170A：TCP 同步版本檢查；缺少或低於 MIN_PROTO_VERSION 一律中止並列入 outdated
+                min_proto = int(self._mesh.get("MIN_PROTO_VERSION", 5))
+                proto_ver = int(self._mesh.get("PROTO_VERSION", 5))
+                q_proto = query.get("proto")
+                if not isinstance(q_proto, int) or isinstance(q_proto, bool) or q_proto < min_proto:
+                    self._mark_outdated(addr[0])
+                    return
+                # FIX-170A：已壓縮集合讀取失敗即封閉，中止本輪不送也不收
+                try:
+                    local_compacted = daemon.compacted.load()
+                except Exception as exc:
+                    print(f"❌ [P2P] 已壓縮集合讀取失敗，中止同步: {exc}", file=sys.stderr)
+                    return
                 if daemon._refresh_sync_exclude_and_tombstones() is False:
                     return
 
                 _perf_call(self.agents_home, "server", "export_observations", daemon.ensure_observations_exported)
                 peer_checkpoints = query.get("checkpoints", {})
                 peer_event_ids_map = query.get("journal_event_ids") or {}
+                peer_compacted = set(query.get("compacted_event_hashes") or [])
                 peer_skills = query.get("skills_manifest", {})
                 peer_portable = query.get("portable_manifest")
 
@@ -1741,7 +1759,7 @@ class BackgroundP2PSyncManager:
                         if j_file.name in peer_event_ids_map
                         else None
                     )
-                    new_lines = daemon._read_journal_lines_for_peer(j_file.name, peer_line, peer_ids)
+                    new_lines = daemon._read_journal_lines_for_peer(j_file.name, peer_line, peer_ids, peer_compacted)
                     if new_lines:
                         deltas_for_peer.append({"journal": j_file.name, "lines": new_lines})
 
@@ -1775,10 +1793,12 @@ class BackgroundP2PSyncManager:
                 my_event_ids = _perf_call(self.agents_home, "server", "own_mf_event_ids", daemon._get_all_journal_event_ids, )
                 resp_payload: dict[str, Any] = {
                     "type": "sync_response",
+                    "proto": proto_ver,
                     "key_id": daemon.key_id,
                     "deltas": deltas_for_peer,
                     "my_checkpoints": my_status,
                     "my_journal_event_ids": my_event_ids,
+                    "compacted_event_hashes": sorted(local_compacted),
                     "skills_packages": server_skills_packages,
                     "skills_requested": skills_needed_from_peer,
                     "portable_manifest": my_portable,
@@ -3380,6 +3400,19 @@ class MemoryProxyService:
 
         outbox_counts = self.outbox.counts()
         hs_mode, hs_reason, cfg, client = self.get_hindsight_mode()
+        try:
+            from memory.compaction import compaction_status as _compaction_status  # type: ignore
+            compaction_info = _compaction_status(self.memory_db_path.parent)
+        except Exception as exc:
+            compaction_info = {
+                "count": None,
+                "limit": 100_000,
+                "error": str(exc),
+                "recovery_hint": "請執行 scripts/journal_compact.py --repair-set --confirm repair-set 以從壓縮紀錄（compaction_ledger.jsonl）重建已壓縮集合",
+                "ledger_entries": None,
+                "ledger_valid": False,
+                "ledger_error": str(exc),
+            }
         status_payload = {
             "version": PROXY_VERSION,
             "db_ready": db_ready,
@@ -3400,6 +3433,7 @@ class MemoryProxyService:
             "p2p_groups_count": self.p2p.groups_count(),
             "last_sync_at": self.p2p.last_sync_at,
             "storage": self._notes.storage_stats(self.memory_db_path),
+            "compaction": compaction_info,
         }
         return {
             "content": [

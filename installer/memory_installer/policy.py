@@ -62,10 +62,12 @@ ALLOWED_EXTENSIONS = frozenset({
 WHITELIST_EXACT_PATHS = frozenset({
     "scripts/memory_mcp_proxy.py",
     "scripts/manage_memory_mcp_proxy.py",
+    "scripts/journal_compact.py",
     "scripts/memory_install.py",
     "scripts/memory_install.ps1",
     "scripts/payload_manifest.json",
     "memory/__init__.py",
+    "memory/compaction.py",
     "memory/journal.py",
     "memory/privacy_guard.py",
     "memory/i18n.py",

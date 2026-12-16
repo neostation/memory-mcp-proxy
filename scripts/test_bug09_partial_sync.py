@@ -8,6 +8,7 @@ from unittest import mock
 
 import scripts.test_bug09_sync_delivery as fixtures
 from mesh.daemon import MeshDaemon, recv_framed_msg, send_framed_msg
+from mesh.discovery import PROTO_VERSION
 from scripts.memory_mcp_proxy import BackgroundP2PSyncManager
 
 
@@ -93,7 +94,7 @@ class TestPartialSync(unittest.TestCase):
         thread = threading.Thread(target=serve)
         thread.start()
         with socket.create_connection(('127.0.0.1', port)) as sock:
-            query = {'type': 'watermark_query', 'key_id': 'test', 'checkpoints': {},
+            query = {'type': 'watermark_query', 'proto': PROTO_VERSION, 'key_id': 'test', 'checkpoints': {},
                      'journal_event_ids': {}, 'skills_manifest': {}, 'portable_manifest': {}}
             send_framed_msg(sock, self.sender.transport.encrypt_payload('BBBB2222', query))
             self.sender.transport.decrypt_payload(recv_framed_msg(sock))

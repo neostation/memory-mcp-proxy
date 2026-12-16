@@ -25,8 +25,8 @@ MAGIC_HEADER = "AGENT_MESH_HELLO_V1"
 DEFAULT_DISCOVERY_PORT = 49200
 DEFAULT_SYNC_PORT = 49201
 # 探索協定版本：v4 起封包必帶簽章涵蓋的協定版本與狀態摘要（心跳同步）；低於此版本的設備一律不同步，需更新
-PROTO_VERSION = 4
-MIN_PROTO_VERSION = 4
+PROTO_VERSION = 5
+MIN_PROTO_VERSION = 5  # FEAT-170：同步交換新增 compacted_event_hashes，舊版會回填已壓縮事件
 _STATE_RE_CHARS = set("0123456789abcdef")
 
 

@@ -120,7 +120,16 @@ memory-mcp-proxy 是在本機執行的 [MCP](https://modelcontextprotocol.io/) �
 - 群組金鑰就是成員資格：持有金鑰的設備即為群組成員，請像密碼一樣保管，不要貼到聊天或交給 AI 助理（加入時請自己在提示處貼上）。
 - 設備需在同一個區域網路，並互通 UDP 49200 與 TCP 49201。
 - 對 AI 助理說「記憶同步」／"Sync memory" 可立即同步一次。
-- 所有設備需使用相同主要版本（1.5.0 起）；舊版設備不會同步，`memory_status` 的 `p2p_outdated_peers` 會列出需要更新的設備。
+- 所有設備需使用 1.7.0 以上版本（同步協定第 5 版）；舊版設備不會同步，`memory_status` 的 `p2p_outdated_peers` 會列出需要更新的設備。升級時請所有設備一起更新。
+
+**日誌壓縮（1.7.0）**
+
+舊版自動寫入的 `turn_checkpoint` 事件含本機路徑與對話片段，可用 `scripts/journal_compact.py` 從本機 journal 與 memory.db 移除，並阻止其他設備再同步回來。
+
+- 預設只乾跑，列出將移除的筆數與大小；加 `--apply --confirm turn_checkpoint` 才實際移除。每台設備需各自執行並確認。
+- 套用前會在 `~/.agents/memory/compaction_backups/` 備份並附 `restore.py`（停止服務後執行 `--apply` 合併還原）。備份含原文，驗證後可手動刪除；`compaction_ledger.jsonl` 與 `compacted_event_hashes.json` 不含原文，**切勿刪除**，它們是防止回填的依據。
+- 這是從資料庫邏輯刪除，不保證 SSD、檔案系統快照或其他副本的物理抹除；`--vacuum` 可額外重整資料庫檔案。
+- 已壓縮集合損毀時同步會暫停，`memory_status` 的 `compaction` 欄位會提示以 `--repair-set --confirm repair-set` 依壓縮紀錄重建。
 
 ## 各 AI 助理的設定
 
@@ -308,6 +317,16 @@ memory-mcp-proxy 裝好之後才安裝新的 AI 助理（例如後來才裝 Code
 - [cryptography](https://github.com/pyca/cryptography)（Apache-2.0／BSD）：設備間加密，由 uv 於安裝時取得，不隨本專案散布。
 - [Model Context Protocol](https://modelcontextprotocol.io/)：AI 助理與本服務之間的通訊協定。
 - [Hindsight](https://github.com/hindsightai/hindsight)（MIT）：選用的遠端記憶服務。
+
+### 共同開發者
+
+本專案由下列 AI 助理協同開發，提交訊息以 `Co-authored-by` 標示：
+
+```text
+Co-authored-by: Claude <noreply@anthropic.com>
+Co-authored-by: Codex <267193182+codex@users.noreply.github.com>
+Co-authored-by: Google Antigravity <antigravity@google.com>
+```
 
 ## 授權
 
