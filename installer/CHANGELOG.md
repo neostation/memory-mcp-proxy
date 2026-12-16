@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.7.1 (2026-12-16)
+
+### 修正
+- 記憶收執聯：`memory_retain`、`memory_forget`、`memory_verify` 的 structuredContent 都附完整收執聯 `receipt` 與 `layer2`（狀態、操作 ID、範疇），只顯示結構化結果的客戶端（例如 Claude Code）也看得到操作 ID；內容重複與寫入失敗也輸出收執聯。
+- Hindsight 送出只在遠端明確接受（附操作 ID 或 success=true）時才標為已同步；工具層錯誤（isError）、空回應或無法判定一律保留重試，收執聯不再誤稱同步成功。
+- 預設 `AGENTS.md`：寫入類動作後必須原樣貼出工具回傳的收執聯，不得改寫、摘要、省略或自行補值。
+
+### 不相容變更
+- `memory_verify` 的文字回應由 JSON 改為收執聯；機器可讀欄位仍完整在 structuredContent。
+
 ## 1.7.0 (2026-12-16)
 
 ### 新增

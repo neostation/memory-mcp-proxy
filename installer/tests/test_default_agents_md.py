@@ -39,6 +39,25 @@ class TestDefaultAgentsTemplate(unittest.TestCase):
             self.assertIn(f"`{name}`", text)
         self.assertTrue(text.endswith("\n"))
 
+    def test_receipt_format_requires_verbatim_tool_receipt(self) -> None:
+        """FIX-RCPT：預設 AGENTS.md 的 [RECEIPT_FORMAT] 必須要求原樣貼出工具回應的 receipt，不得改寫或省略。"""
+        text = build_default_agents_md()
+        marker = "- [RECEIPT_FORMAT]"
+        self.assertIn(marker, text)
+        start = text.index(marker)
+        end = text.find("\n- [", start + len(marker))
+        block = text[start:] if end == -1 else text[start:end]
+
+        self.assertIn("receipt", block, f"[RECEIPT_FORMAT] 應明指工具回應的 receipt 欄位：{block!r}")
+        self.assertTrue(
+            any(kw in block.lower() for kw in ("verbatim", "as-is", "as is", "unmodified", "原樣")),
+            f"[RECEIPT_FORMAT] 應要求原樣貼出收執聯：{block!r}",
+        )
+        self.assertTrue(
+            any(kw in block.lower() for kw in ("omit", "rewrite", "modify", "alter", "paraphrase", "改寫", "省略")),
+            f"[RECEIPT_FORMAT] 應禁止自行改寫或省略收執聯：{block!r}",
+        )
+
     def test_rules_follow_selected_routes(self) -> None:
         text = build_default_agents_md(resolve_routes(keep=["debug", "ai_expert"]))
         self.assertIn("`debug`", text)

@@ -23,6 +23,13 @@ class _FakeHindsightClient:
         return {"ok": True, "operation_id": "op_fake_1"}
 
     def call_tool_result(self, bank, tool, args):
+        if tool == "sync_retain":
+            # FIX-RCPT：遠端需明確表示接受（附操作 ID）才算已同步，假回應比照真實 MCP 結果格式
+            if _FakeHindsightClient.fail_send:
+                raise ConnectionError("remote offline")
+            _FakeHindsightClient.sent_events.append({"bank": bank, "args": args})
+            body = json.dumps({"success": True, "operation_id": "op_fake_1"})
+            return {"result": {"content": [{"type": "text", "text": body}]}}
         raw = self.call_tool(bank, tool, args)
         return json.loads(raw) if raw.startswith("{") else {"text": raw}
 

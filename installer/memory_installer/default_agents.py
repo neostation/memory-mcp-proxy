@@ -89,7 +89,7 @@ _HEADER = """# AGENTS.md - Unified Agent Master Policy
   - Never record personal traits, habits, schedules, or devices of the user unless the user explicitly says "remember".
   - When a note turns out wrong or outdated, mark it with `memory_verify` (`wrong` / `stale`) instead of writing a contradicting note.
 - [MEMORY_STRICT_OVERRIDE] **PROHIBITED PATTERNS:** Never write durable memories as `.md` files or external note-app notes (e.g. Obsidian) (the agent's own memory is `memory_retain`), and **never call raw `hindsight-memory` `retain`, `sync_retain`, or `delete_*` directly** (enforced by local ACL veto on `memory-mcp-proxy`). **Exception (host built-in memory):** an agent's own CLI or Desktop app may read and write the standalone memory files that the app itself manages in its own directory. This is the app's native mechanism, not a substitute for `memory_retain`: facts the user wants kept across agents and devices still go through `memory_retain`; never write such files into the project tree, `~/.agents/`, or an Obsidian vault.
-- [RECEIPT_FORMAT] After durable memory submission, output the exact transparent Memory Gateway Receipt in a ```text code block:
+- [RECEIPT_FORMAT] After every memory write action (`memory_retain`, `memory_forget`, `memory_verify`), paste the tool response's `receipt` field (identical to its text content) verbatim in your reply; never rewrite, summarize, or omit it, and never fill in values the tool did not return. It looks like:
 ```text
 🧠 [Memory Gateway Receipt]
 ├─ 💾 Layer 1 (Machine Core) : 成功寫入（<檔案路徑與本機驗證狀態>）

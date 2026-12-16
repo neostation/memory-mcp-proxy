@@ -64,10 +64,10 @@ def _load_i18n_tr() -> Callable[[str, str], str]:
 
 tr = _load_i18n_tr()
 
-PROXY_VERSION = "1.7.0"
+PROXY_VERSION = "1.7.1"
 PROXY_CODE_SHA256 = _hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 PROXY_INSTRUCTIONS = (
-    "Memory MCP Proxy (Option B v1.7.0) is the unified runtime for memory, cross-device P2P sync, "
+    "Memory MCP Proxy (Option B v1.7.1) is the unified runtime for memory, cross-device P2P sync, "
     "project scaffolding, and .agentignore security checks (zero host PreToolUse hooks required). "
     "Use ONLY these 11 tools: "
     "(1) memory_recall / memory_reflect for Layer 1 memory.db and Layer 2 Hindsight reads; "
@@ -2511,6 +2511,9 @@ class MemoryProxyService:
                     },
                 )
                 op_id: Optional[str] = None
+                # MCP 工具層失敗（result.isError）不是頂層 JSON-RPC 錯誤，必須自行判斷，否則會誤標為已同步
+                if isinstance(res, dict) and isinstance(res.get("result"), dict) and res["result"].get("isError"):
+                    raise RuntimeError("remote_tool_error")
                 raw_text = (
                     res.get("result", {})
                     .get("content", [{}])[0]
@@ -2518,16 +2521,22 @@ class MemoryProxyService:
                     if isinstance(res, dict)
                     else ""
                 )
+                # 只有遠端明確表示接受（附操作 ID 或 success=true）才標為已同步；
+                # 空回應、非 JSON 或缺少證據一律保留重試，避免收執聯錯誤宣稱同步成功
+                accepted = False
                 if raw_text:
                     try:
                         parsed = json.loads(raw_text)
-                        if isinstance(parsed, dict):
-                            if parsed.get("success") is False:
-                                raise RuntimeError("remote_rejected")
-                            if parsed.get("operation_id"):
-                                op_id = str(parsed["operation_id"])
                     except json.JSONDecodeError:
-                        pass
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        if parsed.get("success") is False:
+                            raise RuntimeError("remote_rejected")
+                        if parsed.get("operation_id"):
+                            op_id = str(parsed["operation_id"])
+                        accepted = bool(op_id) or parsed.get("success") is True
+                if not accepted:
+                    raise RuntimeError("remote_unconfirmed")
                 self.outbox.mark_synced(event_id, operation_id=op_id)
                 synced += 1
                 self._notify_outbox_result(success=True)
@@ -2595,6 +2604,13 @@ class MemoryProxyService:
 
     # --- MCP Tool Implementations ---
 
+    @staticmethod
+    def _gateway_receipt(layer1: str, layer2: str) -> str:
+        """組出記憶收執聯；content 文字與 structuredContent.receipt 共用同一份，避免客戶端只顯示其一時看不到。"""
+        return ("```text\n🧠 [Memory Gateway Receipt]\n"
+                f"├─ 💾 Layer 1 (Machine Core) : {layer1}\n"
+                f"└─ 🌐 Layer 2 (Hindsight Index): {layer2}\n```")
+
     def _tool_memory_forget(self, args: Mapping[str, Any]) -> dict[str, Any]:
         if set(args) != {"event_id", "project_id", "actor", "reason"}:
             raise JSONRPCError(-32602, "event_id, project_id, actor and reason are required")
@@ -2620,12 +2636,14 @@ class MemoryProxyService:
                 remaining = conn.execute("SELECT 1 FROM memory_events WHERE event_id = ? AND project_namespace = ?", (target, project)).fetchone()
                 if not done or remaining:
                     raise RuntimeError("tombstone replay verification failed")
-        receipt = ("```text\n🧠 [Memory Gateway Receipt]\n"
-                   + tr(f"├─ 💾 Layer 1 (Machine Core) : 已標記刪除 {target}，標記事件 {event['event_id']}，將經 journal 同步\n",
-                        f"├─ 💾 Layer 1 (Machine Core) : marked {target} as deleted, tombstone event {event['event_id']}, synced via journal\n")
-                   + tr("└─ 🌐 Layer 2 (Hindsight Index): 未執行遠端刪除；既有及待傳送資料可能仍存在\n```",
-                        "└─ 🌐 Layer 2 (Hindsight Index): no remote deletion performed; existing or queued data may remain\n```"))
-        return {"content": [{"type": "text", "text": receipt}], "isError": False}
+        receipt = self._gateway_receipt(
+            tr(f"已標記刪除 {target}，標記事件 {event['event_id']}，將經 journal 同步",
+               f"marked {target} as deleted, tombstone event {event['event_id']}, synced via journal"),
+            tr("未執行遠端刪除；既有及待傳送資料可能仍存在",
+               "no remote deletion performed; existing or queued data may remain"))
+        info = {"ok": True, "event_id": target, "tombstone_event_id": event["event_id"], "project_id": project,
+                "layer2": {"status": "not_queued", "operation_id": None, "scope": project}, "receipt": receipt}
+        return {"content": [{"type": "text", "text": receipt}], "structuredContent": info, "isError": False}
 
     def _tool_memory_retain(self, args: Mapping[str, Any]) -> dict[str, Any]:
         raw_content = args.get("content")
@@ -2778,11 +2796,14 @@ class MemoryProxyService:
                             f"Layer 1 verification failed: {event_id} not persisted in memory.db"
                         )
         except _DuplicateMemory as dup:
-            info = {"ok": True, "deduplicated": True, "event_id": dup.event_id, "project_id": project_id}
+            receipt = self._gateway_receipt(
+                tr(f"既有記憶，未重複寫入（{self.memory_db_path}，事件 ID: {dup.event_id}）",
+                   f"Existing memory; not written again ({self.memory_db_path}, event ID: {dup.event_id})"),
+                tr("未排入（內容與既有記憶相同）", "not queued (same content already stored)"))
+            info = {"ok": True, "deduplicated": True, "event_id": dup.event_id, "project_id": project_id,
+                    "layer2": {"status": "not_queued", "operation_id": None, "scope": project_id}, "receipt": receipt}
             return {
-                "content": [{"type": "text", "text": tr(
-                    f"內容與既有記憶相同，未重複寫入（事件 ID: {dup.event_id}）",
-                    f"Same content already stored; not written again (event ID: {dup.event_id})")}],
+                "content": [{"type": "text", "text": receipt}],
                 "structuredContent": info,
                 "isError": False,
             }
@@ -2799,10 +2820,15 @@ class MemoryProxyService:
             )
             return {
                 "content": [{"type": "text", "text": receipt_text}],
+                "structuredContent": {
+                    "ok": False, "project_id": project_id, "error": err_msg,
+                    "layer2": {"status": "not_queued", "operation_id": None, "scope": project_id},
+                    "receipt": receipt_text},
                 "isError": True,
             }
 
         # Layer 2 outbox enqueue (only if privacy guard + local_only permit)
+        l2_status, l2_op = "local_only", None
         if not allow_remote:
             if isolation_layer == "layer1_secret_blocked":
                 layer2_msg = tr("已略過遠端同步（僅本機保存：已套用第 1 層機密遮罩）", "Remote sync skipped (stored locally only: Layer 1 secret masking applied)")
@@ -2841,9 +2867,11 @@ class MemoryProxyService:
                 pass
             elif st_after and st_after.get("status") == "synced":
                 op_id = st_after.get("operation_id")
+                l2_status, l2_op = "synced", (op_id or None)
                 id_info = tr(f"操作 ID: {op_id}", f"operation ID: {op_id}") if op_id else tr(f"事件 ID: {event_id}", f"event ID: {event_id}")
                 layer2_msg = tr(f"同步成功（範疇: {project_id}，{id_info}）", f"Synced (scope: {project_id}, {id_info})")
             else:
+                l2_status = "queued"
                 pending_cnt = self.outbox.counts().get("pending", 1)
                 layer2_msg = tr(f"遠端暫時離線，已排入背景重試佇列（待傳送: {pending_cnt} 筆，事件 ID: {event_id}）", f"Remote temporarily offline; queued for background retry (pending: {pending_cnt}, event ID: {event_id})")
 
@@ -2855,13 +2883,15 @@ class MemoryProxyService:
             f"└─ 🌐 Layer 2 (Hindsight Index): {layer2_msg}\n"
             "```"
         )
-        structured: dict[str, Any] = {"ok": True, "deduplicated": False, "event_id": event_id, "project_id": project_id}
+        structured: dict[str, Any] = {"ok": True, "deduplicated": False, "event_id": event_id, "project_id": project_id,
+                                      "layer2": {"status": l2_status, "operation_id": l2_op, "scope": project_id}}
         if note_meta is not None:
             structured["note"] = {k: note_meta[k] for k in ("kind", "status", "volatility", "owner", "problems")}
             if note_meta["status"] != "verified":
                 receipt_text += tr(
                     f"\n筆記狀態：{note_meta['status']}（未驗證筆記只作為線索，不會放進專案索引）",
                     f"\nNote status: {note_meta['status']} (unverified notes are leads only and are never put in the project index)")
+        structured["receipt"] = receipt_text
         return {
             "content": [{"type": "text", "text": receipt_text}],
             "structuredContent": structured,
@@ -3276,9 +3306,15 @@ class MemoryProxyService:
                 self._replay_engine = self._replay_cls(memory_root=self.memory_root)
                 self._replay_engine_cls = self._replay_cls
             self._replay_engine.replay_all_journals()
-        info = {"ok": True, "event_id": event_id, "status": status, "status_event_id": ev.get("event_id")}
+        receipt = self._gateway_receipt(
+            tr(f"已標記 {event_id} 為 {status}，狀態事件 {ev.get('event_id')}，將經 journal 同步",
+               f"marked {event_id} as {status}, status event {ev.get('event_id')}, synced via journal"),
+            tr("未送遠端（狀態變更僅寫入本機 journal，經 P2P 同步）",
+               "not sent to remote (status change is local journal only, synced via P2P)"))
+        info = {"ok": True, "event_id": event_id, "status": status, "status_event_id": ev.get("event_id"),
+                "layer2": {"status": "not_queued", "operation_id": None, "scope": None}, "receipt": receipt}
         return {
-            "content": [{"type": "text", "text": json.dumps(info, ensure_ascii=False, indent=2)}],
+            "content": [{"type": "text", "text": receipt}],
             "structuredContent": info,
             "isError": False,
         }
