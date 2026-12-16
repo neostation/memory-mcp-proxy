@@ -28,12 +28,14 @@
   <rect x="24" y="152" width="150" height="40" rx="8" class="box"/><text x="99" y="177" text-anchor="middle" class="t">Antigravity</text>
   <path d="M174 68 L278 104" class="ln"/><path d="M174 120 L278 120" class="ln"/><path d="M174 172 L278 136" class="ln"/>
 
-  <rect x="282" y="56" width="250" height="132" rx="10" class="core"/>
+  <rect x="282" y="56" width="250" height="172" rx="10" class="core"/>
   <text x="407" y="84" text-anchor="middle" class="t b">memory-mcp-proxy</text>
   <text x="407" y="108" text-anchor="middle" class="s">共用記憶（全文索引）</text>
   <text x="407" y="128" text-anchor="middle" class="s">共同規範 AGENTS.md・共用 skills</text>
   <text x="407" y="148" text-anchor="middle" class="s">隱私閘門・.agentignore 檢查</text>
   <text x="407" y="168" text-anchor="middle" class="s">心跳同步（有變更才同步）</text>
+  <text x="407" y="188" text-anchor="middle" class="s">寫入收執聯・可驗證筆記</text>
+  <text x="407" y="208" text-anchor="middle" class="s">日誌壓縮（清除檢查點事件）</text>
 
   <rect x="24" y="214" width="150" height="56" rx="10" class="opt"/>
   <text x="99" y="238" text-anchor="middle" class="t">Hindsight（選用）</text>
@@ -48,8 +50,8 @@
   <rect x="376" y="380" width="140" height="42" rx="8" class="box"/><text x="446" y="406" text-anchor="middle" class="t">助理 B 讀取接手</text>
   <path d="M180 401 L372 401" class="hand"/>
   <text x="276" y="393" text-anchor="middle" class="s">換助理也能接續</text>
-  <path d="M407 188 L407 296" class="ln"/>
-  <text x="414" y="250" class="s">記憶與規範</text>
+  <path d="M407 228 L407 296" class="ln"/>
+  <text x="414" y="266" class="s">記憶與規範</text>
 
   <path d="M532 122 L696 122" class="p2p"/>
   <text x="614" y="110" text-anchor="middle" class="s">P2P 加密同步</text>

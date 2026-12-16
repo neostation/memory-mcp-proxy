@@ -28,12 +28,14 @@
   <rect x="24" y="152" width="150" height="40" rx="8" class="box"/><text x="99" y="177" text-anchor="middle" class="t">Antigravity</text>
   <path d="M174 68 L278 104" class="ln"/><path d="M174 120 L278 120" class="ln"/><path d="M174 172 L278 136" class="ln"/>
 
-  <rect x="282" y="56" width="250" height="132" rx="10" class="core"/>
+  <rect x="282" y="56" width="250" height="172" rx="10" class="core"/>
   <text x="407" y="84" text-anchor="middle" class="t b">memory-mcp-proxy</text>
   <text x="407" y="108" text-anchor="middle" class="s">Shared memory (full-text)</text>
   <text x="407" y="128" text-anchor="middle" class="s">Shared AGENTS.md rules · skills</text>
   <text x="407" y="148" text-anchor="middle" class="s">Privacy gate · .agentignore</text>
   <text x="407" y="168" text-anchor="middle" class="s">Heartbeat sync (only on change)</text>
+  <text x="407" y="188" text-anchor="middle" class="s">Write receipts · verifiable notes</text>
+  <text x="407" y="208" text-anchor="middle" class="s">Journal compaction</text>
 
   <rect x="24" y="214" width="150" height="56" rx="10" class="opt"/>
   <text x="99" y="238" text-anchor="middle" class="t">Hindsight (optional)</text>
@@ -48,8 +50,8 @@
   <rect x="376" y="380" width="140" height="42" rx="8" class="box"/><text x="446" y="406" text-anchor="middle" class="t">Agent B resumes</text>
   <path d="M180 401 L372 401" class="hand"/>
   <text x="276" y="393" text-anchor="middle" class="s">Hand off</text>
-  <path d="M407 188 L407 296" class="ln"/>
-  <text x="414" y="250" class="s">Memory and rules</text>
+  <path d="M407 228 L407 296" class="ln"/>
+  <text x="414" y="266" class="s">Memory and rules</text>
 
   <path d="M532 122 L696 122" class="p2p"/>
   <text x="614" y="110" text-anchor="middle" class="s">Encrypted P2P sync</text>

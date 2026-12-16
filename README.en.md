@@ -262,6 +262,27 @@ The default `AGENTS.md` teaches AI assistants these phrases (in English or Chine
 | `"Sync memory" /「記憶同步」` | Sync with other devices immediately |
 | `"Review memory" /「整理記憶」` | List notes awaiting review; check them against the original files and mark them right or wrong |
 
+### Memory Gateway Receipt
+
+After every memory write (`memory_retain`) the service returns a receipt, and the default `AGENTS.md` tells assistants to show it verbatim so you can confirm the memory was really stored:
+
+```text
+🧠 [Memory Gateway Receipt]
+├─ 💾 Layer 1 (Machine Core) : Written (~/.agents/memory/memory.db, event ID: evt_…)
+└─ 🌐 Layer 2 (Hindsight Index): Synced (scope: <project>, operation ID: <operation_id>)
+```
+
+| Field | Meaning |
+|---|---|
+| Layer 1 (Machine Core) | Result and event ID of the local SQLite + journal write; later synced to your other devices over P2P |
+| Layer 2 (Hindsight Index) | Result of the remote Hindsight write: "Synced" with an operation ID; "queued for background retry" means the remote is temporarily offline and it will be resent; nothing is sent when Hindsight is not configured or `local_only` is set |
+| Note status (appended below) | Notes without evidence are marked unverified: leads only, never put in the project index |
+
+- Identical content is not written twice; the receipt reports the existing event ID instead.
+- If the write fails, Layer 1 shows the reason and Layer 2 shows "not queued".
+- Deleting a memory (`memory_forget`) also returns a receipt, noting that remote data is not deleted.
+- To check Layer 2 afterwards: `outbox_pending` and `outbox_failed` in `memory_status` both 0 means everything was delivered.
+
 ## Automatic memory: layered and verifiable
 
 When a different AI assistant or another device picks up a project, it knows where things stand as soon as it enters, without you repeating yourself. The design follows Anthropic's "The components of agent memory": write down little but important things on the spot, then check and tidy them later.

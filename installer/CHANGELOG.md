@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.7.0 (2026-12-16)
+
+### 新增
+- 日誌壓縮 `scripts/journal_compact.py`：從 journal 與 `memory.db` 實際移除 `turn_checkpoint` 事件，並防止被其他設備同步回填。預設只預覽；`--apply --confirm turn_checkpoint` 才執行，執行前自動備份並產生 `restore.py`。
+- `memory_status` 新增 `compaction` 欄位（已壓縮數量、上限、紀錄檔是否完整）。
+
+### 不相容變更
+- 同步協定升為第 5 版；**1.6.0 以前的設備不再同步**，請將所有設備一起更新到 1.7.0。
+
 ## 1.5.0 (2026-12-15)
 
 ### 新增

@@ -262,6 +262,27 @@ memory-mcp-proxy 裝好之後才安裝新的 AI 助理（例如後來才裝 Code
 | 「記憶同步」／"Sync memory" | 立即與其他設備同步 |
 | 「整理記憶」／"Review memory" | 列出待核對的筆記，對照原始檔案後標記正確或錯誤 |
 
+### 記憶收執聯（Memory Gateway Receipt）
+
+每次寫入記憶（`memory_retain`）後，服務會回傳一份收執聯，預設的 `AGENTS.md` 也要求助理原樣顯示，讓你確認記憶真的存下來了：
+
+```text
+🧠 [Memory Gateway Receipt]
+├─ 💾 Layer 1 (Machine Core) : 成功寫入（~/.agents/memory/memory.db，事件 ID: evt_…）
+└─ 🌐 Layer 2 (Hindsight Index): 同步成功（範疇: <專案>，操作 ID: <operation_id>）
+```
+
+| 欄位 | 意義 |
+|---|---|
+| Layer 1 (Machine Core) | 本機 SQLite 與 journal 的寫入結果與事件 ID；之後由 P2P 同步到其他設備 |
+| Layer 2 (Hindsight Index) | 遠端 Hindsight 的結果：「同步成功」附操作 ID；「已排入背景重試佇列」表示遠端暫時離線，之後自動補送；未設定 Hindsight 或 `local_only` 時不會送出 |
+| 筆記狀態（附在下方） | 未附證據的筆記標為「未驗證」，只當線索、不放進專案索引 |
+
+- 內容與既有記憶相同時不會重複寫入，改回報既有的事件 ID。
+- 寫入失敗時 Layer 1 顯示原因，Layer 2 顯示「未排入」。
+- 刪除記憶（`memory_forget`）也會回收執聯，並說明遠端資料未刪除。
+- 想事後確認 Layer 2：`memory_status` 的 `outbox_pending`（待送）為 0、`outbox_failed`（失敗）為 0 即全部送達。
+
 ## 自動記憶：分層、可驗證
 
 讓不同 AI 助理、不同設備接手同一專案時，一進專案就知道進度，不必你重講。設計參考 Anthropic〈The components of agent memory〉：「當場記下少而關鍵的，事後回頭核對整理」。
