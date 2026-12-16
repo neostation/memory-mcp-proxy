@@ -264,7 +264,7 @@ memory-mcp-proxy 裝好之後才安裝新的 AI 助理（例如後來才裝 Code
 
 ### 記憶收執聯（Memory Gateway Receipt）
 
-每次寫入記憶（`memory_retain`）後，服務會回傳一份收執聯，預設的 `AGENTS.md` 也要求助理原樣顯示，讓你確認記憶真的存下來了：
+每次寫入類動作（`memory_retain`、`memory_forget`、`memory_verify`）後，服務都會回傳一份收執聯。收執聯同時放在文字回應與結構化回應的 `receipt` 欄位，因此不論客戶端顯示哪一種（例如 Claude Code 只顯示結構化回應）都看得到；預設的 `AGENTS.md` 要求助理原樣貼出，不得改寫、省略或自行補值（1.7.1 起）：
 
 ```text
 🧠 [Memory Gateway Receipt]
@@ -280,7 +280,9 @@ memory-mcp-proxy 裝好之後才安裝新的 AI 助理（例如後來才裝 Code
 
 - 內容與既有記憶相同時不會重複寫入，改回報既有的事件 ID。
 - 寫入失敗時 Layer 1 顯示原因，Layer 2 顯示「未排入」。
-- 刪除記憶（`memory_forget`）也會回收執聯，並說明遠端資料未刪除。
+- 刪除記憶（`memory_forget`）也會回收執聯，並說明遠端資料未刪除；標記筆記狀態（`memory_verify`）的收執聯 Layer 2 寫「未送遠端」，狀態變更經 P2P 同步。
+- 只有遠端明確接受（附操作 ID 或回報成功）才顯示「同步成功」；遠端回報工具錯誤、空回應或無法判定時，一律留在重試佇列並顯示佇列狀態。
+- 結構化回應另有 `layer2` 欄位（`status`：synced／queued／local_only／not_queued，`operation_id`，`scope`），方便程式判讀。
 - 想事後確認 Layer 2：`memory_status` 的 `outbox_pending`（待送）為 0、`outbox_failed`（失敗）為 0 即全部送達。
 
 ## 自動記憶：分層、可驗證

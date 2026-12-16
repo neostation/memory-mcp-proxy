@@ -264,7 +264,7 @@ The default `AGENTS.md` teaches AI assistants these phrases (in English or Chine
 
 ### Memory Gateway Receipt
 
-After every memory write (`memory_retain`) the service returns a receipt, and the default `AGENTS.md` tells assistants to show it verbatim so you can confirm the memory was really stored:
+After every memory write action (`memory_retain`, `memory_forget`, `memory_verify`) the service returns a receipt. It is placed both in the text response and in the structured response's `receipt` field, so it shows up whichever one a client displays (Claude Code, for example, shows only the structured response). The default `AGENTS.md` tells assistants to paste it verbatim, never rewriting, omitting, or filling in values (since 1.7.1):
 
 ```text
 🧠 [Memory Gateway Receipt]
@@ -280,7 +280,9 @@ After every memory write (`memory_retain`) the service returns a receipt, and th
 
 - Identical content is not written twice; the receipt reports the existing event ID instead.
 - If the write fails, Layer 1 shows the reason and Layer 2 shows "not queued".
-- Deleting a memory (`memory_forget`) also returns a receipt, noting that remote data is not deleted.
+- Deleting a memory (`memory_forget`) also returns a receipt, noting that remote data is not deleted; marking a note's status (`memory_verify`) returns a receipt whose Layer 2 says "not sent to remote", since status changes sync over P2P.
+- "Synced" is shown only when the remote explicitly accepts the write (an operation ID or a success flag); a remote tool error, an empty response, or anything undeterminable stays in the retry queue and the receipt shows the queued state.
+- The structured response also carries a `layer2` field (`status`: synced / queued / local_only / not_queued, `operation_id`, `scope`) for programs to read.
 - To check Layer 2 afterwards: `outbox_pending` and `outbox_failed` in `memory_status` both 0 means everything was delivered.
 
 ## Automatic memory: layered and verifiable
