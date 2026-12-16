@@ -8,7 +8,7 @@
 ![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg)
 ![MCP](https://img.shields.io/badge/MCP-server-8A2BE2.svg)
 
-[正體中文](README.md) | English
+[繁體中文](README.md) | English
 
 **One local memory shared by all your AI coding assistants, synced peer-to-peer and encrypted across your own computers.**
 

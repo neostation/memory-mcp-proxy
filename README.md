@@ -8,7 +8,7 @@
 ![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg)
 ![MCP](https://img.shields.io/badge/MCP-server-8A2BE2.svg)
 
-正體中文 | [English](README.en.md)
+繁體中文 | [English](README.en.md)
 
 **讓多個 AI 程式助理共用同一份本機記憶，並在你自己的多台電腦之間點對點加密同步。**
 
@@ -42,7 +42,7 @@ memory-mcp-proxy 是在本機執行的 [MCP](https://modelcontextprotocol.io/) �
 
 - `auto` 會自動判斷要新安裝、升級、更新或修復。
 - 安裝完成後會建立 **`nmem`** 指令（引導式選單，見下方「多台設備同步」）。`nmem` 放在 `~/.local/bin`（Windows 為 `%USERPROFILE%\.local\bin`），安裝 uv 時通常已加入 PATH；若輸入 `nmem` 找不到，請把該資料夾加入 PATH。
-- 安裝程式與服務訊息依系統語言顯示正體中文或英文；安裝程式可加 `--lang zh-TW` 或 `--lang en`，服務可設定環境變數 `MEMORY_MCP_LANG`。
+- 安裝程式與服務訊息依系統語言顯示繁體中文或英文；安裝程式可加 `--lang zh-TW` 或 `--lang en`，服務可設定環境變數 `MEMORY_MCP_LANG`。
 - 新安裝時會建立預設的 `~/.agents/AGENTS.md`（已存在則不動）。
 
 **資料位置**：程式、記憶與設定都在 `~/.agents/`（Windows：`%USERPROFILE%\.agents\`）。服務名稱為 `com.agents.memory-mcp-proxy`（macOS LaunchAgent、Linux systemd 使用者服務）或 `AgentsMemoryMcpProxy`（Windows 排程工作）。
