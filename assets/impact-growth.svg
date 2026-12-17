@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 380" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="12">
+<rect width="760" height="380" fill="#ffffff"/>
+<text x="64" y="26" font-size="15" font-weight="600" fill="#1f2328">專案內測試函式數量（逐日）</text>
+<text x="64" y="44" fill="#57606a">依 git 歷史的活動指標，非對照實驗</text>
+<line x1="64" x2="728" y1="304.0" y2="304.0" stroke="#d0d7de"/>
+<text x="56" y="308.0" text-anchor="end" fill="#57606a">0</text>
+<line x1="64" x2="728" y1="244.0" y2="244.0" stroke="#d0d7de"/>
+<text x="56" y="248.0" text-anchor="end" fill="#57606a">200</text>
+<line x1="64" x2="728" y1="184.0" y2="184.0" stroke="#d0d7de"/>
+<text x="56" y="188.0" text-anchor="end" fill="#57606a">400</text>
+<line x1="64" x2="728" y1="124.0" y2="124.0" stroke="#d0d7de"/>
+<text x="56" y="128.0" text-anchor="end" fill="#57606a">600</text>
+<line x1="64" x2="728" y1="64.0" y2="64.0" stroke="#d0d7de"/>
+<text x="56" y="68.0" text-anchor="end" fill="#57606a">800</text>
+<text x="64.0" y="322" text-anchor="middle" fill="#57606a">11-29</text>
+<text x="137.8" y="322" text-anchor="middle" fill="#57606a">12-01</text>
+<text x="211.6" y="322" text-anchor="middle" fill="#57606a">12-03</text>
+<text x="285.3" y="322" text-anchor="middle" fill="#57606a">12-05</text>
+<text x="359.1" y="322" text-anchor="middle" fill="#57606a">12-07</text>
+<text x="432.9" y="322" text-anchor="middle" fill="#57606a">12-09</text>
+<text x="506.7" y="322" text-anchor="middle" fill="#57606a">12-11</text>
+<text x="580.4" y="322" text-anchor="middle" fill="#57606a">12-13</text>
+<text x="654.2" y="322" text-anchor="middle" fill="#57606a">12-15</text>
+<text x="728.0" y="322" text-anchor="middle" fill="#57606a">12-17</text>
+<rect x="617.3" y="64" width="73.8" height="240" fill="#0969da" opacity="0.08"/>
+<text x="654.2" y="294" text-anchor="middle" font-size="11" fill="#0969da">9 個標籤 v1.3.0–v1.7.1</text>
+<polyline points="64.0,263.5 100.9,253.3 137.8,239.5 174.7,225.1 211.6,194.2 248.4,184.9 285.3,184.0 322.2,139.6 359.1,135.1 396.0,127.6 432.9,127.3 543.6,120.4 580.4,108.1 617.3,101.2 654.2,90.7 691.1,76.0 728.0,76.0" fill="none" stroke="#0969da" stroke-width="2.5"/>
+<circle cx="64.0" cy="263.5" r="3" fill="#0969da"/>
+<circle cx="100.9" cy="253.3" r="3" fill="#0969da"/>
+<circle cx="137.8" cy="239.5" r="3" fill="#0969da"/>
+<circle cx="174.7" cy="225.1" r="3" fill="#0969da"/>
+<circle cx="211.6" cy="194.2" r="3" fill="#0969da"/>
+<circle cx="248.4" cy="184.9" r="3" fill="#0969da"/>
+<circle cx="285.3" cy="184.0" r="3" fill="#0969da"/>
+<circle cx="322.2" cy="139.6" r="3" fill="#0969da"/>
+<circle cx="359.1" cy="135.1" r="3" fill="#0969da"/>
+<circle cx="396.0" cy="127.6" r="3" fill="#0969da"/>
+<circle cx="432.9" cy="127.3" r="3" fill="#0969da"/>
+<circle cx="543.6" cy="120.4" r="3" fill="#0969da"/>
+<circle cx="580.4" cy="108.1" r="3" fill="#0969da"/>
+<circle cx="617.3" cy="101.2" r="3" fill="#0969da"/>
+<circle cx="654.2" cy="90.7" r="3" fill="#0969da"/>
+<circle cx="691.1" cy="76.0" r="3" fill="#0969da"/>
+<circle cx="728.0" cy="76.0" r="3" fill="#0969da"/>
+<text x="70.0" y="255.5" fill="#1f2328">135</text>
+<text x="646.2" y="68.0" text-anchor="end" font-weight="600" fill="#1f2328">760</text>
+<text x="16" y="184.0" transform="rotate(-90 16 184.0)" text-anchor="middle" fill="#57606a">測試函式數</text>
+<text x="396.0" y="342" text-anchor="middle" fill="#57606a">日期（2026，UTC+8）</text>
+<text x="64" y="370" font-size="11" fill="#8c959f">資料來源：每天最後一個提交中 *.py 的 `def test_` 數；沒有提交的日子（12-10、12-11）不畫點。</text>
+</svg>

@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/banner.png" alt="memory-mcp-proxy：AI 助理共用本機記憶，多台電腦 P2P 加密同步" width="100%"></p>
+<p align="center"><img src="assets/banner.en.png" alt="memory-mcp-proxy: shared local memory for AI coding assistants" width="100%"></p>
 
 # memory-mcp-proxy
 
@@ -8,342 +8,373 @@
 ![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg)
 ![MCP](https://img.shields.io/badge/MCP-server-8A2BE2.svg)
 
-繁體中文 | [English](README.en.md)
+English | [繁體中文](README.zh-TW.md)
 
-**讓多個 AI 程式助理共用同一份本機記憶，並在你自己的多台電腦之間點對點加密同步。**
+**One local memory shared by all your AI coding assistants, synced peer-to-peer and encrypted across your own computers.**
 
-memory-mcp-proxy 是在本機執行的 [MCP](https://modelcontextprotocol.io/) 服務。Claude Code、Codex、Antigravity 等助理都連到它來讀寫記憶；記憶再由它在你的設備之間直接同步，不經過雲端。
+memory-mcp-proxy is a local [MCP](https://modelcontextprotocol.io/) server. Claude Code, Codex, Antigravity, and other assistants connect to it to read and write memory, and it syncs that memory directly between your devices — no cloud in between.
 
-- 平台：macOS、Windows、Linux
-- 需求：Python 3.11 以上，建議安裝 [uv](https://docs.astral.sh/uv/)
+- Platforms: macOS, Windows, Linux
+- Requirements: Python 3.11+; [uv](https://docs.astral.sh/uv/) recommended
 
-![架構圖](assets/architecture.svg)
+![Architecture](assets/architecture.en.svg)
 
-## 功能
 
-- **共用記憶**：本機 SQLite 全文檢索；寫入前會攔截疑似密鑰與受 `.agentignore` 保護的內容。
-- **多設備同步**：用 `nmem` 選單建立或加入群組，同一區域網路內持有相同群組金鑰的設備會自動互相信任，以 AES-GCM 加密同步，衝突時保留副本不覆蓋。
-- **共用 skills 與規範**：所有 AI 助理共用 `~/.agents/skills` 與 `~/.agents/AGENTS.md`。
-- **安裝引導**：預設只預覽，套用前自動備份並產生還原腳本，失敗自動回滾；自動設定各 AI 助理的 MCP 連線；可完整解除安裝。
-- **遠端 Hindsight（選用）**：可接上自架或雲端的 [Hindsight](https://github.com/hindsightai/hindsight) 記憶服務；不用也能完整使用。
+## Contents
 
-## 安裝
+- [Features](#features)
+- [Install](#install)
+- [Uninstall](#uninstall)
+- [Connect remote Hindsight (optional)](#connect-remote-hindsight-optional)
+- [Multi-device sync (nmem)](#multi-device-sync-nmem)
+- [Per-assistant configuration](#per-assistant-configuration)
+  - [Claude Code](#claude-code)
+  - [Codex](#codex)
+  - [Gemini CLI](#gemini-cli)
+  - [Antigravity](#antigravity)
+  - [AI assistants installed later](#ai-assistants-installed-later)
+- [Install and maintain via an AI assistant](#install-and-maintain-via-an-ai-assistant)
+- [Shared skills](#shared-skills)
+- [Project scaffold (`project_health` / `project_scaffold`)](#project-scaffold-project_health--project_scaffold)
+- [Common phrases](#common-phrases)
+  - [Memory Gateway Receipt](#memory-gateway-receipt)
+- [Automatic memory: layered and verifiable](#automatic-memory-layered-and-verifiable)
+- [MCP tools](#mcp-tools)
+- [Security and privacy](#security-and-privacy)
+- [Development](#development)
+- [Dependencies and acknowledgements](#dependencies-and-acknowledgements)
+  - [Co-authors](#co-authors)
+- [Impact](#impact)
+  - [Development history](#development-history)
+  - [Context and token savings](#context-and-token-savings)
+  - [Storage](#storage)
+- [License](#license)
 
-1. 到 [Releases](../../releases) 下載 `memory-installer-<版本>.zip` 並解壓縮。
-2. 在解壓後的目錄先預覽，確認無誤再加 `--apply` 套用：
+## Features
 
-| | macOS / Linux | Windows（PowerShell） |
+- **Shared memory**: local SQLite full-text search; likely secrets and content protected by `.agentignore` are blocked before anything is written.
+- **Multi-device sync**: create or join a group with the `nmem` menu. Devices on the same LAN holding the same group key trust each other automatically, sync with AES-GCM encryption, and keep a copy on conflict instead of overwriting.
+- **Shared skills and rules**: all AI assistants share `~/.agents/skills` and `~/.agents/AGENTS.md`.
+- **Guided installer**: previews by default, backs up and writes a restore script before applying, and rolls back automatically on failure; configures MCP connections for each AI assistant; supports full uninstall.
+- **Remote Hindsight (optional)**: connect to a self-hosted or cloud [Hindsight](https://github.com/hindsightai/hindsight) memory service; works completely without it.
+
+## Install
+
+1. Download `memory-installer-<version>.zip` from [Releases](../../releases) and unzip it.
+2. In the unzipped folder, preview first, then add `--apply` once you're happy:
+
+| | macOS / Linux | Windows (PowerShell) |
 |---|---|---|
-| 預覽 | `./install.sh auto` | `.\install.ps1 auto` |
-| 套用 | `./install.sh auto --apply` | `.\install.ps1 auto --apply` |
-| 查看狀態 | `./install.sh status` | `.\install.ps1 status` |
+| Preview | `./install.sh auto` | `.\install.ps1 auto` |
+| Apply | `./install.sh auto --apply` | `.\install.ps1 auto --apply` |
+| Check status | `./install.sh status` | `.\install.ps1 status` |
 
-3. 重新啟動 AI 助理即可使用。
+3. Restart your AI assistants to start using it.
 
-- `auto` 會自動判斷要新安裝、升級、更新或修復。
-- 安裝完成後會建立 **`nmem`** 指令（引導式選單，見下方「多台設備同步」）。`nmem` 放在 `~/.local/bin`（Windows 為 `%USERPROFILE%\.local\bin`），安裝 uv 時通常已加入 PATH；若輸入 `nmem` 找不到，請把該資料夾加入 PATH。
-- 安裝程式與服務訊息依系統語言顯示繁體中文或英文；安裝程式可加 `--lang zh-TW` 或 `--lang en`，服務可設定環境變數 `MEMORY_MCP_LANG`。
-- 新安裝時會建立預設的 `~/.agents/AGENTS.md`（已存在則不動）。
+- `auto` automatically detects whether to perform a fresh install, upgrade, update, or repair.
+- After installation, the **`nmem`** command is created (interactive menu; see "Multi-device sync" below). `nmem` is placed in `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows), which `uv` usually adds to `PATH`; if `nmem` is not found, add that folder to your `PATH`.
+- Installer and service messages follow your system language (English or Traditional Chinese); force the installer with `--lang zh-TW` or `--lang en`, or the service with the `MEMORY_MCP_LANG` environment variable.
+- Fresh installs create a default `~/.agents/AGENTS.md` (existing files are left untouched).
 
-**資料位置**：程式、記憶與設定都在 `~/.agents/`（Windows：`%USERPROFILE%\.agents\`）。服務名稱為 `com.agents.memory-mcp-proxy`（macOS LaunchAgent、Linux systemd 使用者服務）或 `AgentsMemoryMcpProxy`（Windows 排程工作）。
+**Data location**: code, memory, and settings live in `~/.agents/` (`%USERPROFILE%\.agents\` on Windows). The service name is `com.agents.memory-mcp-proxy` (macOS LaunchAgent, Linux systemd user service) or `AgentsMemoryMcpProxy` (Windows Scheduled Task).
 
-**還原某次安裝**：每次套用都會留下 `~/.agents/backups/installer-<版本>-<時間>/`，執行其中的 `restore.sh`（Windows：`restore.ps1`）。
+**Restore a previous install**: every apply creates `~/.agents/backups/installer-<version>-<timestamp>/`. Run `restore.sh` (`restore.ps1` on Windows) inside it.
 
-## 解除安裝
+## Uninstall
 
-執行 `nmem` 選 `7 解除安裝`（最簡單），或在安裝包解壓後的目錄執行：
+Run `nmem` and choose `7 Uninstall` (easiest), or run from the unzipped installer folder:
 
-| | macOS / Linux | Windows（PowerShell） |
+| | macOS / Linux | Windows (PowerShell) |
 |---|---|---|
-| 預覽 | `./install.sh uninstall` | `.\install.ps1 uninstall` |
-| 解除安裝 | `./install.sh uninstall --apply` | `.\install.ps1 uninstall --apply` |
-| 連同資料全部刪除 | `./install.sh uninstall --apply --purge` | `.\install.ps1 uninstall --apply --purge` |
+| Preview | `./install.sh uninstall` | `.\install.ps1 uninstall` |
+| Uninstall | `./install.sh uninstall --apply` | `.\install.ps1 uninstall --apply` |
+| Uninstall and delete all data | `./install.sh uninstall --apply --purge` | `.\install.ps1 uninstall --apply --purge` |
 
-解除安裝會：
+Uninstalling will:
 
-- 停止並移除背景服務。
-- 從 `~/.claude/CLAUDE.md`、`~/.codex/AGENTS.md`、`~/.gemini/GEMINI.md` 移除安裝時加入的 `@~/.agents/AGENTS.md` 引用區塊（你原本的內容保留）。
-- 移除各助理設定中的 `memory-mcp-proxy` MCP 連線（Claude Code、Codex、Gemini CLI、Antigravity）。
-- 移除 `nmem` 與 `memory-installer` 指令。
-- 記憶資料、金鑰、skills 與 `~/.agents/AGENTS.md` **預設保留**；加 `--purge`（或在選單輸入 `DELETE`）才會把整個 `~/.agents` 打包備份後刪除。
+- Stop and remove the background service.
+- Remove the `@~/.agents/AGENTS.md` import block added during installation from `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, and `~/.gemini/GEMINI.md` (your own content is preserved).
+- Remove the `memory-mcp-proxy` MCP connection from each assistant's config (Claude Code, Codex, Gemini CLI, Antigravity).
+- Remove the `nmem` and `memory-installer` commands.
+- Memory data, keys, skills, and `~/.agents/AGENTS.md` are **kept by default**; only `--purge` (or typing `DELETE` in the menu) archives `~/.agents` as a backup and deletes it.
 
-所有被修改或刪除的檔案都會先備份到家目錄下的 `.memory-mcp-proxy-uninstall-<時間>/`，執行其中的 `restore_uninstall.py` 即可還原檔案；之後重新執行安裝程式即可恢復服務。
+All modified or deleted files are backed up first to `.memory-mcp-proxy-uninstall-<timestamp>/` in your home directory. Run `restore_uninstall.py` inside it to restore the files, then re-run the installer to bring the service back.
 
-## 連接遠端 Hindsight（選用）
+## Connect remote Hindsight (optional)
 
-[Hindsight](https://github.com/hindsightai/hindsight) 是另一個開源（MIT）的 AI 代理記憶服務，可自行架設（Docker）或使用其雲端版本。**不需要時可略過本節**；啟用後，記憶會同時寫入 Hindsight，離線時先排入佇列，恢復連線後補送。本安裝程式只設定連線，不會安裝 Hindsight 本身。
+[Hindsight](https://github.com/hindsightai/hindsight) is another open-source (MIT) AI agent memory service you can self-host (Docker) or use in the cloud. **Skip this section if you don't need it**; when enabled, memory is also written to Hindsight, queued when offline, and flushed once reconnected. This installer only configures the connection and does not install Hindsight itself.
 
-| | macOS / Linux | Windows（PowerShell） |
+| | macOS / Linux | Windows (PowerShell) |
 |---|---|---|
-| 引導式設定 | `./install.sh hindsight --hindsight-action setup --apply` | `.\install.ps1 hindsight --hindsight-action setup --apply` |
-| 查看狀態 | `./install.sh hindsight --hindsight-action status` | `.\install.ps1 hindsight --hindsight-action status` |
-| 切回純本機 | `./install.sh hindsight --hindsight-action disable --apply` | `.\install.ps1 hindsight --hindsight-action disable --apply` |
+| Guided setup | `./install.sh hindsight --hindsight-action setup --apply` | `.\install.ps1 hindsight --hindsight-action setup --apply` |
+| Check status | `./install.sh hindsight --hindsight-action status` | `.\install.ps1 hindsight --hindsight-action status` |
+| Switch to local-only | `./install.sh hindsight --hindsight-action disable --apply` | `.\install.ps1 hindsight --hindsight-action disable --apply` |
 
-依提示輸入端點、bank 與驗證方式；金鑰不會顯示在畫面上。
+Follow the prompts to enter the endpoint, bank, and auth method; keys are hidden on screen.
 
-## 多台設備同步（nmem）
+## Multi-device sync (nmem)
 
-![nmem 多台設備同步流程](assets/nmem-flow.svg)
+![nmem multi-device sync flow](assets/nmem-flow.en.svg)
 
-在終端機輸入 `nmem`，用數字選擇要做的事：
+Run `nmem` in your terminal and pick an option by number:
 
 ```
- memory-mcp-proxy 1.4.0
-  服務：運作中  版本：1.4.0
-  同步群組：home
-  設備：
-    - 1A2B3C4D  本機
-    - 5E6F7A8B  Peer_5E6F7A8B  192.168.x.x  已信任
+ memory-mcp-proxy 1.7.1
+  Service: running  Version: 1.7.1
+  Sync groups: home
+  Devices:
+    - 1A2B3C4D  this device
+    - 5E6F7A8B  Peer_5E6F7A8B  192.168.x.x  trusted
 
- 1) 查看狀態與設備
- 2) 建立同步群組
- 3) 加入同步群組（或更新金鑰）
- 4) 移除設備
- 5) 退出同步群組
- 6) 更新／修復安裝
- 7) 解除安裝
- 0) 離開
+ 1) Status and devices
+ 2) Create a sync group
+ 3) Join a sync group (or update its key)
+ 4) Remove a device
+ 5) Leave a sync group
+ 6) Update / repair the install
+ 7) Uninstall
+ 0) Exit
 ```
 
-**第一台**：選 `2 建立同步群組` → 輸入群組名稱（例如 `home`）→ 畫面顯示一把金鑰，請抄下或存進密碼管理器（只顯示這一次）。
+**First device**: choose `2 Create a sync group` → enter a group name (e.g. `home`) → a key is displayed; write it down or save it in a password manager (it is shown only once).
 
-**其他每一台**（第二、三、四台…都一樣）：選 `3 加入同步群組` → 輸入相同群組名稱 → 貼上金鑰（輸入時不顯示）。完成後，同一區域網路內持有這把金鑰的設備會**自動互相信任並開始同步**，不需要逐台核准。
+**Every other device** (2nd, 3rd, 4th…): choose `3 Join a sync group` → enter the same group name → paste the key (hidden while typing). Once done, devices on the same LAN holding this key **automatically trust each other and start syncing**, with no per-device approval needed.
 
-**移除設備**：選 `4 移除設備` → 從清單選要移除的設備 → 確認。被移除的設備會被撤銷，群組會換一把新金鑰並顯示；其他設備請選 `3` 貼上新金鑰更新，被移除的設備因為沒有新金鑰就無法再同步。
+**Remove a device**: choose `4 Remove a device` → select the device from the list → confirm. The removed device is revoked and the group rotates to a new key; on your other devices, choose `3` and paste the new key to update. Without the new key, the removed device can no longer sync.
 
-**退出群組**：選 `5`，本機金鑰會先備份再刪除，之後不再與該群組同步。
+**Leave a group**: choose `5`. Your local key is backed up before removal, and the device stops syncing with that group.
 
-**自動同步（心跳）**：不必每次都說「記憶同步」。服務會在背景每約 30 秒和同群組設備交換一個很小的「狀態摘要」，**只有內容有變更時才真正同步**；你寫入新記憶後，約 10 秒內就會推送到其他設備。AI 助理正在讀寫記憶時，自動同步會先讓路，不會卡住記憶工作；長時間沒有其他設備在線時，心跳會逐步放慢到每 10 分鐘以節省資源。
+**Automatic sync (heartbeat)**: you don't need to say "Sync memory" every time. In the background the service exchanges a tiny "state summary" with devices in the group about every 30 seconds and **only syncs when something actually changed**; new memories reach your other devices within about 10 seconds. While an AI assistant is reading or writing memory, automatic sync steps aside so it never blocks memory work; when no other device has been online for a while, the heartbeat slows down to every 10 minutes to save resources.
 
-**注意**
+**Notes**
 
-- 群組金鑰就是成員資格：持有金鑰的設備即為群組成員，請像密碼一樣保管，不要貼到聊天或交給 AI 助理（加入時請自己在提示處貼上）。
-- 設備需在同一個區域網路，並互通 UDP 49200 與 TCP 49201。
-- 對 AI 助理說「記憶同步」／"Sync memory" 可立即同步一次。
-- 所有設備需使用 1.7.0 以上版本（同步協定第 5 版）；舊版設備不會同步，`memory_status` 的 `p2p_outdated_peers` 會列出需要更新的設備。升級時請所有設備一起更新。
+- The group key is membership: any device holding it is a member. Guard it like a password and never paste it into chat or hand it to an AI assistant (paste it yourself at the prompt when joining).
+- Devices must be on the same LAN with UDP 49200 and TCP 49201 reachable between them.
+- Tell your AI assistant `"Sync memory" /「記憶同步」` to trigger an immediate sync.
+- All devices must run 1.7.0 or later (sync protocol v5); older devices do not sync, and `p2p_outdated_peers` in `memory_status` lists the ones that need updating. Upgrade all devices together.
 
-**日誌壓縮（1.7.0）**
+**Journal compaction (1.7.0)**
 
-舊版自動寫入的 `turn_checkpoint` 事件含本機路徑與對話片段，可用 `scripts/journal_compact.py` 從本機 journal 與 memory.db 移除，並阻止其他設備再同步回來。
+`turn_checkpoint` events written by older versions contain local paths and conversation snippets. `scripts/journal_compact.py` removes them from the local journals and memory.db and prevents other devices from syncing them back.
 
-- 預設只乾跑，列出將移除的筆數與大小；加 `--apply --confirm turn_checkpoint` 才實際移除。每台設備需各自執行並確認。
-- 套用前會在 `~/.agents/memory/compaction_backups/` 備份並附 `restore.py`（停止服務後執行 `--apply` 合併還原）。備份含原文，驗證後可手動刪除；`compaction_ledger.jsonl` 與 `compacted_event_hashes.json` 不含原文，**切勿刪除**，它們是防止回填的依據。
-- 這是從資料庫邏輯刪除，不保證 SSD、檔案系統快照或其他副本的物理抹除；`--vacuum` 可額外重整資料庫檔案。
-- 已壓縮集合損毀時同步會暫停，`memory_status` 的 `compaction` 欄位會提示以 `--repair-set --confirm repair-set` 依壓縮紀錄重建。
+- Dry run by default: it lists how many events and bytes would be removed. Add `--apply --confirm turn_checkpoint` to actually remove them. Run and confirm on each device separately.
+- Before applying, a backup with a `restore.py` (stop the service, then run it with `--apply` for a merge restore) is written to `~/.agents/memory/compaction_backups/`. Backups contain the original text and can be deleted after you verify; `compaction_ledger.jsonl` and `compacted_event_hashes.json` contain no original text and **must not be deleted** — they are what prevents backfill.
+- This is a logical deletion from the database; it does not guarantee physical erasure on SSDs, filesystem snapshots, or other copies. `--vacuum` additionally rebuilds the database file.
+- If the compacted set is corrupted, sync pauses and the `compaction` field in `memory_status` points to `--repair-set --confirm repair-set`, which rebuilds it from the compaction ledger.
 
-## 各 AI 助理的設定
+## Per-assistant configuration
 
-安裝程式會自動偵測並設定已安裝的助理；只想處理部分助理時加 `--clients claude,codex`。每個助理會被設定兩件事：**MCP 連線**，以及在它的全域規範檔加入一段**引用 `~/.agents/AGENTS.md` 的受管區塊**（以 `<!-- BEGIN MEMORY_MCP_POLICY_IMPORT -->` 標記，你原有的內容不會被改動，解除安裝時會移除）。
+The installer auto-detects and configures installed assistants; pass `--clients claude,codex` to target specific ones. Each assistant gets two things: an **MCP connection**, and a **managed block referencing `~/.agents/AGENTS.md`** in its global rules file (marked with `<!-- BEGIN MEMORY_MCP_POLICY_IMPORT -->`; your existing content is untouched, and the block is removed on uninstall).
 
 ### Claude Code
 
-| 項目 | 位置 |
+| Item | Location |
 |---|---|
-| MCP 連線 | 由 `claude mcp add --scope user` 寫入 `~/.claude.json` |
-| 全域規範 | `~/.claude/CLAUDE.md` |
-| 自有 skills | `~/.claude/skills` |
+| MCP connection | Written to `~/.claude.json` via `claude mcp add --scope user` |
+| Global rules | `~/.claude/CLAUDE.md` |
+| Own skills | `~/.claude/skills` |
 
-- 需要可執行的 `claude` 指令；找不到時不會直接改寫 `~/.claude.json`，安裝結果會標示「需手動接線」。
-- 確認：在 Claude Code 中執行 `/mcp`，應看到 `memory-mcp-proxy`。
+- Requires the `claude` CLI on `PATH`; if not found, `~/.claude.json` is not edited directly and the install summary marks it as needing manual wiring.
+- Verify: run `/mcp` in Claude Code and check that `memory-mcp-proxy` is listed.
 
 ### Codex
 
-| 項目 | 位置 |
+| Item | Location |
 |---|---|
-| MCP 連線 | `~/.codex/config.toml` 的 `[mcp_servers.memory_mcp_proxy]` |
-| 全域規範 | `~/.codex/AGENTS.md` |
-| 自有 skills | `~/.codex/skills` |
+| MCP connection | `[mcp_servers.memory_mcp_proxy]` in `~/.codex/config.toml` |
+| Global rules | `~/.codex/AGENTS.md` |
+| Own skills | `~/.codex/skills` |
 
-- `config.toml` 格式無法安全判定時會略過，不會硬改。
-- 確認：在 Codex 中執行 `/mcp`，應看到 `memory_mcp_proxy`。
+- Skips `config.toml` without forcing edits if its format cannot be parsed safely.
+- Verify: run `/mcp` in Codex and check that `memory-mcp-proxy` is listed.
 
 ### Gemini CLI
 
-| 項目 | 位置 |
+| Item | Location |
 |---|---|
-| MCP 連線 | `~/.gemini/settings.json` 的 `mcpServers` |
-| 全域規範 | `~/.gemini/GEMINI.md` |
-| 自有 skills | `~/.gemini/skills` |
+| MCP connection | `mcpServers` in `~/.gemini/settings.json` |
+| Global rules | `~/.gemini/GEMINI.md` |
+| Own skills | `~/.gemini/skills` |
 
-- 確認：在 Gemini CLI 中執行 `/mcp`。
+- Verify: run `/mcp` in Gemini CLI.
 
 ### Antigravity
 
-| 項目 | 位置 |
+| Item | Location |
 |---|---|
-| MCP 連線 | `~/.gemini/config/mcp_config.json`（舊版位置 `~/.gemini/antigravity/mcp_config.json`） |
-| 全域規範 | 與 Gemini CLI 共用 `~/.gemini/GEMINI.md` |
-| 自有 skills | `~/.gemini/antigravity/skills` |
+| MCP connection | `~/.gemini/config/mcp_config.json` (legacy path `~/.gemini/antigravity/mcp_config.json`) |
+| Global rules | Shared `~/.gemini/GEMINI.md` with Gemini CLI |
+| Own skills | `~/.gemini/antigravity/skills` |
 
-- 確認：在 Antigravity 的 MCP 伺服器設定中應看到 `memory-mcp-proxy`。
+- Verify: check Antigravity's MCP server settings for `memory-mcp-proxy`.
 
-所有助理設定完成後請**重新啟動助理**，新的 MCP 連線與規範才會生效。
+After configuring, **restart your assistants** for the new MCP connections and rules to take effect.
 
-### 之後才安裝的 AI 助理
+### AI assistants installed later
 
-memory-mcp-proxy 裝好之後才安裝新的 AI 助理（例如後來才裝 Codex 或 Antigravity），用下列任一方式幫它接上服務，接好後重新啟動該助理即可：
+If you install a new AI assistant after memory-mcp-proxy (for example Codex or Antigravity later on), connect it in any of these ways, then restart that assistant:
 
-| 方式 | 做法 |
+| Way | How |
 |---|---|
-| `nmem`（最簡單） | 執行 `nmem` → 選 `6 更新／修復安裝` → 確認預覽後輸入 `y` |
-| 指令 | 在安裝包目錄：macOS / Linux `./install.sh repair` 預覽、`./install.sh repair --apply` 套用；Windows `.\install.ps1 repair`、`.\install.ps1 repair --apply`（已建立 `memory-installer` 指令時也可用 `memory-installer repair --apply`） |
-| 對 AI 助理說 | 「記憶修復」／"repair memory"（需先完成「透過 AI 助理安裝與維護」中的 trigger 設定），助理會先預覽，經你確認才套用 |
+| `nmem` (easiest) | Run `nmem` → choose `6 Update / repair the install` → review the preview and enter `y` |
+| Command | From the installer folder: macOS / Linux `./install.sh repair` to preview, `./install.sh repair --apply` to apply; Windows `.\install.ps1 repair`, `.\install.ps1 repair --apply` (or `memory-installer repair --apply` if you created the `memory-installer` command) |
+| Ask your assistant | "repair memory" /「記憶修復」 (after setting up the trigger in "Install and maintain via an AI assistant"); it previews first and applies only after you confirm |
 
-修復只會為新偵測到的助理加入 MCP 連線與 `@~/.agents/AGENTS.md` 引用，不會更動已設定好的助理、服務或記憶資料；新助理也會自動依共同規範使用 `~/.agents/skills`。
+Repair only adds the MCP connection and the `@~/.agents/AGENTS.md` import for newly detected assistants; already configured assistants, the service and your memory data are left as they are. The new assistant also follows the shared rules and uses `~/.agents/skills`.
 
-## 透過 AI 助理安裝與維護
+## Install and maintain via an AI assistant
 
-**首次安裝**：把下面這段話貼給任一 AI 助理（Claude Code、Codex、Gemini CLI、Antigravity 皆可）：
+**First-time install**: paste this prompt into any AI assistant (Claude Code, Codex, Gemini CLI, or Antigravity):
 
-> 請依 https://github.com/neostation/memory-mcp-proxy 的 README 幫我安裝 memory-mcp-proxy：下載最新 Release 的安裝包並驗證 SHA256SUMS，先執行 `auto` 預覽並說明會做哪些變更，等我確認後再加 `--apply` 套用。
+> Install memory-mcp-proxy for me following the README at https://github.com/neostation/memory-mcp-proxy: download the latest Release bundle and verify SHA256SUMS, run `auto` as a preview and explain the changes, and only add `--apply` after I confirm.
 
-**安裝後用說的維護**：先執行下面兩個指令，助理就認得維護用語。
+**Chat-based maintenance after install**: run these two commands first so your assistant recognizes the maintenance phrases.
 
-| | macOS / Linux | Windows（PowerShell） |
+| | macOS / Linux | Windows (PowerShell) |
 |---|---|---|
-| 建立 `memory-installer` 指令 | `./install.sh shim --apply` | `.\install.ps1 shim --apply` |
-| 加入維護觸發區塊 | `./install.sh trigger --apply` | `.\install.ps1 trigger --apply` |
-| 移除觸發區塊 | `./install.sh trigger --remove --apply` | `.\install.ps1 trigger --remove --apply` |
+| Create `memory-installer` command | `./install.sh shim --apply` | `.\install.ps1 shim --apply` |
+| Add maintenance trigger block | `./install.sh trigger --apply` | `.\install.ps1 trigger --apply` |
+| Remove trigger block | `./install.sh trigger --remove --apply` | `.\install.ps1 trigger --remove --apply` |
 
-| 對助理說 | 助理會做的事 |
+| Say to your assistant | What the assistant does |
 |---|---|
-| 「記憶安裝狀態」／"memory install status" | 查看安裝狀態（可直接執行） |
-| 「記憶安裝」／"install memory" | 預覽全新安裝，確認後才套用 |
-| 「記憶升級」／"upgrade memory" | 預覽升級或更新，確認後才套用 |
-| 「記憶修復」／"repair memory" | 預覽修復各助理的連線設定，確認後才套用 |
+| `"memory install status" /「記憶安裝狀態」` | Check install status (runs directly) |
+| `"install memory" /「記憶安裝」` | Preview fresh install; applies only after you confirm |
+| `"upgrade memory" /「記憶升級」` | Preview upgrade or update; applies only after you confirm |
+| `"repair memory" /「記憶修復」` | Preview repair of assistant connections; applies only after you confirm |
 
-助理只會先預覽；**任何寫入或服務變更每次都需要你明確同意**。多台設備同步（建立、加入、移除設備）請自己用 `nmem` 操作，不透過 AI 助理，避免金鑰進入對話紀錄。
+Assistants only preview first; **any write or service change requires your explicit confirmation every time**. For multi-device sync (creating, joining, or removing devices), use `nmem` directly instead of an AI assistant so keys never enter chat history.
 
-## Skills 共用
+## Shared skills
 
-`~/.agents/skills` 是所有 AI 助理共用的 skills 資料夾，會隨記憶同步到你的其他設備。
+`~/.agents/skills` is the shared skills folder for all AI assistants and syncs to your other devices along with your memory.
 
-- 預設 `AGENTS.md` 會告訴每個助理：需要 skill 時也到 `~/.agents/skills` 找；安裝新 skill 時預設裝到這裡，讓其他助理自動繼承。
-- 助理安裝前會先問你，且同名 skill 已存在時不會重複安裝。
-- 各助理原本的 skills 資料夾不受影響。
+- The default `AGENTS.md` tells each assistant to also look in `~/.agents/skills` when it needs a skill, and to install new skills there by default so other assistants inherit them automatically.
+- Assistants ask before installing, and skip if a skill with the same name already exists.
+- Each assistant's own skills folder is left untouched.
 
-## 專案骨架（project_health／project_scaffold）
+## Project scaffold (`project_health` / `project_scaffold`)
 
-讓每個新專案都有一致的起點，並讓不同 AI 助理可以互相接手。不需要在各助理安裝任何 hook，由 MCP 工具直接處理。
+Gives every new project a consistent starting point and lets different AI assistants hand off work to each other. No hooks need to be installed in any assistant — the MCP tools handle it directly.
 
-| 檔案 | 用途 |
+| File | Purpose |
 |---|---|
-| `docs/handoff.md` | **交接檔**：目前負責的助理、目標、狀態、相關檔案、已完成與下一步；換助理時下一個助理先讀它，結束前更新它（預設加入 `.gitignore`） |
-| `progress.md` | 進度紀錄 |
-| `feature_list.json` | 功能／任務清單（初始為 `{"features": []}`） |
-| `init.sh`、`init.py` | 檢查骨架檔是否齊全（`./init.sh` 或 `python3 init.py`） |
+| `docs/handoff.md` | **Handoff file**: current owner, goal, status, related files, completed work, and next steps; the next assistant reads it first and updates it before finishing (added to `.gitignore` by default) |
+| `progress.md` | Progress log |
+| `feature_list.json` | Feature / task list (initialized as `{"features": []}`) |
+| `init.sh`, `init.py` | Check that scaffold files are complete (`./init.sh` or `python3 init.py`) |
 
-**怎麼用**
+**How to use**
 
-- 直接對 AI 助理說「檢查專案骨架」或「建立專案骨架」（英文："check the project scaffold"、"create the project scaffold"）。
-- 使用預設 `AGENTS.md` 時，助理在缺少上述檔案的新專案開始寫程式前，會自動先檢查並建立。
-- 也可指定工具參數：
+- Tell your AI assistant `"check the project scaffold"` or `"create the project scaffold"` (Chinese:「檢查專案骨架」、「建立專案骨架」).
+- With the default `AGENTS.md`, assistants automatically check and create these files before writing code in a new project that lacks them.
+- You can also pass tool arguments directly:
 
 ```json
 {"name": "project_health",   "arguments": {"project_root": "/path/to/project"}}
 {"name": "project_scaffold", "arguments": {"project_root": "/path/to/project", "dry_run": true}}
 ```
 
-**行為與安全**
+**Behavior and safety**
 
-- `project_health` 只讀不寫：回報已有與缺少的檔案，以及 `.agentignore` 規則數。
-- `project_scaffold` **只建立缺少的檔案，絕不覆寫既有檔案**；`dry_run: true` 只預覽。
-- `project_root` 必須是已存在的資料夾，不接受符號連結。
-- 在 Herdr 等多代理環境可加 `"herdr": true`，交接檔改用 Herdr 分工範本。
+- `project_health` is read-only: it reports present and missing files, plus the number of `.agentignore` rules.
+- `project_scaffold` **only creates missing files and never overwrites existing ones**; `dry_run: true` previews only.
+- `project_root` must be an existing directory; symlinks are rejected.
+- In multi-agent environments like Herdr, pass `"herdr": true` to use the Herdr handoff template.
 
-## 常用說法
+## Common phrases
 
-預設的 `AGENTS.md` 讓 AI 助理認得下列說法（中英文皆可），不需額外確認：
+The default `AGENTS.md` teaches AI assistants these phrases (in English or Chinese) without extra confirmation:
 
-| 說法 | 動作 |
+| Phrase | Action |
 |---|---|
-| 「記住：…」／"Remember: …" | 寫入記憶 |
-| 「查記憶：…」／"Recall: …" | 查詢記憶 |
-| 「記憶同步」／"Sync memory" | 立即與其他設備同步 |
-| 「整理記憶」／"Review memory" | 列出待核對的筆記，對照原始檔案後標記正確或錯誤 |
+| `"Remember: …" /「記住：…」` | Write to memory |
+| `"Recall: …" /「查記憶：…」` | Search memory |
+| `"Sync memory" /「記憶同步」` | Sync with other devices immediately |
+| `"Review memory" /「整理記憶」` | List notes awaiting review; check them against the original files and mark them right or wrong |
 
-### 記憶收執聯（Memory Gateway Receipt）
+### Memory Gateway Receipt
 
-每次寫入類動作（`memory_retain`、`memory_forget`、`memory_verify`）後，服務都會回傳一份收執聯。收執聯同時放在文字回應與結構化回應的 `receipt` 欄位，因此不論客戶端顯示哪一種（例如 Claude Code 只顯示結構化回應）都看得到；預設的 `AGENTS.md` 要求助理原樣貼出，不得改寫、省略或自行補值（1.7.1 起）：
+After every memory write action (`memory_retain`, `memory_forget`, `memory_verify`) the service returns a receipt. It is placed both in the text response and in the structured response's `receipt` field, so it shows up whichever one a client displays (Claude Code, for example, shows only the structured response). The default `AGENTS.md` tells assistants to paste it verbatim, never rewriting, omitting, or filling in values (since 1.7.1):
 
 ```text
 🧠 [Memory Gateway Receipt]
-├─ 💾 Layer 1 (Machine Core) : 成功寫入（~/.agents/memory/memory.db，事件 ID: evt_…）
-└─ 🌐 Layer 2 (Hindsight Index): 同步成功（範疇: <專案>，操作 ID: <operation_id>）
+├─ 💾 Layer 1 (Machine Core) : Written (~/.agents/memory/memory.db, event ID: evt_…)
+└─ 🌐 Layer 2 (Hindsight Index): Synced (scope: <project>, operation ID: <operation_id>)
 ```
 
-| 欄位 | 意義 |
+| Field | Meaning |
 |---|---|
-| Layer 1 (Machine Core) | 本機 SQLite 與 journal 的寫入結果與事件 ID；之後由 P2P 同步到其他設備 |
-| Layer 2 (Hindsight Index) | 遠端 Hindsight 的結果：「同步成功」附操作 ID；「已排入背景重試佇列」表示遠端暫時離線，之後自動補送；未設定 Hindsight 或 `local_only` 時不會送出 |
-| 筆記狀態（附在下方） | 未附證據的筆記標為「未驗證」，只當線索、不放進專案索引 |
+| Layer 1 (Machine Core) | Result and event ID of the local SQLite + journal write; later synced to your other devices over P2P |
+| Layer 2 (Hindsight Index) | Result of the remote Hindsight write: "Synced" with an operation ID; "queued for background retry" means the remote is temporarily offline and it will be resent; nothing is sent when Hindsight is not configured or `local_only` is set |
+| Note status (appended below) | Notes without evidence are marked unverified: leads only, never put in the project index |
 
-- 內容與既有記憶相同時不會重複寫入，改回報既有的事件 ID。
-- 寫入失敗時 Layer 1 顯示原因，Layer 2 顯示「未排入」。
-- 刪除記憶（`memory_forget`）也會回收執聯，並說明遠端資料未刪除；標記筆記狀態（`memory_verify`）的收執聯 Layer 2 寫「未送遠端」，狀態變更經 P2P 同步。
-- 只有遠端明確接受（附操作 ID 或回報成功）才顯示「同步成功」；遠端回報工具錯誤、空回應或無法判定時，一律留在重試佇列並顯示佇列狀態。
-- 結構化回應另有 `layer2` 欄位（`status`：synced／queued／local_only／not_queued，`operation_id`，`scope`），方便程式判讀。
-- 想事後確認 Layer 2：`memory_status` 的 `outbox_pending`（待送）為 0、`outbox_failed`（失敗）為 0 即全部送達。
+- Identical content is not written twice; the receipt reports the existing event ID instead.
+- If the write fails, Layer 1 shows the reason and Layer 2 shows "not queued".
+- Deleting a memory (`memory_forget`) also returns a receipt, noting that remote data is not deleted; marking a note's status (`memory_verify`) returns a receipt whose Layer 2 says "not sent to remote", since status changes sync over P2P.
+- "Synced" is shown only when the remote explicitly accepts the write (an operation ID or a success flag); a remote tool error, an empty response, or anything undeterminable stays in the retry queue and the receipt shows the queued state.
+- The structured response also carries a `layer2` field (`status`: synced / queued / local_only / not_queued, `operation_id`, `scope`) for programs to read.
+- To check Layer 2 afterwards: `outbox_pending` and `outbox_failed` in `memory_status` both 0 means every queued write was accepted by the remote (indexing on the remote side may still be in progress).
 
-## 自動記憶：分層、可驗證
+## Automatic memory: layered and verifiable
 
-讓不同 AI 助理、不同設備接手同一專案時，一進專案就知道進度，不必你重講。設計參考 Anthropic〈The components of agent memory〉：「當場記下少而關鍵的，事後回頭核對整理」。
+When a different AI assistant or another device picks up a project, it knows where things stand as soon as it enters, without you repeating yourself. The design follows Anthropic's "The components of agent memory": write down little but important things on the spot, then check and tidy them later.
 
-| 層級 | 內容 | 規則 |
+| Layer | Contents | Rule |
 |---|---|---|
-| 原始紀錄 | journals（只增不改，跨設備同步） | 所有筆記的事實依據 |
-| 筆記 | `memory_retain` 加上類型（事實／決定／失敗教訓／規則）、證據（檔案＋引用文字，或事件 ID）、負責助理 | 寫入時自動比對證據：通過為「已驗證」，沒證據為「未驗證」，對不上為「過時」 |
-| 專案索引 | `project_health` 回傳的 `memory_index` | 只放已驗證筆記的連結，上限 4 KB／60 行 |
+| Original records | journals (append-only, synced across devices) | The factual basis for every note |
+| Notes | `memory_retain` with a kind (fact / decision / failure lesson / rule), evidence (file + quoted text, or an event ID), and an owning assistant | Evidence is checked on write: passes = verified, none = unverified, mismatch = stale |
+| Project index | `memory_index` returned by `project_health` | Links to verified notes only, capped at 4 KB / 60 lines |
 
-**減少記憶幻覺**
+**Fewer memory hallucinations**
 
-- 沒有證據的筆記只當線索，查詢時附「未驗證」提醒，永遠不會放進專案索引。
-- 證據由服務機械比對（檔案是否存在、引用文字是否還在、內容雜湊），不需要 AI 判斷。
-- 「整理記憶」時，`memory_consolidate` 列出未驗證、過時的筆記與證據（只讀，不寫入），助理核對後用 `memory_verify` 標記。易變、常用的筆記優先。
-- 未驗證的新筆記 30 天沒被用到就自動封存（不刪除，查詢加 `include_archived` 仍找得到）；升級前的舊記憶不會自動封存。
-- 規範禁止記錄你的個人特徵、習慣、作息與設備，除非你明確說「記住」。不做 wiki 式彙整頁，避免拼出個人側寫。
+- Notes without evidence are leads only: searches flag them as unverified, and they never enter the project index.
+- The service checks evidence mechanically (file exists, quoted text still present, content hash), with no AI judgment.
+- On "Review memory", `memory_consolidate` lists unverified and stale notes with their evidence (read-only, writes nothing); the assistant checks them and marks each with `memory_verify`. Volatile and frequently used notes come first.
+- New unverified notes unused for 30 days are archived automatically (not deleted; `include_archived` still finds them). Memories from before the upgrade are never auto-archived.
+- The rules forbid recording your personal traits, habits, schedule, or devices unless you explicitly say "remember". There are no wiki-style summary pages, so no personal profile gets assembled.
 
-**避免資料庫肥大與 SSD 耗損**
+**No database bloat or SSD wear**
 
-- 只在里程碑寫入（任務完成、交接前、結束工作），內容相同自動去重，不寫入。
-- 結構化筆記上限 2048 字；狀態變更只是一筆小事件；封存由查詢推導，不產生寫入。
-- 存取統計只在記憶體累積，最多每 5 分鐘寫入一次本機檔，不同步。
-- WAL 暫存檔上限 8 MB；空頁超過 20% 才回收，之後改為分次回收。
-- `memory_status` 的 `storage` 顯示資料庫大小、空頁比例、近 24 小時寫入數，超過 200 MB 會提醒。
+- Writes happen only at milestones (task done, before a handoff, end of work); identical content is deduplicated and not written.
+- Structured notes are capped at 2048 characters; a status change is one small event; archiving is derived at query time and writes nothing.
+- Access counts accumulate in memory and are written to a local file at most every 5 minutes, never synced.
+- The WAL file is capped at 8 MB; free pages are reclaimed only above 20%, incrementally after the first time.
+- `storage` in `memory_status` shows database size, free-page ratio, and writes in the last 24 hours, and warns above 200 MB.
 
-## MCP 工具
+## MCP tools
 
-| 工具 | 用途 |
+| Tool | Purpose |
 |---|---|
-| `memory_retain` / `memory_recall` / `memory_reflect` | 寫入、檢索、彙整記憶 |
-| `memory_sync` / `memory_sync_status` | 立即同步、查看進度 |
-| `memory_status` | 健康、同步與儲存用量診斷 |
-| `memory_verify` / `memory_consolidate` | 標記筆記狀態、列出待核對筆記 |
-| `agentignore_check` | 檢查路徑是否受保護 |
-| `project_health` / `project_scaffold` | 檢查並建立專案骨架 |
+| `memory_retain` / `memory_recall` / `memory_reflect` | Write, search, and summarize memory |
+| `memory_sync` / `memory_sync_status` | Sync immediately, check progress |
+| `memory_status` | Health, sync, and storage diagnostics |
+| `memory_verify` / `memory_consolidate` | Mark a note's status, list notes awaiting review |
+| `agentignore_check` | Check if a path is protected |
+| `project_health` / `project_scaffold` | Check and create project scaffold |
 
-服務位址：`http://127.0.0.1:49210/mcp`
+Server URL: `http://127.0.0.1:49210/mcp`
 
-## 安全與隱私
+## Security and privacy
 
-- 服務只接受本機連線，並需要權杖；記憶不會上傳到任何雲端（除非你自行啟用 Hindsight）。
-- 設備間同步以群組金鑰 AES-GCM 加密並驗證，沒有金鑰的設備無法加入、解密或冒充成員。
-- 寫入前攔截疑似密鑰與受 `.agentignore` 保護的內容；本機金鑰、權杖與路徑設定一律不同步。
-- 漏洞回報方式見 [SECURITY.md](SECURITY.md)。
+- Accepts local connections only and requires a token; memory is never uploaded to any cloud (unless you enable Hindsight yourself).
+- Inter-device sync is encrypted and authenticated with the group key using AES-GCM; devices without the key cannot join, decrypt, or impersonate a member.
+- Likely secrets and content protected by `.agentignore` are blocked before writing; local keys, tokens, and path settings are never synced.
+- See [SECURITY.md](SECURITY.md) for vulnerability reporting.
 
-## 開發
+## Development
 
-開發環境、測試與規範（含多個 AI 代理並行開發的做法）見 [AGENTS.md](AGENTS.md#繁體中文)；參與方式見 [CONTRIBUTING.md](CONTRIBUTING.md#繁體中文)。
+See [AGENTS.md](AGENTS.md#english) for the dev environment, tests, and guidelines (including parallel multi-agent development), and [CONTRIBUTING.md](CONTRIBUTING.md#english) for how to contribute.
 
-## 相依套件與致謝
+## Dependencies and acknowledgements
 
-- [cryptography](https://github.com/pyca/cryptography)（Apache-2.0／BSD）：設備間加密，由 uv 於安裝時取得，不隨本專案散布。
-- [Model Context Protocol](https://modelcontextprotocol.io/)：AI 助理與本服務之間的通訊協定。
-- [Hindsight](https://github.com/hindsightai/hindsight)（MIT）：選用的遠端記憶服務。
+- [cryptography](https://github.com/pyca/cryptography) (Apache-2.0 / BSD): inter-device encryption, fetched by `uv` at install time and not distributed with this repo.
+- [Model Context Protocol](https://modelcontextprotocol.io/): protocol between AI assistants and this server.
+- [Hindsight](https://github.com/hindsightai/hindsight) (MIT): optional remote memory service.
 
-### 共同開發者
+### Co-authors
 
-本專案由下列 AI 助理協同開發，提交訊息以 `Co-authored-by` 標示：
+This project is developed together with the following AI assistants, credited in commit messages with `Co-authored-by`:
 
 ```text
 Co-authored-by: Claude <noreply@anthropic.com>
@@ -351,6 +382,32 @@ Co-authored-by: Codex <267193182+codex@users.noreply.github.com>
 Co-authored-by: Google Antigravity <antigravity@google.com>
 ```
 
-## 授權
+## Impact
+
+What changed after this project started using its own tools (shared memory, path-only handoff between agents, zero host hooks, journal compaction). Each figure is tagged with where it comes from: **[repo]** can be checked from this repository, **[bench]** is reproducible with a script in this repository, **[maintainer]** was measured on the maintainer's machines and cannot be checked independently.
+
+### Development history
+
+![Test functions in the repository, by day](assets/impact-growth.en.svg)
+
+- **[repo]** Test functions grew from **135 to 760 (5.6×)** between 2026-11-29 and 2026-12-17 (UTC+8), counted at each day's last commit with `git grep -h -E '^[[:space:]]*def test_' <commit> -- '*.py' | wc -l`.
+- **[repo]** 9 tags (v1.3.0 → v1.7.1) were created between 12-14 and 12-16; every push runs CI on macOS, Windows, and Linux.
+- These are activity and scale indicators from the project's own history, not a controlled experiment. They show the pace the project sustained; they do not measure task time or quality, or how much of the pace the architecture alone caused.
+
+### Context and token savings
+
+| Mechanism | Result | Source |
+| --- | --- | --- |
+| `memory_recall` instead of loading every note | 200 synthetic notes total 66,167 characters (~16.5k tokens). A top-5 recall response is a median **3,791 characters (~950 tokens, −94%)** for topic queries and 927 characters (−98.6%) for exact lookups; 10/10 target notes found; p50 latency 2.2 ms | **[bench]** `python scripts/bench_recall_context.py` |
+| Zero host hooks | The installer registers no `PreToolUse` / `PostToolUse` hooks, so this project adds no text to ordinary tool calls; memory enters context only when an assistant calls a memory tool. No before/after baseline was measured, so no savings figure is claimed | Architecture |
+| Path-only handoff | 92 task briefs and reports (~275k characters) stayed in files; dispatch messages carried only a file path. The receiving agent still reads the file once, so this keeps briefs out of the lead agent's context rather than eliminating them; token savings were not measured | **[maintainer]** snapshot of the git-ignored `docs/` folder, 2026-12-17 |
+
+Token estimates use characters ÷ 4, a common approximation for English text; real tokenizers vary.
+
+### Storage
+
+- **[maintainer]** Journal compaction (v1.7.0) followed by `VACUUM` on the maintainer's Mac: journal 728 KB → 180 KB (−75%), `memory.db` 3.4 MB → 0.78 MB (−77%), backups excluded. This is disk size, not tokens.
+
+## License
 
 [MIT](LICENSE)
