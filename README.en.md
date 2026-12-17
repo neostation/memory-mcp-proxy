@@ -333,7 +333,7 @@ Server URL: `http://127.0.0.1:49210/mcp`
 
 ## Development
 
-See [AGENTS.md](AGENTS.md) for the dev environment, tests, and guidelines (including parallel multi-agent development), and [CONTRIBUTING.md](CONTRIBUTING.md) for how to contribute.
+See [AGENTS.md](AGENTS.md#english) for the dev environment, tests, and guidelines (including parallel multi-agent development), and [CONTRIBUTING.md](CONTRIBUTING.md#english) for how to contribute.
 
 ## Dependencies and acknowledgements
 

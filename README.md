@@ -333,7 +333,7 @@ memory-mcp-proxy 裝好之後才安裝新的 AI 助理（例如後來才裝 Code
 
 ## 開發
 
-開發環境、測試與規範（含多個 AI 代理並行開發的做法）見 [AGENTS.md](AGENTS.md)；參與方式見 [CONTRIBUTING.md](CONTRIBUTING.md)。
+開發環境、測試與規範（含多個 AI 代理並行開發的做法）見 [AGENTS.md](AGENTS.md#繁體中文)；參與方式見 [CONTRIBUTING.md](CONTRIBUTING.md#繁體中文)。
 
 ## 相依套件與致謝
 
