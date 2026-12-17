@@ -44,9 +44,6 @@ memory-mcp-proxy 是在本機執行的 [MCP](https://modelcontextprotocol.io/) �
 - [開發](#開發)
 - [相依套件與致謝](#相依套件與致謝)
   - [共同開發者](#共同開發者)
-- [導入成效](#導入成效)
-  - [上下文對照](#上下文對照)
-  - [儲存空間](#儲存空間)
 - [授權](#授權)
 
 ## 功能
@@ -380,24 +377,6 @@ Co-authored-by: Claude <noreply@anthropic.com>
 Co-authored-by: Codex <267193182+codex@users.noreply.github.com>
 Co-authored-by: Google Antigravity <antigravity@google.com>
 ```
-
-## 導入成效
-
-本專案工具（共用記憶、代理之間交接只傳檔案路徑、零 host hook、日誌壓縮）對上下文大小與儲存空間的影響。每個數字都標明來源：**[bench]** 可用 repo 內的腳本重現；**[maintainer]** 為維護者機器上的實測，無法獨立查證。
-
-### 上下文對照
-
-| 機制 | 對照 | 來源 |
-| --- | --- | --- |
-| `memory_recall` 與整批載入筆記 | 200 筆合成筆記全部載入：66,167 字元（約 1.65 萬 token）。取前 5 筆的 recall 回應：主題查詢中位數約 3.8k 字元（約 950 token），精確查詢 927 字元，且精確查詢 10 筆目標筆記全部找到；本機單次測試延遲 p50 2.2 ms。只量回應文字，不含請求與其他互動開銷 | **[bench]** `python scripts/bench_recall_context.py` |
-| 零 host hook | 安裝程式不註冊任何 `PreToolUse`／`PostToolUse` hook，本專案不會在一般工具呼叫中附加任何文字；只有助理呼叫記憶工具時，本專案的記憶內容才進入上下文。沒有導入前後的量測 | 架構特性 |
-| 交接只傳路徑 | 派工採路徑交接：任務細節放在檔案（92 份任務說明與回報，約 27.5 萬字元），訊息只指向檔案。接手的代理仍會讀檔；未量測每次派工的 token | **[maintainer]** git 忽略的 `docs/` 資料夾快照，2026-12-17 |
-
-本表的 token 以「字元數 ÷ 4」估算（英文文字的常用近似）；實際 tokenizer 會有差異。
-
-### 儲存空間
-
-- **[maintainer]** 維護者 Mac 上執行日誌壓縮（v1.7.0）再 `VACUUM` 的前後對照：日誌 728 KB → 180 KB，`memory.db` 3.4 MB → 0.78 MB，不含備份。這是磁碟大小，不是 token。
 
 ## 授權
 

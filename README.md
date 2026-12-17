@@ -44,9 +44,6 @@ memory-mcp-proxy is a local [MCP](https://modelcontextprotocol.io/) server. Clau
 - [Development](#development)
 - [Dependencies and acknowledgements](#dependencies-and-acknowledgements)
   - [Co-authors](#co-authors)
-- [Impact](#impact)
-  - [Context comparison](#context-comparison)
-  - [Storage](#storage)
 - [License](#license)
 
 ## Features
@@ -380,24 +377,6 @@ Co-authored-by: Claude <noreply@anthropic.com>
 Co-authored-by: Codex <267193182+codex@users.noreply.github.com>
 Co-authored-by: Google Antigravity <antigravity@google.com>
 ```
-
-## Impact
-
-What this project's tools (shared memory, path-only handoff between agents, zero host hooks, journal compaction) change in context size and storage. Each figure is tagged with where it comes from: **[bench]** is reproducible with a script in this repository; **[maintainer]** was measured on the maintainer's machines and cannot be checked independently.
-
-### Context comparison
-
-| Mechanism | Comparison | Source |
-| --- | --- | --- |
-| `memory_recall` vs. loading every note | All 200 synthetic notes: 66,167 characters (~16.5k tokens). A top-5 recall response: median ~3.8k characters (~950 tokens) for topic queries and 927 characters for exact lookups, which found 10/10 target notes; p50 latency 2.2 ms in one local run. Only the response text is measured, not the request or other interaction overhead | **[bench]** `python scripts/bench_recall_context.py` |
-| Zero host hooks | The installer registers no `PreToolUse` / `PostToolUse` hooks, so this project adds no text to ordinary tool calls; its memory enters context only when an assistant calls a memory tool. No before/after measurement | Architecture |
-| Path-only handoff | Dispatch used path-only handoff: task details lived in files (92 briefs and reports, ~275k characters) and messages pointed to them. The receiving agent still reads the file; per-dispatch tokens were not measured | **[maintainer]** snapshot of the git-ignored `docs/` folder, 2026-12-17 |
-
-Token estimates in this table are characters ÷ 4, a common approximation for English text; real tokenizers vary.
-
-### Storage
-
-- **[maintainer]** Before and after journal compaction (v1.7.0) followed by `VACUUM` on the maintainer's Mac: journal 728 KB → 180 KB, `memory.db` 3.4 MB → 0.78 MB, backups excluded. This is disk size, not tokens.
 
 ## License
 
