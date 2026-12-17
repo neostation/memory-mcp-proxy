@@ -45,8 +45,7 @@ memory-mcp-proxy is a local [MCP](https://modelcontextprotocol.io/) server. Clau
 - [Dependencies and acknowledgements](#dependencies-and-acknowledgements)
   - [Co-authors](#co-authors)
 - [Impact](#impact)
-  - [Development history](#development-history)
-  - [Context and token savings](#context-and-token-savings)
+  - [Context comparison](#context-comparison)
   - [Storage](#storage)
 - [License](#license)
 
@@ -384,29 +383,21 @@ Co-authored-by: Google Antigravity <antigravity@google.com>
 
 ## Impact
 
-What changed after this project started using its own tools (shared memory, path-only handoff between agents, zero host hooks, journal compaction). Each figure is tagged with where it comes from: **[repo]** can be checked from this repository, **[bench]** is reproducible with a script in this repository, **[maintainer]** was measured on the maintainer's machines and cannot be checked independently.
+What this project's tools (shared memory, path-only handoff between agents, zero host hooks, journal compaction) change in context size and storage. Each figure is tagged with where it comes from: **[bench]** is reproducible with a script in this repository; **[maintainer]** was measured on the maintainer's machines and cannot be checked independently.
 
-### Development history
+### Context comparison
 
-![Test functions in the repository, by day](assets/impact-growth.en.svg)
-
-- **[repo]** Test functions grew from **135 to 760 (5.6×)** between 2026-11-29 and 2026-12-17 (UTC+8), counted at each day's last commit with `git grep -h -E '^[[:space:]]*def test_' <commit> -- '*.py' | wc -l`.
-- **[repo]** 9 tags (v1.3.0 → v1.7.1) were created between 12-14 and 12-16; every push runs CI on macOS, Windows, and Linux.
-- These are activity and scale indicators from the project's own history, not a controlled experiment. They show the pace the project sustained; they do not measure task time or quality, or how much of the pace the architecture alone caused.
-
-### Context and token savings
-
-| Mechanism | Result | Source |
+| Mechanism | Comparison | Source |
 | --- | --- | --- |
-| `memory_recall` instead of loading every note | 200 synthetic notes total 66,167 characters (~16.5k tokens). A top-5 recall response is a median **3,791 characters (~950 tokens, −94%)** for topic queries and 927 characters (−98.6%) for exact lookups; 10/10 target notes found; p50 latency 2.2 ms | **[bench]** `python scripts/bench_recall_context.py` |
-| Zero host hooks | The installer registers no `PreToolUse` / `PostToolUse` hooks, so this project adds no text to ordinary tool calls; memory enters context only when an assistant calls a memory tool. No before/after baseline was measured, so no savings figure is claimed | Architecture |
-| Path-only handoff | 92 task briefs and reports (~275k characters) stayed in files; dispatch messages carried only a file path. The receiving agent still reads the file once, so this keeps briefs out of the lead agent's context rather than eliminating them; token savings were not measured | **[maintainer]** snapshot of the git-ignored `docs/` folder, 2026-12-17 |
+| `memory_recall` vs. loading every note | All 200 synthetic notes: 66,167 characters (~16.5k tokens). A top-5 recall response: median ~3.8k characters (~950 tokens) for topic queries and 927 characters for exact lookups, which found 10/10 target notes; p50 latency 2.2 ms in one local run. Only the response text is measured, not the request or other interaction overhead | **[bench]** `python scripts/bench_recall_context.py` |
+| Zero host hooks | The installer registers no `PreToolUse` / `PostToolUse` hooks, so this project adds no text to ordinary tool calls; its memory enters context only when an assistant calls a memory tool. No before/after measurement | Architecture |
+| Path-only handoff | Dispatch used path-only handoff: task details lived in files (92 briefs and reports, ~275k characters) and messages pointed to them. The receiving agent still reads the file; per-dispatch tokens were not measured | **[maintainer]** snapshot of the git-ignored `docs/` folder, 2026-12-17 |
 
-Token estimates use characters ÷ 4, a common approximation for English text; real tokenizers vary.
+Token estimates in this table are characters ÷ 4, a common approximation for English text; real tokenizers vary.
 
 ### Storage
 
-- **[maintainer]** Journal compaction (v1.7.0) followed by `VACUUM` on the maintainer's Mac: journal 728 KB → 180 KB (−75%), `memory.db` 3.4 MB → 0.78 MB (−77%), backups excluded. This is disk size, not tokens.
+- **[maintainer]** Before and after journal compaction (v1.7.0) followed by `VACUUM` on the maintainer's Mac: journal 728 KB → 180 KB, `memory.db` 3.4 MB → 0.78 MB, backups excluded. This is disk size, not tokens.
 
 ## License
 
