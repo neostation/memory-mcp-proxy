@@ -25,6 +25,13 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
+def _free_udp_port() -> int:
+    # 探索監聽以 UDP 綁定 0.0.0.0；只用 TCP 檢查可能挑到 Windows 上 UDP 已占用或保留的埠（WinError 10013）
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("0.0.0.0", 0))
+        return int(s.getsockname()[1])
+
+
 def _make_daemon(root: Path, sync_port: int, disc_port: int | None = None) -> MeshDaemon:
     sec = root / "security"
     mem = root / "memory"
@@ -37,7 +44,7 @@ def _make_daemon(root: Path, sync_port: int, disc_port: int | None = None) -> Me
         memory_root=mem,
         skills_root=skills,
         agents_root=root,
-        discovery_port=disc_port if disc_port is not None else _free_port(),
+        discovery_port=disc_port if disc_port is not None else _free_udp_port(),
         sync_port=sync_port,
         local_fingerprint="ARCH02LC",
     )
