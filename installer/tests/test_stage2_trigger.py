@@ -15,6 +15,76 @@ sys.path.insert(0, str(INSTALLER_DIR))
 
 from memory_installer.trigger import TRIGGER_BEGIN, TRIGGER_END, execute_trigger  # noqa: E402
 
+# 1.7.1 以前寫入 AGENTS.md 的舊版中文區塊（用來驗證升級為英文區塊）
+_LEGACY_ZH_BLOCK = (
+    f"{TRIGGER_BEGIN}\n"
+    "## 記憶安裝與維護觸發（Memory Install Trigger）\n"
+    "- **觸發語句**：「記憶安裝」、「記憶升級」、「記憶修復」、「記憶安裝狀態」。\n"
+    f"{TRIGGER_END}"
+)
+
+
+def _han_outside_quotes(text: str) -> str:
+    """去掉「」引號內的觸發語句後，回傳仍含漢字的字元（用來確認英文區塊的說明不是中文）。"""
+    import re
+
+    stripped = re.sub(r"「[^」]*」", "", text)
+    return "".join(ch for ch in stripped if "\u4e00" <= ch <= "\u9fff")
+
+
+class TestTriggerEnglishBlock(unittest.TestCase):
+    """AGENTS.md 為英文主檔：觸發區塊說明為英文，觸發語句同時列出英文與中文。"""
+
+    @staticmethod
+    def _setup(tmp: str) -> tuple:
+        home = Path(tmp) / "home"
+        agents = home / ".agents"
+        agents.mkdir(parents=True)
+        en = agents / "AGENTS.md"
+        en.write_bytes(b"# Policy\nbody\n")
+        return home, agents, en
+
+    @staticmethod
+    def _block(raw: bytes) -> str:
+        text = raw.decode("utf-8")
+        return text[text.index(TRIGGER_BEGIN):text.index(TRIGGER_END)]
+
+    def test_block_is_english_with_bilingual_trigger_phrases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home, agents, en = self._setup(tmp)
+            res = execute_trigger(home_dir=home, agents_home=agents, apply=True)
+            self.assertTrue(res["ok"], res)
+            blk = self._block(en.read_bytes())
+            self.assertEqual(_han_outside_quotes(blk), "", "英文區塊除觸發語句外不得含中文")
+            for kw in ("install memory", "repair memory", "記憶安裝", "記憶修復", "never pre-authorize"):
+                self.assertIn(kw, blk)
+
+    def test_legacy_chinese_block_upgrades_to_english_and_still_removes_exactly(self) -> None:
+        """回歸：更新區塊後須同步更新插入紀錄，之後移除才能逐位元組還原（不落入保守移除）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            home, agents, en = self._setup(tmp)
+            base = en.read_bytes()
+            execute_trigger(home_dir=home, agents_home=agents, apply=True)
+            raw = en.read_bytes().decode("utf-8")
+            legacy = raw[:raw.index(TRIGGER_BEGIN)] + _LEGACY_ZH_BLOCK + raw[raw.index(TRIGGER_END) + len(TRIGGER_END):]
+            en.write_bytes(legacy.encode("utf-8"))
+            # 模擬舊版插入紀錄記的是舊區塊
+            state_path = agents / "backups" / "installer_trigger_state.json"
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            import base64 as _b64
+            key = next(k for k in state if k.endswith("AGENTS.md"))
+            state[key]["block_b64"] = _b64.b64encode(_LEGACY_ZH_BLOCK.encode("utf-8")).decode("ascii")
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+
+            upd = execute_trigger(home_dir=home, agents_home=agents, apply=True)
+            self.assertEqual(upd["status"], "updated", upd)
+            self.assertIn("install memory", self._block(en.read_bytes()))
+
+            rem = execute_trigger(home_dir=home, agents_home=agents, remove=True, apply=True)
+            self.assertTrue(rem["ok"], rem)
+            self.assertNotIn("note", rem, "不應落入保守移除")
+            self.assertEqual(en.read_bytes(), base)
+
 
 class TestStage2Trigger(unittest.TestCase):
     def test_insert_update_idempotent_remove_and_preserve_outside_bytes_crlf_and_lf(self) -> None:
@@ -64,7 +134,8 @@ class TestStage2Trigger(unittest.TestCase):
                 self.assertEqual(raw1.count(TRIGGER_BEGIN.encode("utf-8")), 1)
                 self.assertEqual(raw1.count(TRIGGER_END.encode("utf-8")), 1)
                 text1 = raw1.decode("utf-8")
-                for kw in ("記憶安裝", "記憶升級", "記憶修復", "記憶安裝狀態", "嚴禁預授權"):
+                # AGENTS.md 為英文主檔：說明為英文，觸發語句同時列出中文與英文
+                for kw in ("記憶安裝", "記憶升級", "記憶修復", "記憶安裝狀態", "install memory", "never pre-authorize"):
                     self.assertIn(kw, text1)
 
                 # 3) 重複執行應為 unchanged 且位元組完全不變

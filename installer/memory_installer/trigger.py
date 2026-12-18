@@ -21,15 +21,16 @@ TRIGGER_BEGIN = "<!-- BEGIN MEMORY_INSTALL_TRIGGER -->"
 TRIGGER_END = "<!-- END MEMORY_INSTALL_TRIGGER -->"
 TRIGGER_STATE_FILENAME = "installer_trigger_state.json"
 
+# AGENTS.md 為英文主檔：說明為英文，觸發語句同時列出英文與中文（使用者實際會說的原文）
 _TRIGGER_LINES = (
     TRIGGER_BEGIN,
-    "## 記憶安裝與維護觸發（Memory Install Trigger）",
-    "- **觸發語句**：「記憶安裝」、「記憶升級」、「記憶修復」、「記憶安裝狀態」；English: \"install memory\", \"upgrade memory\", \"repair memory\", \"memory install status\"。",
-    "- **預授權範圍**：僅限預覽與狀態查詢（`status` 與不帶 `--apply` 之 `auto`／`new`／`upgrade`／`update`／`repair` 乾跑）。",
-    "- **變更控制**：任何含 `--apply` 或實質寫入／服務變更之操作皆屬受控變更，必須每次取得使用者明確確認，嚴禁預授權。",
-    "- **macOS / Linux 呼叫**：`~/.local/bin/memory-installer <status|auto|new|upgrade|update|repair>` 或 `uv run --script ~/.agents/scripts/memory_install.py <模式>`。",
-    "- **Windows 呼叫**：`%USERPROFILE%\\.local\\bin\\memory-installer.cmd <status|auto|new|upgrade|update|repair>` 或 `uv run --script %USERPROFILE%\\.agents\\scripts\\memory_install.py <模式>`。",
-    "- **Hindsight 模式切換**：可透過 `hindsight --hindsight-action <status|init|enable|disable|check>` 管理遠端同步設定。",
+    "## Memory Install Trigger",
+    "- **Trigger phrases**: \"install memory\", \"upgrade memory\", \"repair memory\", \"memory install status\"; Chinese: 「記憶安裝」, 「記憶升級」, 「記憶修復」, 「記憶安裝狀態」.",
+    "- **Pre-authorized scope**: preview and status only (`status`, and `auto`/`new`/`upgrade`/`update`/`repair` dry runs without `--apply`).",
+    "- **Change control**: any run with `--apply` or any real write or service change is a controlled change; get the user's explicit confirmation every time and never pre-authorize it.",
+    "- **macOS / Linux**: `~/.local/bin/memory-installer <status|auto|new|upgrade|update|repair>` or `uv run --script ~/.agents/scripts/memory_install.py <mode>`.",
+    "- **Windows**: `%USERPROFILE%\\.local\\bin\\memory-installer.cmd <status|auto|new|upgrade|update|repair>` or `uv run --script %USERPROFILE%\\.agents\\scripts\\memory_install.py <mode>`.",
+    "- **Hindsight mode**: manage remote sync with `hindsight --hindsight-action <status|init|enable|disable|check>`.",
     TRIGGER_END,
 )
 
@@ -110,7 +111,12 @@ def _compute_trigger_update(
         block_b = _render_block_bytes(nl)
         if raw_bytes[b_idx:e_end] == block_b:
             return raw_bytes, "unchanged", None, None
-        return raw_bytes[:b_idx] + block_b + raw_bytes[e_end:], "updated", None, None
+        # 更新區塊時同步更新插入紀錄的區塊內容，之後移除才能精確還原（分隔與尾端換行維持原紀錄）
+        updated_meta: Optional[Dict[str, Any]] = None
+        if isinstance(recorded_insert, dict):
+            updated_meta = dict(recorded_insert)
+            updated_meta["block_b64"] = base64.b64encode(block_b).decode("ascii")
+        return raw_bytes[:b_idx] + block_b + raw_bytes[e_end:], "updated", updated_meta, None
 
     if remove:
         return raw_bytes, "not_found", None, None

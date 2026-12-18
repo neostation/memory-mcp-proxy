@@ -115,8 +115,8 @@ Follow the prompts to enter the endpoint, bank, and auth method; keys are hidden
 Run `nmem` in your terminal and pick an option by number:
 
 ```
- memory-mcp-proxy 1.7.1
-  Service: running  Version: 1.7.1
+ memory-mcp-proxy 1.7.2
+  Service: running  Version: 1.7.2
   Sync groups: home
   Devices:
     - 1A2B3C4D  this device
@@ -231,6 +231,8 @@ Repair only adds the MCP connection and the `@~/.agents/AGENTS.md` import for ne
 | Create `memory-installer` command | `./install.sh shim --apply` | `.\install.ps1 shim --apply` |
 | Add maintenance trigger block | `./install.sh trigger --apply` | `.\install.ps1 trigger --apply` |
 | Remove trigger block | `./install.sh trigger --remove --apply` | `.\install.ps1 trigger --remove --apply` |
+
+The trigger block is written in English to `~/.agents/AGENTS.md` and lists the trigger phrases in both English and Chinese.
 
 | Say to your assistant | What the assistant does |
 |---|---|

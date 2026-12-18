@@ -64,10 +64,10 @@ def _load_i18n_tr() -> Callable[[str, str], str]:
 
 tr = _load_i18n_tr()
 
-PROXY_VERSION = "1.7.1"
+PROXY_VERSION = "1.7.2"
 PROXY_CODE_SHA256 = _hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 PROXY_INSTRUCTIONS = (
-    "Memory MCP Proxy (Option B v1.7.1) is the unified runtime for memory, cross-device P2P sync, "
+    "Memory MCP Proxy (Option B v1.7.2) is the unified runtime for memory, cross-device P2P sync, "
     "project scaffolding, and .agentignore security checks (zero host PreToolUse hooks required). "
     "Use ONLY these 11 tools: "
     "(1) memory_recall / memory_reflect for Layer 1 memory.db and Layer 2 Hindsight reads; "

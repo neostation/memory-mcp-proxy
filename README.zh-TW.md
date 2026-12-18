@@ -115,8 +115,8 @@ memory-mcp-proxy 是在本機執行的 [MCP](https://modelcontextprotocol.io/) �
 在終端機輸入 `nmem`，用數字選擇要做的事：
 
 ```
- memory-mcp-proxy 1.7.1
-  服務：運作中  版本：1.7.1
+ memory-mcp-proxy 1.7.2
+  服務：運作中  版本：1.7.2
   同步群組：home
   設備：
     - 1A2B3C4D  本機
@@ -231,6 +231,8 @@ memory-mcp-proxy 裝好之後才安裝新的 AI 助理（例如後來才裝 Code
 | 建立 `memory-installer` 指令 | `./install.sh shim --apply` | `.\install.ps1 shim --apply` |
 | 加入維護觸發區塊 | `./install.sh trigger --apply` | `.\install.ps1 trigger --apply` |
 | 移除觸發區塊 | `./install.sh trigger --remove --apply` | `.\install.ps1 trigger --remove --apply` |
+
+觸發區塊以英文寫入 `~/.agents/AGENTS.md`，觸發語句同時列出英文與中文。
 
 | 對助理說 | 助理會做的事 |
 |---|---|
