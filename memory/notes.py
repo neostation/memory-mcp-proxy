@@ -379,7 +379,8 @@ def build_memory_index(
         total_verified += 1
         first = str(payload.get("content") or "").strip().splitlines()
         head = first[0][:80] if first else ""
-        line = f"{view['kind']}・{str(eid)[:8]}・{head}"
+        # 顯示完整 event_id：前段是時間戳，只取前 8 字元時同一時段的筆記會全部相同而無法分辨
+        line = f"{view['kind']}・{eid}・{head}"
         size = len(line.encode("utf-8")) + 1
         if len(lines) >= max_lines or used + size > max_bytes:
             continue

@@ -356,6 +356,33 @@ class TestLayeredMemory(unittest.TestCase):
         if lines:
             self.assertIn("decision・", lines[0])
 
+    def test_project_health_memory_index_shows_full_event_id(self) -> None:
+        """回歸：索引每行要顯示完整 event_id；只取前 8 字元時同一時段的筆記全變成 evt_XXXX 而無法分辨。"""
+        ev_file = self.project_root / "idx-id.txt"
+        ev_file.write_text("ok", encoding="utf-8")
+        ids = []
+        for i in range(2):
+            res = _parse_tool_payload(
+                self._retain(
+                    content=f"索引 ID 回歸筆記 {i}",
+                    kind="rule",
+                    evidence=[{"type": "file", "path": "idx-id.txt", "quote": "ok"}],
+                )
+            )
+            ids.append(res["event_id"])
+        self.assertNotEqual(ids[0], ids[1])
+        self.assertEqual(ids[0][:8], ids[1][:8])  # 同一時段寫入，前 8 字元相同才能重現問題
+
+        health = _parse_tool_payload(
+            self.svc._tool_project_health(
+                {"project_id": "proj-layered", "project_root": str(self.project_root)}
+            )
+        )
+        lines = [ln for ln in health.get("memory_index", "").splitlines() if ln.strip()]
+        for eid in ids:
+            matched = [ln for ln in lines if f"・{eid}・" in ln]
+            self.assertEqual(len(matched), 1, f"索引應以完整 ID 列出 {eid}")
+
     def test_memory_status_storage_fields(self) -> None:
         """memory_status 應包含 storage 欄位（db_bytes、freelist_ratio、event_count、writes_24h、warning）。"""
         self._retain(content="觸發狀態檢查的記憶", kind="note")
