@@ -53,6 +53,7 @@ _HEADER = """# AGENTS.md - Unified Agent Master Policy
 - [TEST] After every modification, run the smallest relevant lint, unit test, build, or configuration validation. Report execution results and uncovered risks.
 - [RELEASE] Prior to task completion or release: summarize executed commands, outcome summary, remaining risks, and clear next steps.
 - [SECURITY] Adhere strictly to the principle of least privilege. Never search, read, summarize, retain, or disclose content matched by `.agentignore` (or `~/.agents/agentignore`).
+- [SECRET_MASKING] Before sending any output (tool results, process command lines from top/ps/cmdline/docker inspect, config/compose/.env files, API responses, logs, transcripts), avoid or mask secrets first: print only key names, line numbers, lengths, counts, yes/no, or hash prefixes. Masking must cover `--flag value`, `Bearer` values, credentials in URLs, and emails in display names; if unsure, omit the whole line. Load secrets into variables or umask-077 temp files only at runtime and delete them after use; tighten copied secret files to 600; let the user write rotated secrets themselves; never store secrets in memory notes.
 - [CREDENTIAL_CHANGE] Before adding or modifying `.env`, credentials, secret keys, or token files: create timestamped backup -> prepare restore script -> apply change -> verify exhaustively.
 - [DESTRUCTIVE] Explicit human approval is required prior to mass deletion, critical file overwrite, irreversible database migrations, destructive Git actions, or external state changes.
 

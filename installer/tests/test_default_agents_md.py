@@ -39,6 +39,18 @@ class TestDefaultAgentsTemplate(unittest.TestCase):
             self.assertIn(f"`{name}`", text)
         self.assertTrue(text.endswith("\n"))
 
+    def test_secret_masking_rule_present_in_core_policy(self) -> None:
+        """預設 AGENTS.md 第 1 節須含 [SECRET_MASKING]：輸出前先遮蔽機密，涵蓋程序命令列與 --flag 值。"""
+        text = build_default_agents_md()
+        marker = "- [SECRET_MASKING]"
+        self.assertIn(marker, text)
+        start = text.index(marker)
+        self.assertLess(start, text.index("## 2."), "[SECRET_MASKING] 應位於第 1 節")
+        end = text.find("\n- [", start + len(marker))
+        block = text[start:] if end == -1 else text[start:end]
+        for kw in ("mask", "command lines", "--flag value", "Bearer", "600"):
+            self.assertIn(kw, block, f"[SECRET_MASKING] 應涵蓋 {kw!r}：{block!r}")
+
     def test_receipt_format_requires_verbatim_tool_receipt(self) -> None:
         """FIX-RCPT：預設 AGENTS.md 的 [RECEIPT_FORMAT] 必須要求原樣貼出工具回應的 receipt，不得改寫或省略。"""
         text = build_default_agents_md()
