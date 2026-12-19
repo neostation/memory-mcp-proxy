@@ -59,6 +59,31 @@ class TestTriggerEnglishBlock(unittest.TestCase):
             for kw in ("install memory", "repair memory", "記憶安裝", "記憶修復", "never pre-authorize"):
                 self.assertIn(kw, blk)
 
+    def test_mixed_newlines_follow_majority_and_existing_block(self) -> None:
+        """回歸：檔案多數為 LF、只有本機區塊是 CRLF（Windows 同步後的常態）時，觸發區塊須用 LF，
+        已存在的 LF 區塊也不得被改寫成 CRLF，否則同步回其他設備會造成來回改寫。"""
+        mixed = (
+            b"# Policy\nline a\nline b\nline c\n"
+            b"<!-- BEGIN LOCAL_DEVICE_PATHS -->\r\n- `OS`: `Windows`\r\n<!-- END LOCAL_DEVICE_PATHS -->\r\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            home, agents, en = self._setup(tmp)
+            en.write_bytes(mixed)
+            ins = execute_trigger(home_dir=home, agents_home=agents, apply=True)
+            self.assertEqual(ins["status"], "inserted", ins)
+            raw = en.read_bytes()
+            b_idx = raw.index(TRIGGER_BEGIN.encode("utf-8"))
+            self.assertNotIn(b"\r\n", raw[b_idx:], "新插入的區塊應採檔案多數的 LF")
+            self.assertTrue(raw.startswith(mixed), "區塊外位元組不得變動")
+
+            again = execute_trigger(home_dir=home, agents_home=agents, apply=True)
+            self.assertEqual(again["status"], "unchanged", "既有 LF 區塊不得因檔內有 CRLF 而被改寫")
+            self.assertEqual(en.read_bytes(), raw)
+
+            rem = execute_trigger(home_dir=home, agents_home=agents, remove=True, apply=True)
+            self.assertTrue(rem["ok"], rem)
+            self.assertEqual(en.read_bytes(), mixed)
+
     def test_legacy_chinese_block_upgrades_to_english_and_still_removes_exactly(self) -> None:
         """回歸：更新區塊後須同步更新插入紀錄，之後移除才能逐位元組還原（不落入保守移除）。"""
         with tempfile.TemporaryDirectory() as tmp:

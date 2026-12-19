@@ -115,8 +115,8 @@ memory-mcp-proxy 是在本機執行的 [MCP](https://modelcontextprotocol.io/) �
 在終端機輸入 `nmem`，用數字選擇要做的事：
 
 ```
- memory-mcp-proxy 1.7.2
-  服務：運作中  版本：1.7.2
+ memory-mcp-proxy 1.7.3
+  服務：運作中  版本：1.7.3
   同步群組：home
   設備：
     - 1A2B3C4D  本機

@@ -50,15 +50,31 @@ def _load_trigger_state(state_path: Path, *, anchor: Path) -> Dict[str, Any]:
         return {}
 
 
+def _detect_newline(raw_bytes: bytes, begin_b: bytes, end_b: bytes) -> bytes:
+    """決定區塊換行：已有區塊時沿用區塊本身的換行；否則依檔案多數行的換行（平手或無換行時用 LF）。
+
+    不能用「檔內只要有 CRLF 就用 CRLF」：Windows 的 LOCAL_DEVICE_PATHS 區塊不參與同步、常為 CRLF，
+    其餘內容同步自其他設備為 LF，若整個區塊改成 CRLF，同步回其他設備會造成來回改寫。
+    """
+    b_idx = raw_bytes.find(begin_b)
+    if b_idx != -1:
+        e_idx = raw_bytes.find(end_b, b_idx)
+        if e_idx != -1:
+            return b"\r\n" if b"\r\n" in raw_bytes[b_idx:e_idx] else b"\n"
+    crlf = raw_bytes.count(b"\r\n")
+    lf_only = raw_bytes.count(b"\n") - crlf
+    return b"\r\n" if crlf > lf_only else b"\n"
+
+
 def _compute_trigger_update(
     raw_bytes: bytes,
     *,
     remove: bool,
     recorded_insert: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bytes, str, Optional[Dict[str, Any]], Optional[str]]:
-    nl = b"\r\n" if b"\r\n" in raw_bytes else b"\n"
     begin_b = TRIGGER_BEGIN.encode("utf-8")
     end_b = TRIGGER_END.encode("utf-8")
+    nl = _detect_newline(raw_bytes, begin_b, end_b)
 
     b_count = raw_bytes.count(begin_b)
     e_count = raw_bytes.count(end_b)

@@ -115,8 +115,8 @@ Follow the prompts to enter the endpoint, bank, and auth method; keys are hidden
 Run `nmem` in your terminal and pick an option by number:
 
 ```
- memory-mcp-proxy 1.7.2
-  Service: running  Version: 1.7.2
+ memory-mcp-proxy 1.7.3
+  Service: running  Version: 1.7.3
   Sync groups: home
   Devices:
     - 1A2B3C4D  this device
